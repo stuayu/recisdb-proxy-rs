@@ -1023,6 +1023,15 @@ pub fn prepend_reader(mut local: Vec<String>) -> Vec<String> {
     local
 }
 
+/// Forget every registered reader whose name is not in `names`.
+///
+/// `register_reader` only inserts, so a `[b25.network_readers]` row that was
+/// removed would otherwise keep being listed by `prepend_reader` for the rest
+/// of the process.
+pub fn retain_registered_readers(names: &[String]) {
+    lock(&REGISTERED_READERS).retain(|name| names.iter().any(|kept| kept == name));
+}
+
 pub fn register_reader(addr: &str) -> Result<String, String> {
     let address = normalize_address(addr)?;
     let name = format!("BonCasLink:{address}");
@@ -1604,6 +1613,22 @@ mod tests {
         release_px4_card(id);
         NEXT_CARD.store(previous_serial, Ordering::Relaxed);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn retain_registered_readers_forgets_removed_entries() {
+        let _guard = super::test_lock();
+        let kept = register_reader("127.0.0.1:6901").unwrap();
+        let removed = register_reader("127.0.0.1:6902").unwrap();
+
+        retain_registered_readers(std::slice::from_ref(&kept));
+        let names = prepend_reader(Vec::new());
+        assert!(names.contains(&kept));
+        assert!(!names.contains(&removed));
+
+        retain_registered_readers(&[]);
+        let names = prepend_reader(Vec::new());
+        assert!(!names.contains(&kept));
     }
 
     #[test]

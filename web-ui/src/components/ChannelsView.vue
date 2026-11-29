@@ -8,6 +8,7 @@ import {
   createLatestRequestGate,
   pageSizeChangeAction,
 } from '../composables/channelList'
+import { channelFormPayload } from '../composables/channelForm'
 
 type Column = {
   key: string
@@ -243,6 +244,11 @@ async function edit(row: JsonRecord) {
     const value = row[key]
     if (value !== undefined) (form as Record<string, unknown>)[key] = value
   }
+  // 一覧に値が無い行で前回編集の BonSpace/BonChannel を引き継がない。
+  // undefined のまま送信すると JSON から省かれ、サーバー側で既存値を変えない。
+  for (const key of ['bon_space', 'bon_channel'] as const) {
+    if (row[key] === undefined) (form as Record<string, unknown>)[key] = undefined
+  }
   try {
     const response = await api<JsonRecord>(`/channels/${String(row.id)}/candidate-tuners`)
     const candidates = unwrapArray(response, ['tuners'])
@@ -265,7 +271,7 @@ async function edit(row: JsonRecord) {
 async function save() {
   try {
     const path = editing.value ? `/channel/${editing.value}` : '/channel'
-    await api(path, { method: 'POST', body: JSON.stringify(form) })
+    await api(path, { method: 'POST', body: JSON.stringify(channelFormPayload(form)) })
     message.value = editing.value ? 'チャンネルを更新しました' : 'チャンネルを登録しました'
     reset()
     await load()

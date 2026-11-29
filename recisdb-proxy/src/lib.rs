@@ -111,11 +111,18 @@ pub fn apply_network_card_reader_selections(values: &std::collections::HashMap<S
             );
         }
     }
-    let mut installed = B25_NETWORK_READERS
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    *installed = readers.clone();
+    {
+        let mut installed = B25_NETWORK_READERS
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *installed = readers.clone();
+    }
+    // 行が消えた BonCasLink 登録を外す。登録は prepend_reader で列挙され続けるため、
+    // 外さないと削除された行の BonCasLink が自動選択時の接続候補に残り続ける。
+    // ガードは上で解放済み。
+    let configured = readers.values().cloned().collect::<Vec<_>>();
+    b25_sys::retain_boncaslink_readers(&configured);
     let mut rows = readers.into_iter().collect::<Vec<_>>();
     rows.sort_by_key(|(nid, _)| *nid);
     for (nid, name) in rows {
@@ -160,21 +167,66 @@ mod b25_config_tests {
 
 /// 選択された PC/SC カードリーダー名を libaribb25 に反映する。
 ///
-/// 空文字列なら何もしない = libaribb25 の既定動作 (全リーダーを順に試す) の
-/// まま。libaribb25 側はプロセス全体の状態なので、既に動いているデコーダには
+/// 空文字列は「選択の解除」: libaribb25 の既定動作 (全リーダーを順に試す) へ
+/// 戻す。以前の固定を残したまま空にならないよう、空でも必ず反映関数を呼ぶ。
+/// libaribb25 側はプロセス全体の状態なので、既に動いているデコーダには
 /// 影響せず、**次にリーダーを起動したときから**効く。
 pub fn apply_card_reader_selection(name: &str) {
-    if name.is_empty() {
-        return;
-    }
-    if b25_sys::set_card_reader_name(name) {
-        log::info!("B-CAS card reader pinned to {:?}", name);
+    apply_card_reader_selection_with(name, b25_sys::set_card_reader_name);
+}
+
+/// [`apply_card_reader_selection`] の本体。反映関数を差し替えられるようにしてあり、
+/// テストはプロセス全体の状態を触らずに呼び出しを検査できる。
+fn apply_card_reader_selection_with(name: &str, set_reader: impl FnOnce(&str) -> bool) {
+    if set_reader(name) {
+        if name.is_empty() {
+            log::info!("B-CAS card reader selection cleared; probing every reader");
+        } else {
+            log::info!("B-CAS card reader pinned to {:?}", name);
+        }
     } else {
-        // 1024文字以上か内部にNULがある場合のみ。DBに入る経路では起きないが、
-        // 黙って「自動」に落ちると原因が追えなくなるので必ず残す。
+        // 1024文字以上か内部にNULがある場合。拒否されたときは反映されず、
+        // 以前の選択がそのまま残る。黙って握りつぶすと原因が追えないので必ず残す。
         log::warn!(
-            "libaribb25 rejected the card reader name {:?}; falling back to probing every reader",
+            "libaribb25 rejected the card reader name {:?}; the previous selection stays in effect",
             name
         );
+    }
+}
+
+#[cfg(test)]
+mod card_reader_selection_tests {
+    use super::apply_card_reader_selection_with;
+
+    /// An empty selection is a real request to clear the pin. It must reach the
+    /// setter instead of being skipped.
+    #[test]
+    fn empty_selection_still_reaches_the_setter() {
+        let mut seen = Vec::new();
+        apply_card_reader_selection_with("", |name| {
+            seen.push(name.to_owned());
+            true
+        });
+        assert_eq!(seen, vec![String::new()]);
+    }
+
+    #[test]
+    fn named_selection_reaches_the_setter_verbatim() {
+        let mut seen = Vec::new();
+        apply_card_reader_selection_with("Reader A", |name| {
+            seen.push(name.to_owned());
+            true
+        });
+        assert_eq!(seen, vec!["Reader A".to_owned()]);
+    }
+
+    #[test]
+    fn rejected_selection_is_reported_without_panicking() {
+        let mut calls = 0;
+        apply_card_reader_selection_with("x\0y", |_| {
+            calls += 1;
+            false
+        });
+        assert_eq!(calls, 1);
     }
 }

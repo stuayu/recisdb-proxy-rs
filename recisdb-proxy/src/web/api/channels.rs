@@ -527,7 +527,9 @@ pub struct UpdateChannelRequest {
     pub sid: Option<u16>,
     pub tsid: Option<u16>,
     /// null = clear, number = set
+    #[serde(default, deserialize_with = "super::deserialize_present")]
     pub bon_space: Option<Option<u32>>,
+    #[serde(default, deserialize_with = "super::deserialize_present")]
     pub bon_channel: Option<Option<u32>>,
 }
 
@@ -1011,7 +1013,9 @@ pub struct BatchUpdateItem {
     pub nid: Option<u16>,
     pub sid: Option<u16>,
     pub tsid: Option<u16>,
+    #[serde(default, deserialize_with = "super::deserialize_present")]
     pub bon_space: Option<Option<u32>>,
+    #[serde(default, deserialize_with = "super::deserialize_present")]
     pub bon_channel: Option<Option<u32>>,
 }
 

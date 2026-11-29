@@ -57,23 +57,14 @@ pub struct SessionHistoryQuery {
     pub client_address: Option<String>,
 }
 
-/// Deserialize a present field (including `null`) as `Some(..)`.
-fn deserialize_present<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    Option::<T>::deserialize(deserializer).map(Some)
-}
-
 /// Client control override request.
 #[derive(Debug, Deserialize)]
 pub struct ClientControlOverrideRequest {
     // Field absent = leave unchanged, `null` = clear the override. Plain
     // serde maps `null` to the outer `None`, which made "clear" a no-op.
-    #[serde(default, deserialize_with = "deserialize_present")]
+    #[serde(default, deserialize_with = "super::deserialize_present")]
     pub override_priority: Option<Option<i32>>,
-    #[serde(default, deserialize_with = "deserialize_present")]
+    #[serde(default, deserialize_with = "super::deserialize_present")]
     pub override_exclusive: Option<Option<bool>>,
 }
 

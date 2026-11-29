@@ -692,8 +692,10 @@ pub struct UpdateEncodeProfileRequest {
     pub codec: Option<String>,
     pub container: Option<String>,
     /// `null` = clear to NULL, number = set, field omitted = leave alone.
+    #[serde(default, deserialize_with = "super::deserialize_present")]
     pub target_bitrate: Option<Option<i64>>,
     /// `null` = clear to NULL, string = set, field omitted = leave alone.
+    #[serde(default, deserialize_with = "super::deserialize_present")]
     pub extra_args: Option<Option<String>>,
     pub is_enabled: Option<bool>,
 }

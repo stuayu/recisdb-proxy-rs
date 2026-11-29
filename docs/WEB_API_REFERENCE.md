@@ -51,7 +51,7 @@ Webダッシュボードが使用するAPIの一覧。`/api/*` は、認証が�
 | GET | `/api/client-view` | 仮想チューニング空間のプレビュー |
 | GET | `/api/client-view/files/:kind` | TVTest・EDCB設定ファイル生成 |
 
-チャンネル更新・一括更新は `channel_name`、`priority`、`is_enabled`、`bon_driver_id`、`nid`、`sid`、`tsid`、`bon_space`、`bon_channel` を扱います。CSV更新でも同じ物理割当を反映します。
+チャンネル更新・一括更新は `channel_name`、`priority`、`is_enabled`、`bon_driver_id`、`nid`、`sid`、`tsid`、`bon_space`、`bon_channel` を扱います。`bon_space` / `bon_channel` は、キーを省略すると変更なし、`null` で消去、数値で設定です(空欄は `null` として送られます)。CSV更新でも同じ物理割当を反映します。
 
 ## アラート
 
@@ -68,12 +68,12 @@ Webダッシュボードが使用するAPIの一覧。`/api/*` は、認証が�
 | Method | Path | 用途 |
 | --- | --- | --- |
 | GET/POST | `/api/config` | 互換用一括設定 |
-| GET/POST | `/api/scan-config` | スキャン設定 |
+| GET/POST | `/api/scan-config` | スキャン設定。確認間隔は最大5秒以内、同時実行数は次回の確認時、タイムアウト等は次に開始するスキャンから反映(再起動不要) |
 | GET/POST | `/api/tuner-config` | チューナー最適化設定 |
 | GET/POST | `/api/tsreplace-config` | BNDPセッション向け外部エンコード設定 |
 | GET/POST | `/api/preview-config` | ブラウザプレビュー設定 |
 | GET/POST | `/api/encode-profiles` | エンコードプロファイル一覧・登録 |
-| POST/DELETE | `/api/encode-profiles/:id` | エンコードプロファイル更新・削除 |
+| POST/DELETE | `/api/encode-profiles/:id` | エンコードプロファイル更新・削除。`target_bitrate` / `extra_args` は、キーを省略すると変更なし、`null` で消去 |
 
 ## サーバー管理
 

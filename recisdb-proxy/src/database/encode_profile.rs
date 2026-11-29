@@ -1924,6 +1924,43 @@ mod tests {
     }
 
     #[test]
+    fn update_encode_profile_clears_target_bitrate_on_some_none() {
+        let db = Database::open_in_memory().unwrap();
+        let profile = db
+            .get_encode_profile_by_purpose("preview")
+            .unwrap()
+            .unwrap();
+        db.update_encode_profile(
+            profile.id,
+            None,
+            None,
+            None,
+            None,
+            Some(Some(4000)),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            db.get_encode_profile(profile.id)
+                .unwrap()
+                .unwrap()
+                .target_bitrate,
+            Some(4000)
+        );
+
+        db.update_encode_profile(profile.id, None, None, None, None, Some(None), None, None)
+            .unwrap();
+        assert_eq!(
+            db.get_encode_profile(profile.id)
+                .unwrap()
+                .unwrap()
+                .target_bitrate,
+            None
+        );
+    }
+
+    #[test]
     fn seed_preserves_null_generated_4k_args() {
         let db = Database::open_in_memory().unwrap();
         let profile = db

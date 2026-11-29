@@ -110,6 +110,11 @@ pub fn normalize_boncaslink_address(addr: &str) -> Result<String, String> {
     boncaslink::normalize_address(addr)
 }
 
+/// Drop registered BonCasLink readers whose names are not in `names`.
+pub fn retain_boncaslink_readers(names: &[String]) {
+    boncaslink::retain_registered_readers(names);
+}
+
 /// Register an address-specific virtual reader and return its PC/SC reader name.
 pub fn register_boncaslink_reader(addr: &str) -> Result<String, String> {
     boncaslink::register_reader(addr)
@@ -258,5 +263,30 @@ impl Write for StreamDecoder {
 
     fn flush(&mut self) -> std::io::Result<()> {
         self.inner.lock().unwrap().flush()
+    }
+}
+
+#[cfg(all(test, feature = "prioritized_card_reader"))]
+mod card_reader_name_tests {
+    use super::{set_card_reader_name, DEFAULT_CARD_READER};
+    use std::sync::Mutex;
+
+    fn current_default() -> Option<String> {
+        DEFAULT_CARD_READER
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Clearing the selection with an empty name must drop the process default,
+    /// so that the next decoder probes every reader again.
+    #[test]
+    fn empty_name_clears_the_default_reader() {
+        assert!(set_card_reader_name("b25-sys-test-reader"));
+        assert_eq!(current_default().as_deref(), Some("b25-sys-test-reader"));
+
+        assert!(set_card_reader_name(""));
+        assert_eq!(current_default(), None);
     }
 }

@@ -1442,6 +1442,54 @@ mod tests {
     }
 
     #[test]
+    fn update_channel_full_clears_bon_space_and_bon_channel_on_some_none() {
+        let db = Database::open_in_memory().unwrap();
+        let bon_driver_id = db.get_or_create_bon_driver("Test.dll").unwrap();
+        let info = create_test_channel(0x7FE8, 1024, 32736);
+        let id = db.insert_channel(bon_driver_id, &info).unwrap();
+
+        db.update_channel_full(
+            id,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(Some(7)),
+            Some(Some(9)),
+        )
+        .unwrap();
+        let set = db
+            .get_channel_by_key(bon_driver_id, 0x7FE8, 1024, 32736, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(set.bon_space, Some(7));
+
+        // `Some(None)` is an explicit clear and must write NULL.
+        db.update_channel_full(
+            id,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(None),
+            Some(None),
+        )
+        .unwrap();
+        let cleared = db
+            .get_channel_by_key(bon_driver_id, 0x7FE8, 1024, 32736, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cleared.bon_space, None);
+        assert_eq!(cleared.bon_channel, None);
+    }
+
+    #[test]
     fn test_get_channels_by_nid_tsid() {
         let db = Database::open_in_memory().unwrap();
         let bon_driver_id = db.get_or_create_bon_driver("Test.dll").unwrap();

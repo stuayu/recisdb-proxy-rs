@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use log::{debug, error, info, warn};
 use tokio::sync::Mutex;
-use tokio::time::interval;
+use tokio::time::{sleep, Instant};
 
 use crate::bondriver::BonDriverTuner;
 use crate::database::BonDriverRecord;
@@ -58,6 +58,47 @@ impl Default for ScanSchedulerConfig {
             ts_read_timeout_ms: 300000,
         }
     }
+}
+
+/// The limits that the scheduler re-reads from the database on every poll, so
+/// that a change saved from the dashboard applies without a restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ScanLimits {
+    check_interval_secs: u64,
+    max_concurrent_scans: usize,
+}
+
+/// Longest time the loop sleeps before it re-reads the configuration. A saved
+/// interval change then takes effect within this bound instead of only after
+/// the old (possibly hours-long) interval has elapsed.
+const CONFIG_POLL_MAX: Duration = Duration::from_secs(5);
+
+/// Shortest sleep between two looks at the configuration. It also keeps the
+/// loop from spinning when a check is overdue or the scheduler is paused.
+const CONFIG_POLL_MIN: Duration = Duration::from_secs(1);
+
+/// Check interval actually used. `0` is clamped to one second: with a zero
+/// interval the remaining time is always zero, so the loop would never sleep.
+fn check_interval_for(secs: u64) -> Duration {
+    Duration::from_secs(secs.max(1))
+}
+
+/// How long the loop sleeps before its next look at the configuration: the
+/// time left until the next check, capped at [`CONFIG_POLL_MAX`] and floored
+/// at [`CONFIG_POLL_MIN`]. `since_last` is the time since the previous check
+/// (`None` = never checked). Overdue or unknown gives the minimum.
+fn poll_period_for(check_interval: Duration, since_last: Option<Duration>) -> Duration {
+    let remaining = match since_last {
+        Some(elapsed) if elapsed < check_interval => check_interval - elapsed,
+        _ => Duration::ZERO,
+    };
+    remaining.min(CONFIG_POLL_MAX).max(CONFIG_POLL_MIN)
+}
+
+/// Whether a check is due. The first check (`since_last == None`) is always
+/// immediate, matching the first tick of the former `interval`.
+fn check_is_due(since_last: Option<Duration>, check_interval: Duration) -> bool {
+    since_last.map_or(true, |elapsed| elapsed >= check_interval)
 }
 
 /// Scan scheduler state.
@@ -109,45 +150,84 @@ impl ScanScheduler {
     }
 
     /// Run the scheduler loop.
+    ///
+    /// The loop re-reads the limits from the database on every wake-up and runs
+    /// a check once the (current) interval has passed since the previous one.
+    /// It sleeps until the next check is due, but never longer than
+    /// [`CONFIG_POLL_MAX`], so a saved change is picked up promptly.
     async fn run(&self) {
         info!(
             "ScanScheduler: Starting with check interval {} seconds",
             self.config.check_interval_secs
         );
 
-        let mut check_interval = interval(Duration::from_secs(self.config.check_interval_secs));
+        let mut last_check: Option<Instant> = None;
 
         loop {
-            check_interval.tick().await;
-
             // Check scheduler state
             let state = *self.state.lock().await;
-            match state {
-                SchedulerState::Stopped => {
-                    info!("ScanScheduler: Stopped");
-                    break;
-                }
-                SchedulerState::Paused => {
-                    debug!("ScanScheduler: Paused, skipping check");
-                    continue;
-                }
-                SchedulerState::Running => {
-                    // Continue with check
-                }
+            if state == SchedulerState::Stopped {
+                info!("ScanScheduler: Stopped");
+                break;
             }
 
-            // Check for due scans
-            if let Err(e) = self.check_and_scan().await {
-                error!("ScanScheduler: Error during scan check: {}", e);
+            let check_interval =
+                check_interval_for(self.current_limits().await.check_interval_secs);
+
+            match state {
+                SchedulerState::Paused => {
+                    debug!("ScanScheduler: Paused, skipping check");
+                }
+                SchedulerState::Running => {
+                    let now = Instant::now();
+                    let since_last = last_check.map(|at| now.duration_since(at));
+                    if check_is_due(since_last, check_interval) {
+                        last_check = Some(now);
+                        // Check for due scans
+                        if let Err(e) = self.check_and_scan().await {
+                            error!("ScanScheduler: Error during scan check: {}", e);
+                        }
+                    }
+                }
+                SchedulerState::Stopped => {}
+            }
+
+            // Measure again after the check has run, so the sleep is the time
+            // actually left until the next check.
+            let since_last = last_check.map(|at| Instant::now().duration_since(at));
+            sleep(poll_period_for(check_interval, since_last)).await;
+        }
+    }
+
+    /// Current check interval and concurrency limit.
+    ///
+    /// Read from the database every time. If the database cannot be read, the
+    /// values the process started with are used. The lock is released before
+    /// returning, so callers never await while holding it.
+    async fn current_limits(&self) -> ScanLimits {
+        let db = self.database.lock().await;
+        match db.get_scan_scheduler_config() {
+            Ok((check_interval_secs, max_concurrent_scans, _, _, _)) => ScanLimits {
+                check_interval_secs,
+                max_concurrent_scans,
+            },
+            Err(e) => {
+                debug!("ScanScheduler: config read failed, using startup values: {e}");
+                ScanLimits {
+                    check_interval_secs: self.config.check_interval_secs,
+                    max_concurrent_scans: self.config.max_concurrent_scans,
+                }
             }
         }
     }
 
     /// Check for due BonDrivers and initiate scans.
     async fn check_and_scan(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let max_concurrent = self.current_limits().await.max_concurrent_scans;
+
         // Check if we can start more scans
         let active = self.active_scans.load(std::sync::atomic::Ordering::SeqCst);
-        if active >= self.config.max_concurrent_scans {
+        if active >= max_concurrent {
             debug!("ScanScheduler: Max concurrent scans reached ({})", active);
             return Ok(());
         }
@@ -172,7 +252,7 @@ impl ScanScheduler {
         for driver in due_drivers {
             // Check again if we can start more scans
             let active = self.active_scans.load(std::sync::atomic::Ordering::SeqCst);
-            if active >= self.config.max_concurrent_scans {
+            if active >= max_concurrent {
                 break;
             }
 
@@ -1586,6 +1666,8 @@ async fn perform_scan(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn scan_budget_grows_with_the_channel_count() {
         let configured = std::time::Duration::from_secs(900);
@@ -1782,6 +1864,71 @@ mod tests {
         };
 
         assert!(scan_results_to_channel_infos(&[result]).is_empty());
+    }
+
+    #[test]
+    fn zero_check_interval_is_clamped_to_one_second() {
+        assert_eq!(check_interval_for(0), Duration::from_secs(1));
+        assert_eq!(check_interval_for(1), Duration::from_secs(1));
+        assert_eq!(check_interval_for(60), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn poll_period_sleeps_only_until_the_next_check() {
+        let secs = Duration::from_secs;
+        // 7s interval: 5s cap first, then the 2s that remain.
+        assert_eq!(poll_period_for(secs(7), Some(secs(0))), secs(5));
+        assert_eq!(poll_period_for(secs(7), Some(secs(5))), secs(2));
+
+        // 60s interval: the remaining time, then the minimum once overdue.
+        assert_eq!(poll_period_for(secs(60), Some(secs(58))), secs(2));
+        assert_eq!(poll_period_for(secs(60), None), secs(1));
+        assert_eq!(poll_period_for(secs(60), Some(secs(60))), secs(1));
+        assert_eq!(poll_period_for(secs(60), Some(secs(600))), secs(1));
+
+        // A 1s interval never sleeps longer than the interval.
+        assert_eq!(poll_period_for(secs(1), Some(secs(0))), secs(1));
+    }
+
+    #[test]
+    fn first_check_is_immediate_then_waits_for_the_interval() {
+        let interval = Duration::from_secs(60);
+        assert!(check_is_due(None, interval));
+        assert!(!check_is_due(Some(Duration::from_secs(0)), interval));
+        assert!(!check_is_due(Some(Duration::from_secs(59)), interval));
+        assert!(check_is_due(Some(Duration::from_secs(60)), interval));
+        assert!(check_is_due(Some(Duration::from_secs(600)), interval));
+    }
+
+    #[tokio::test]
+    async fn current_limits_follow_database_updates() {
+        let db = Arc::new(Mutex::new(
+            crate::database::Database::open_in_memory().unwrap(),
+        ));
+        let scheduler = ScanScheduler::new(
+            db.clone(),
+            Arc::new(TunerPool::new(1)),
+            ScanSchedulerConfig::default(),
+        );
+        assert_eq!(
+            scheduler.current_limits().await,
+            ScanLimits {
+                check_interval_secs: 60,
+                max_concurrent_scans: 1,
+            }
+        );
+
+        db.lock()
+            .await
+            .update_scan_scheduler_config(15, 3, 900, 500, 300000)
+            .unwrap();
+        assert_eq!(
+            scheduler.current_limits().await,
+            ScanLimits {
+                check_interval_secs: 15,
+                max_concurrent_scans: 3,
+            }
+        );
     }
 
     #[test]
