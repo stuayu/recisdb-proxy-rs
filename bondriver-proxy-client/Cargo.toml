@@ -31,6 +31,11 @@ once_cell = "1.19"
 parking_lot = "0.12"
 chrono = "0.4"
 
+# Cloudflare Tunnel 経由 (wss://) の接続
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+rustls_ws = { package = "rustls", version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "0.26"
+
 # TLS support (optional)
 tokio-rustls = { version = "0.25", optional = true }
 rustls = { version = "0.22", optional = true }

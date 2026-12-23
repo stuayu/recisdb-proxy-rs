@@ -10,6 +10,7 @@ import NodesView from './components/NodesView.vue'
 import AlertsView from './components/AlertsView.vue'
 import ResourceView from './components/ResourceView.vue'
 import SessionHistoryView from './components/SessionHistoryView.vue'
+import AccessTokensView from './components/AccessTokensView.vue'
 import EncodeProfilesView from './components/EncodeProfilesView.vue'
 import LogsView from './components/LogsView.vue'
 import { api, ApiError, setApiToken } from './api'
@@ -23,6 +24,7 @@ const tabs = [
   { id: 'client-guide', label: 'クライアント設定', icon: '⚙' },
   { id: 'scan-history', label: 'スキャン履歴', icon: '↻' },
   { id: 'session-history', label: 'セッション履歴', icon: '◷' },
+  { id: 'access-tokens', label: '接続トークン', icon: '⚿' },
   { id: 'alerts', label: 'アラート', icon: '!' },
   { id: 'settings', label: '設定', icon: '◉' },
   { id: 'encode-profiles', label: 'エンコード', icon: '▶' },
@@ -450,6 +452,7 @@ onUnmounted(() => {
           storage-key="columns:scan-history"
         />
         <SessionHistoryView v-else-if="active === 'session-history'" />
+        <AccessTokensView v-else-if="active === 'access-tokens'" />
         <AlertsView v-else-if="active === 'alerts'" />
         <SettingsView v-else-if="active === 'settings'" />
         <EncodeProfilesView v-else-if="active === 'encode-profiles'" />

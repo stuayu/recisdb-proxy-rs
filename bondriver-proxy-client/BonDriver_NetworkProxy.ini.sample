@@ -23,6 +23,20 @@
 ; recisdb-proxy サーバーのアドレスを指定してください
 Address = 127.0.0.1:40070
 
+; カンマ区切りで複数指定すると、同時に接続を試して最適な経路を使います。
+; 優先順は LAN → Tailscale 直結 → Cloudflare → Tailscale 中継 (DERP) です。
+; wss:// は Cloudflare Tunnel 経由 (サーバー側で [web] bndp_token が必要)。
+; Address = 192.168.1.50:40070, 100.64.0.1:40070, wss://tuner.example.com/bndp
+
+; --- wss:// 接続で使う項目 ---
+; ProxyToken = サーバーの bndp_token と同じ値
+; CFAccessClientId = Cloudflare Access のサービストークン ID
+; CFAccessClientSecret = 同シークレット
+; ClientName = サーバーのログに残す名前 (省略時は PC 名)
+
+; tailscale コマンドが既定の場所に無い場合のパス
+; TailscalePath =
+
 ; =====================================================
 ; チューナー選択
 ; =====================================================

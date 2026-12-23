@@ -7,6 +7,7 @@
 //! keep working unchanged.
 
 mod alerts;
+mod bndp_tokens;
 mod bondrivers;
 mod channels;
 mod client_view;
@@ -24,6 +25,7 @@ mod system_metrics;
 mod tuners;
 mod update;
 
+pub use bndp_tokens::*;
 pub use alerts::*;
 pub use bondrivers::*;
 pub use channels::*;

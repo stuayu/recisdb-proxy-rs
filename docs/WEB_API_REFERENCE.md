@@ -17,6 +17,15 @@ Webダッシュボードが使用するAPIの一覧。`/api/*` は、認証が�
 | POST | `/api/client/:id/controls` | 優先度・排他制御の上書き |
 | GET | `/api/session-history` | セッション履歴 |
 
+## 接続トークンと監査ログ
+
+| Method | Path | 用途 |
+| --- | --- | --- |
+| GET | `/api/bndp-tokens` | `/bndp` のトークン一覧 (ハッシュは返さない) |
+| POST | `/api/bndp-tokens` | 発行。body `{"name": "..."}`。平文はこの応答だけ |
+| DELETE | `/api/bndp-tokens/:id` | 失効 (接続中のセッションも切断) |
+| GET | `/api/channel-audit` | 選局の監査ログ。`token_id` `page` `per_page` |
+
 ## BonDriver
 
 | Method | Path | 用途 |
