@@ -95,6 +95,11 @@ pub struct SessionInfo {
     pub addr: String,
     /// Client hostname (reverse DNS).
     pub host: Option<String>,
+    /// `/bndp` の認証に使ったトークン (WebSocket 接続のみ)。
+    pub token_id: Option<i64>,
+    pub token_name: Option<String>,
+    /// クライアントの自己申告名 (WebSocket 接続のみ)。
+    pub client_name: Option<String>,
     /// Current tuner path (if any).
     pub tuner_path: Option<String>,
     /// Current channel info (if any).
@@ -274,6 +279,9 @@ impl SessionRegistry {
             protocol,
             addr: addr.to_string(),
             host,
+            token_id: None,
+            token_name: None,
+            client_name: None,
             tuner_path: None,
             channel_info: None,
             channel_name: None,
@@ -536,6 +544,25 @@ impl SessionRegistry {
                 signal_level,
             );
         }
+    }
+
+    /// WebSocket 経由のセッションに、認証情報を紐づける。
+    pub async fn set_identity(&self, id: u64, token_id: i64, token_name: String, client_name: String) {
+        if let Some(info) = self.sessions.write().await.get_mut(&id) {
+            info.token_id = Some(token_id);
+            info.token_name = Some(token_name);
+            info.client_name = Some(client_name).filter(|n| !n.is_empty());
+        }
+    }
+
+    /// 1 件だけ取得する (`get_all` と違い claim の集計はしない)。
+    pub async fn identity(&self, id: u64) -> (Option<i64>, Option<String>, Option<String>) {
+        self.sessions
+            .read()
+            .await
+            .get(&id)
+            .map(|s| (s.token_id, s.token_name.clone(), s.client_name.clone()))
+            .unwrap_or_default()
     }
 
     /// Request remote shutdown for a session.
@@ -828,6 +855,9 @@ mod tests {
             protocol: SessionProtocol::Bndp,
             addr: "127.0.0.1:1".to_string(),
             host: None,
+            token_id: None,
+            token_name: None,
+            client_name: None,
             tuner_path: None,
             channel_info: None,
             channel_name: None,

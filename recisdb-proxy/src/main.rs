@@ -1017,6 +1017,37 @@ async fn run_server(
     if let Some(node_state) = node_transport_for_web.clone() {
         epg_scheduler.set_remote_state(node_state).await;
     }
+    // `/bndp` は Web 画面とは別のポートで待ち受ける (こちらだけを公開する)。
+    if let Some(value) = file_config.websocket.listen.as_deref().filter(|v| !v.is_empty()) {
+        let ws_addr: SocketAddr = value
+            .parse()
+            .map_err(|e| format!("[websocket] listen: invalid address {value:?}: {e}"))?;
+        let ws_listener = recisdb_proxy::server::listener::bind_with_retry(ws_addr).await?;
+        let ws_app = web::bndp_ws::router(web::bndp_ws::BndpWsConfig {
+            listen_addr,
+            database: db.clone(),
+        });
+        tokio::spawn(async move {
+            if let Err(e) = axum::serve(
+                ws_listener,
+                ws_app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            {
+                error!("WebSocket listener stopped: {}", e);
+            }
+        });
+        info!("BNDP over WebSocket listening on ws://{}/bndp", ws_addr);
+    }
+    match db
+        .lock()
+        .await
+        .prune_channel_audit(recisdb_proxy::database::AUDIT_RETENTION_DAYS)
+    {
+        Ok(n) if n > 0 => info!("Pruned {} old channel audit entries", n),
+        Ok(_) => {}
+        Err(e) => error!("Failed to prune the channel audit: {}", e),
+    }
     tokio::spawn(async move {
         match web::start_web_server(
             web_listen_addr,

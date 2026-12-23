@@ -330,6 +330,11 @@ fn load_from_ini(path: &PathBuf) -> Option<ConnectionConfig> {
         tls_ca_cert,
         single_service,
         stream_class,
+        cf_access_client_id: non_empty(section.get("CFAccessClientId")),
+        cf_access_client_secret: non_empty(section.get("CFAccessClientSecret")),
+        proxy_token: non_empty(section.get("ProxyToken")),
+        client_name: non_empty(section.get("ClientName")).or_else(default_client_name),
+        tailscale_path: non_empty(section.get("TailscalePath")),
     })
 }
 
@@ -391,7 +396,25 @@ fn load_from_env() -> ConnectionConfig {
             .ok()
             .map(|s| parse_stream_class(&s))
             .unwrap_or(StreamClass::View),
+        cf_access_client_id: env_value("BONDRIVER_PROXY_CF_ACCESS_CLIENT_ID"),
+        cf_access_client_secret: env_value("BONDRIVER_PROXY_CF_ACCESS_CLIENT_SECRET"),
+        proxy_token: env_value("BONDRIVER_PROXY_TOKEN"),
+        client_name: env_value("BONDRIVER_PROXY_CLIENT_NAME").or_else(default_client_name),
+        tailscale_path: env_value("BONDRIVER_PROXY_TAILSCALE_PATH"),
     }
+}
+
+fn non_empty(value: Option<&String>) -> Option<String> {
+    value.filter(|v| !v.is_empty()).cloned()
+}
+
+fn env_value(name: &str) -> Option<String> {
+    non_empty(std::env::var(name).ok().as_ref())
+}
+
+/// PC 名。
+fn default_client_name() -> Option<String> {
+    env_value("COMPUTERNAME").or_else(|| env_value("HOSTNAME"))
 }
 
 #[cfg(test)]

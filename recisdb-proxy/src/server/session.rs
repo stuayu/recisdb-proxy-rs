@@ -184,6 +184,26 @@ use crate::server::session_backpressure::{
 };
 use crate::server::ts_queue::{budget_bytes, TsWriteQueue};
 
+/// 監査ログに残す選局要求の内容。選局でなければ `None`。
+fn describe_channel_request(msg: &ClientMessage) -> Option<String> {
+    match msg {
+        ClientMessage::SetChannel { channel, .. } => Some(format!("channel={channel}")),
+        ClientMessage::SetChannelSpace { space, channel, .. } => {
+            Some(format!("space={space} channel={channel}"))
+        }
+        ClientMessage::SetChannelSpaceInGroup {
+            group_name,
+            space_idx,
+            channel,
+            ..
+        } => Some(format!("group={group_name} space={space_idx} channel={channel}")),
+        ClientMessage::SelectLogicalChannel { nid, tsid, sid } => {
+            Some(format!("nid={nid} tsid={tsid} sid={sid:?}"))
+        }
+        _ => None,
+    }
+}
+
 /// A client session.
 pub struct Session {
     /// Unique session ID.
@@ -291,6 +311,8 @@ pub struct Session {
     signal_level_sum: f64,
     /// Session history DB ID.
     session_history_id: Option<i64>,
+    /// 直近の選局要求に成功を返したか (監査ログ用)。
+    last_select_ok: bool,
     /// Disconnect reason.
     disconnect_reason: Option<String>,
     /// Current BonDriver ID (if resolved).
@@ -411,6 +433,7 @@ impl Session {
             signal_samples: 0,
             signal_level_sum: 0.0,
             session_history_id: None,
+            last_select_ok: false,
             disconnect_reason: None,
             current_bon_driver_id: None,
             last_db_flush: std::time::Instant::now(),
@@ -1485,6 +1508,9 @@ impl Session {
 
     /// Handle a client message. Returns false to close the session.
     async fn handle_message(&mut self, msg: ClientMessage) -> std::io::Result<bool> {
+        // 選局要求は、拒否されたものも含めて監査ログに残す。
+        let audit_request = describe_channel_request(&msg);
+        self.last_select_ok = false;
         match msg {
             ClientMessage::Hello {
                 version,
@@ -1567,6 +1593,9 @@ impl Session {
             ClientMessage::SetServiceFilter { single_service } => {
                 self.handle_set_service_filter(single_service).await?;
             }
+        }
+        if let Some(request) = audit_request {
+            self.record_channel_audit(request).await;
         }
         Ok(true)
     }
@@ -3524,7 +3553,46 @@ impl Session {
     ///
     /// Control messages are sent on a separate priority channel so they
     /// are not delayed behind a large queue of TS data frames.
+    async fn record_channel_audit(&mut self, request: String) {
+        let (token_id, token_name, client_name) = self.session_registry.identity(self.id).await;
+        let entry = crate::database::ChannelAudit {
+            session_id: self.id as i64,
+            client_address: self.addr.to_string(),
+            token_id,
+            token_name,
+            client_name,
+            tuner_path: self.current_tuner_path.clone(),
+            request,
+            success: self.last_select_ok,
+            channel_info: self.current_channel_info.clone(),
+            channel_name: self.current_channel_name.clone(),
+            ..Default::default()
+        };
+        info!(
+            "[audit] select session={} addr={} token={:?} client={:?} request=\"{}\" success={} channel={:?} name={:?}",
+            entry.session_id,
+            entry.client_address,
+            entry.token_name,
+            entry.client_name,
+            entry.request,
+            entry.success,
+            entry.channel_info,
+            entry.channel_name,
+        );
+        if let Err(e) = self.database.lock().await.insert_channel_audit(&entry) {
+            warn!("[Session {}] Failed to write the channel audit: {}", self.id, e);
+        }
+    }
+
     async fn send_message(&mut self, msg: ServerMessage) -> std::io::Result<()> {
+        if matches!(
+            msg,
+            ServerMessage::SetChannelAck { success: true, .. }
+                | ServerMessage::SetChannelSpaceAck { success: true, .. }
+                | ServerMessage::SelectLogicalChannelAck { success: true, .. }
+        ) {
+            self.last_select_ok = true;
+        }
         trace!("[Session {}] Sending: {:?}", self.id, msg);
 
         let encoded = encode_server_message(&msg)

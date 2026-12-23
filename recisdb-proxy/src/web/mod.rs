@@ -2,6 +2,7 @@
 
 pub mod api;
 pub mod auth;
+pub mod bndp_ws;
 pub mod channel_files;
 pub mod dashboard;
 pub mod mirakurun;
@@ -131,6 +132,12 @@ fn build_api_router() -> Router<Arc<WebState>> {
         .route("/client/:id/disconnect", post(api::disconnect_client))
         .route("/client/:id/controls", post(api::override_client_controls))
         .route("/session-history", get(api::get_session_history))
+        .route(
+            "/bndp-tokens",
+            get(api::list_bndp_tokens).post(api::create_bndp_token),
+        )
+        .route("/bndp-tokens/:id", delete(api::revoke_bndp_token))
+        .route("/channel-audit", get(api::get_channel_audit))
         // BonDriver API
         .route("/bondrivers", get(api::get_bondrivers))
         .route("/bondriver", post(api::create_bondriver))

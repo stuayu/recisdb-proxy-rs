@@ -752,3 +752,14 @@ TLS 設定 (`[tls]`) は **現状サーバー側で機能しない** (パース�
 | [ARCHITECTURE.md](ARCHITECTURE.md) | recisdb-rs (CLI) の内部設計 |
 | [migrations/](migrations/) | DB スキーマ変更の参考 SQL |
 | [archive/](archive/) | 時点レポート (旧計画・実装進捗・修正記録)。正本ではない |
+
+## WebSocket 経由の BNDP (`/bndp`)
+
+- `[websocket] listen` を設定したときだけ、Web 画面とは別の待受で `/bndp` のみを公開する。
+  中身は BNDP そのもので、サーバー内の BNDP listener へ中継する (プロトコル変更なし)。
+- 認証は拠点・利用者ごとの Bearer トークン (`bndp_tokens`、保存は SHA-256 のみ)。
+  失効は接続中のセッションの切断を伴う。
+- 本当の接続元は、ループバックから来た `Cf-Connecting-IP` だけを信用し、
+  `server/forwarded.rs` で listener へ渡す。
+- 選局要求は成否を含めて `channel_audit` に残す (BNDP のみ。HTTP 視聴 API は `session_history`)。
+- 直接の TCP (40070) は従来どおり認証なし。公開してはならない。

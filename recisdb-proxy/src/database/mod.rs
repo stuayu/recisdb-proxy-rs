@@ -6,6 +6,7 @@
 //! - Scan history and statistics
 
 mod alert;
+mod bndp_token;
 mod bon_driver;
 mod channel;
 mod driver_quality;
@@ -16,6 +17,7 @@ mod models;
 mod program;
 mod schema;
 mod session_history;
+pub use bndp_token::{BndpToken, ChannelAudit, AUDIT_RETENTION_DAYS};
 
 pub use encode_profile::{
     preview_4k_encode_args_ffmpeg, preview_4k_encode_args_ffmpeg_hwdec,
@@ -330,6 +332,10 @@ impl Database {
             "043_programs_content_genres",
             Database::migration_043_programs_content_genres,
         ),
+        (
+            "044_bndp_tokens_and_channel_audit",
+            Database::migration_044_bndp_tokens_and_channel_audit,
+        ),
     ];
 
     /// EPG automatic collection is runtime state. Keep it in SQLite so a
@@ -359,6 +365,11 @@ impl Database {
     fn migration_042_programs_audio_video_components(&self) -> Result<()> {
         self.add_column_if_not_exists("programs", "audios", "TEXT")?;
         self.add_column_if_not_exists("programs", "video", "TEXT")
+    }
+
+    fn migration_044_bndp_tokens_and_channel_audit(&self) -> Result<()> {
+        self.conn.execute_batch(bndp_token::SCHEMA)?;
+        Ok(())
     }
 
     fn migration_043_programs_content_genres(&self) -> Result<()> {
