@@ -233,8 +233,14 @@ mod tests {
     fn a_tiny_measurement_cannot_starve_the_queue() {
         let default = 24_000_000;
         // 0.7 Mbps measured at stream start would have left 700 KB.
-        assert_eq!(session_budget_bytes(Some(700_000), default, 8000), 12_000_000);
-        assert_eq!(session_budget_bytes(Some(30_000_000), default, 8000), 30_000_000);
+        assert_eq!(
+            session_budget_bytes(Some(700_000), default, 8000),
+            12_000_000
+        );
+        assert_eq!(
+            session_budget_bytes(Some(30_000_000), default, 8000),
+            30_000_000
+        );
         assert_eq!(session_budget_bytes(None, default, 8000), 24_000_000);
     }
 

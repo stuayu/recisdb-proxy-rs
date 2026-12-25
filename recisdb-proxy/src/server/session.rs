@@ -3812,8 +3812,8 @@ impl Drop for Session {
 
 #[cfg(test)]
 mod tests {
-    use crate::server::ts_queue::budget_bytes;
     use super::*;
+    use crate::server::ts_queue::budget_bytes;
 
     #[test]
     fn sid_placeholder_session_uses_only_the_current_service() {
