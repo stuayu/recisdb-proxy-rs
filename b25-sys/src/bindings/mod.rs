@@ -24,8 +24,12 @@ pin_project! {
     pub(crate) struct InnerDecoder {
         #[pin]
         pub dec: NonNull<ARIB_STD_B25>,
+        // Card state owned by Rust (working-key path); released by its Drop.
         #[pin]
         cas: Option<Box<B_CAS_CARD>>,
+        // Card state allocated by libaribb25 (`create_b_cas_card`). C owns the
+        // memory, so it is released through its own function and never boxed.
+        native_cas: Option<NonNull<B_CAS_CARD>>,
         // Buffer for excess decoded data that could not fit in the caller's
         // buf during a previous read() call.
         // The C-side get() returns all accumulated decoder output at once and
@@ -37,9 +41,14 @@ pin_project! {
     }
     impl PinnedDrop for InnerDecoder {
         fn drop(this: Pin<&mut Self>) {
-            //Release the decoder instance
-            if let Some(cas) = this.get_mut().cas.take() {
-                drop(cas)
+            // Order matters: the decoder keeps a pointer to the card, so it
+            // goes first. `release` frees the whole C instance (including the
+            // work buffers, which grow to megabytes); `dec` dangles afterwards.
+            let this = this.get_mut();
+            unsafe { this.dec.as_mut().release() };
+            drop(this.cas.take());
+            if let Some(cas) = this.native_cas.take() {
+                unsafe { release_native_card(cas.as_ptr()) };
             }
 
             debug!("InnerDecoder has been released.")
@@ -47,10 +56,34 @@ pin_project! {
     }
 }
 
+/// Disconnects the card and frees a `create_b_cas_card` instance.
+unsafe fn release_native_card(cas: *mut B_CAS_CARD) {
+    if let Some(release) = (*cas).release {
+        release(cas.cast());
+    }
+}
+
+/// Frees a decoder that never became an `InnerDecoder`.
+struct PendingDecoder(NonNull<ARIB_STD_B25>);
+
+impl PendingDecoder {
+    fn into_inner(self) -> NonNull<ARIB_STD_B25> {
+        std::mem::ManuallyDrop::new(self).0
+    }
+}
+
+impl Drop for PendingDecoder {
+    fn drop(&mut self) {
+        unsafe { self.0.as_mut().release() };
+    }
+}
+
 impl InnerDecoder {
     #[allow(unused_variables)]
     pub(crate) unsafe fn new(key: bool) -> Result<Self, Error> {
-        let dec = arib_std_b25::create_arib_std_b25();
+        let dec = NonNull::new(arib_std_b25::create_arib_std_b25())
+            .map(PendingDecoder)
+            .ok_or_else(|| Error::new(ErrorKind::OutOfMemory, "create_arib_std_b25 failed"))?;
 
         #[cfg(feature = "block00cbc")]
         if key {
@@ -60,37 +93,40 @@ impl InnerDecoder {
     }
 
     #[cfg(feature = "block00cbc")]
-    unsafe fn new_with_key(dec: *mut ARIB_STD_B25) -> Result<Self, Error> {
+    unsafe fn new_with_key(dec: PendingDecoder) -> Result<Self, Error> {
         let mut cas = B_CAS_CARD::default();
         //Allocate private data inside B_CAS_CARD
         cas.initialize()?;
         let ret = Self {
-            dec: NonNull::new(dec).unwrap(),
+            dec: dec.into_inner(),
             cas: Some(Box::new(cas)),
+            native_cas: None,
             pending_data: Vec::new(),
             pending_offset: 0,
         };
         ret.dec.as_ref().set_b_cas_card(ret.cas.as_ref().unwrap());
         Ok(ret)
     }
-    unsafe fn new_without_key(dec: *mut ARIB_STD_B25) -> Result<Self, Error> {
-        let cas = arib_std_b25::create_b_cas_card();
-        if cas.is_null() {
-            Err(Error::new(
+    unsafe fn new_without_key(dec: PendingDecoder) -> Result<Self, Error> {
+        let Some(cas) = NonNull::new(arib_std_b25::create_b_cas_card()) else {
+            return Err(Error::new(
                 ErrorKind::Other,
                 AribB25DecoderError::ARIB_STD_B25_ERROR_EMPTY_B_CAS_CARD,
-            ))
-        } else {
-            // Initialize the CAS card
-            (*cas).initialize()?;
-            (*dec).set_b_cas_card(&*cas);
-            Ok(Self {
-                dec: NonNull::new(dec).unwrap(),
-                cas: None,
-                pending_data: Vec::new(),
-                pending_offset: 0,
-            })
+            ));
+        };
+        // Initialize the CAS card
+        if let Err(e) = (*cas.as_ptr()).initialize() {
+            release_native_card(cas.as_ptr());
+            return Err(e);
         }
+        dec.0.as_ref().set_b_cas_card(&*cas.as_ptr());
+        Ok(Self {
+            dec: dec.into_inner(),
+            cas: None,
+            native_cas: Some(cas),
+            pending_data: Vec::new(),
+            pending_offset: 0,
+        })
     }
 }
 
