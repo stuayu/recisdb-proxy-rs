@@ -344,6 +344,9 @@ fn b25_decoder_options() -> DecoderOptions {
     }
 }
 
+/// A decoder that keeps panicking is not rebuilt for the rest of the reader.
+const MAX_B25_PANICS: u32 = 3;
+
 /// Closing a reader for longer than this is worth a warning.
 const SLOW_CLOSE_MS: u64 = 500;
 
@@ -1287,6 +1290,22 @@ impl SharedTuner {
         *self.reader_handle.lock().await = Some(handle);
     }
 
+    /// Sleep for `ms`, waking early if the reader was asked to stop. Returns
+    /// `false` in that case.
+    fn sleep_unless_stopping(&self, ms: u64) -> bool {
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+        loop {
+            if self.state() == ReaderState::Stopping {
+                return false;
+            }
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return true;
+            }
+            std::thread::sleep(left.min(std::time::Duration::from_millis(50)));
+        }
+    }
+
     pub(crate) fn run_bondriver_reader_with_tuner<T: TsSource>(
         shared: Arc<Self>,
         tuner: T,
@@ -1364,10 +1383,18 @@ impl SharedTuner {
                             elapsed,
                             e
                         );
-                        std::thread::sleep(std::time::Duration::from_millis(
-                            startup_config.set_channel_retry_interval_ms,
-                        ));
-                        continue;
+                        if shared
+                            .sleep_unless_stopping(startup_config.set_channel_retry_interval_ms)
+                        {
+                            continue;
+                        }
+                        info!(
+                            "[SharedTuner] Stop requested while retrying SetChannel for {:?}",
+                            shared.key
+                        );
+                        shared.stop_and_release_slot();
+                        let _ = ready_tx.send(Err("stopped while setting the channel".to_string()));
+                        return;
                     }
 
                     if e.kind() == std::io::ErrorKind::AddrNotAvailable {
@@ -1480,6 +1507,11 @@ impl SharedTuner {
         // Track decoder state
         let mut b25_needs_reset = false;
         let mut consecutive_b25_errors = 0;
+        let mut b25_panicked = false;
+        let mut b25_panics = 0;
+        // A replacement decoder being built off the read thread: opening the
+        // card can take seconds, and TS data is lost if reading stops.
+        let mut b25_rebuild: Option<std::thread::JoinHandle<SendB25>> = None;
 
         // Reset packet counter for the new channel
         shared.reset_packet_count();
@@ -1822,6 +1854,11 @@ impl SharedTuner {
                     // 起動時失敗や後発のカード準備完了から復帰できるよう、
                     // Mutex確認とデコーダ生成を30秒間隔に制限する。
                     let now = std::time::Instant::now();
+                    if b25_rebuild.as_ref().is_some_and(|h| h.is_finished()) {
+                        if let Some(Ok(SendB25(decoder))) = b25_rebuild.take().map(|h| h.join()) {
+                            b25 = decoder;
+                        }
+                    }
                     let check_interval = if b25.is_none() {
                         B25_STATE_POLL_WHILE_RAW
                     } else {
@@ -1843,6 +1880,8 @@ impl SharedTuner {
                             }
                         }
                         if b25.is_none()
+                            && b25_rebuild.is_none()
+                            && b25_panics < MAX_B25_PANICS
                             && decoder_retry_allowed(
                                 startup_config.b25_enabled,
                                 startup_config.b25_card_reader.is_some(),
@@ -1852,16 +1891,19 @@ impl SharedTuner {
                             )
                         {
                             b25_last_attempt = Some(now);
-                            b25 = init_b25_with_deadline(
-                                DecoderOptions {
-                                    strip: true,
-                                    emm: true,
-                                    simd: true,
-                                    round: 4,
-                                    enable_working_key: false,
-                                },
-                                startup_config.b25_card_reader.as_deref(),
-                            );
+                            let card_reader = startup_config.b25_card_reader.clone();
+                            b25_rebuild = std::thread::Builder::new()
+                                .name("b25-init".into())
+                                .spawn(move || {
+                                    SendB25(init_b25_with_deadline(
+                                        b25_decoder_options(),
+                                        card_reader.as_deref(),
+                                    ))
+                                })
+                                .map_err(|e| {
+                                    warn!("[SharedTuner] Failed to spawn b25-init thread: {}", e)
+                                })
+                                .ok();
                         }
                     }
 
@@ -1927,11 +1969,14 @@ impl SharedTuner {
                                     }
                                     let data = Bytes::copy_from_slice(raw);
                                     shared.mark_data_sent();
-                                    let _ = shared.tx.send(data);
+                                    if shared.tx.send(data).is_err() {
+                                        broadcast_send_errors += 1;
+                                    }
                                 }
                                 Err(_panic_err) => {
                                     error!("[SharedTuner] PANIC in B25 decoder push - disabling decoder and falling back to raw TS");
                                     b25_needs_reset = true;
+                                    b25_panicked = true;
 
                                     // Fall back to raw TS
                                     let packet_count = (n / 188) as u64;
@@ -1940,7 +1985,9 @@ impl SharedTuner {
                                     }
                                     let data = Bytes::copy_from_slice(raw);
                                     shared.mark_data_sent();
-                                    let _ = shared.tx.send(data);
+                                    if shared.tx.send(data).is_err() {
+                                        broadcast_send_errors += 1;
+                                    }
                                 }
                             }
                         } else {
@@ -1951,7 +1998,9 @@ impl SharedTuner {
                             }
                             let data = Bytes::copy_from_slice(raw);
                             shared.mark_data_sent();
-                            let _ = shared.tx.send(data);
+                            if shared.tx.send(data).is_err() {
+                                broadcast_send_errors += 1;
+                            }
                         }
                     } else {
                         // No B25 decoder, use raw TS
@@ -1961,7 +2010,29 @@ impl SharedTuner {
                         }
                         let data = Bytes::copy_from_slice(raw);
                         shared.mark_data_sent();
-                        let _ = shared.tx.send(data);
+                        if shared.tx.send(data).is_err() {
+                            broadcast_send_errors += 1;
+                        }
+                    }
+
+                    if b25_needs_reset {
+                        // Dropping it lets the retry above build a fresh one.
+                        let broken = SendB25(b25.take());
+                        if b25_panicked {
+                            // Its C state may be corrupt: leak it rather than
+                            // run the C release on it.
+                            b25_panics += 1;
+                            std::mem::forget(broken);
+                        } else if let Err(e) = std::thread::Builder::new()
+                            .name("b25-drop".into())
+                            .spawn(move || drop(broken))
+                        {
+                            warn!("[SharedTuner] Failed to spawn b25-drop thread: {}", e);
+                        }
+                        b25_needs_reset = false;
+                        b25_panicked = false;
+                        consecutive_b25_errors = 0;
+                        b25_last_attempt = Some(std::time::Instant::now());
                     }
 
                     // Update signal level and log periodically
@@ -3305,6 +3376,23 @@ mod tests {
         // before ending (see other tests' comments) — safe to call even
         // though the reader has already self-terminated.
         shared.stop_reader().await;
+    }
+
+    #[tokio::test]
+    async fn a_stop_request_ends_the_set_channel_retries() {
+        let shared = SharedTuner::new(ChannelKey::simple("/dev/set-channel-stop", 1), 2);
+        let config = ReaderStartupConfig {
+            set_channel_retry_interval_ms: 10_000,
+            set_channel_retry_timeout_ms: 30_000,
+            ..test_startup_config()
+        };
+        let source = FakeTsSource::new()
+            .with_set_channel_error(std::io::ErrorKind::AddrNotAvailable);
+        let ready_rx = shared.spawn_fake_reader(source, 0, 1, config).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        assert!(shared.stop_reader().await, "the retry loop must notice the stop");
+        assert!(ready_rx.await.expect("ready channel closed").is_err());
     }
 
     /// `timing::reader_ready_timeout` is exercised in isolation in
