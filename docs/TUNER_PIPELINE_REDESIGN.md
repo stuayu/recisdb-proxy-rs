@@ -379,7 +379,7 @@ P2b に残した (下記)。
 
   | 定数 | 値 | 根拠 |
   |---|---|---|
-  | `STOP_READER_TIMEOUT_MS` | 1000ms | `stop_reader()` の handle ロック取得・join の各タイムアウト。読み取りループの stop チェック間隔 (100ms) の約5倍のマージン |
+  | `STOP_READER_TIMEOUT_MS` | 3000ms | `stop_reader()` の handle ロック取得・join の各タイムアウト。停止にはドライバを閉じる時間も含まれ、プロキシ系 DLL の Release は約1秒かかる |
   | `WAIT_TS_STREAM_POLL_MS` | 100ms | 読み取りループの `wait_ts_stream` ポーリング間隔 |
   | `WAIT_FIRST_DATA_POLL_MS` | 50ms | `wait_first_data` のポーリング間隔 |
   | `EALREADY_RETRY_SLEEP_MS` | 300ms | `channel_resolve` の EALREADY 再試行前、evict した idle リーダーの fd が実際に閉じるまでの猶予 |
