@@ -855,6 +855,15 @@ async fn run_server(
     // Start web dashboard server
     let web_db = db.clone();
     let web_tuner_pool = Arc::clone(server.tuner_pool());
+    let swept_pool = Arc::clone(server.tuner_pool());
+    tokio::spawn(async move {
+        let mut suspects = Vec::new();
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+        loop {
+            ticker.tick().await;
+            swept_pool.sweep_orphans(&mut suspects).await;
+        }
+    });
     // Same shared encoder pool every BNDP session uses (STREAMING_DESIGN.md
     // §5/§6 P4/P5), so an HTTP `?profile=preview` request and a TVTest
     // session watching the same channel join one running encoder chain.

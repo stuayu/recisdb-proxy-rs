@@ -672,6 +672,8 @@ pub struct SharedEncoder {
     input_lagged_chunks: AtomicU64,
     last_input_at: std::sync::Mutex<Instant>,
     last_output_at: std::sync::Mutex<Instant>,
+    /// Set while the feeder is blocked writing to the chain's stdin.
+    writing_since: std::sync::Mutex<Option<Instant>>,
     read_timeout: Duration,
     tasks: tokio::sync::Mutex<Option<EncoderTasks>>,
     /// Semaphore permit occupying one of `max_concurrent_encoders` slots.
@@ -729,6 +731,7 @@ impl SharedEncoder {
             input_lagged_chunks: AtomicU64::new(0),
             last_input_at: std::sync::Mutex::new(now),
             last_output_at: std::sync::Mutex::new(now),
+            writing_since: std::sync::Mutex::new(None),
             read_timeout,
             tasks: tokio::sync::Mutex::new(None),
             _permit: permit,
@@ -763,7 +766,10 @@ impl SharedEncoder {
             match tuner_rx.recv().await {
                 Ok(data) => {
                     *shared.last_input_at.lock().unwrap() = Instant::now();
-                    if let Err(e) = stdin.write_all(&data).await {
+                    *shared.writing_since.lock().unwrap() = Some(Instant::now());
+                    let written = stdin.write_all(&data).await;
+                    *shared.writing_since.lock().unwrap() = None;
+                    if let Err(e) = written {
                         debug!(
                             "[SharedEncoder {:?}] stdin write failed: {}",
                             shared.key.channel_key, e
@@ -845,7 +851,14 @@ impl SharedEncoder {
             // Only treat this as a stall if input is (recently) flowing but
             // output has not kept up — an idle channel with no input at all
             // is not the encoder's fault.
-            if now.duration_since(last_input) < shared.read_timeout
+            // A chain that stops reading blocks the feeder, so "input is
+            // flowing" turns false exactly when it hangs completely.
+            let input_blocked = shared
+                .writing_since
+                .lock()
+                .unwrap()
+                .is_some_and(|since| now.duration_since(since) > shared.read_timeout);
+            if (input_blocked || now.duration_since(last_input) < shared.read_timeout)
                 && now.duration_since(last_output) > shared.read_timeout
             {
                 warn!(
@@ -993,9 +1006,13 @@ impl std::fmt::Debug for SharedEncoder {
     }
 }
 
+static NEXT_IDLE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Pending idle-close task handle (mirrors `TunerPool::IdleHandle`).
 struct IdleHandle {
     cancel_tx: oneshot::Sender<()>,
+    /// Which scheduling this is, so an old timer cannot remove a newer one.
+    id: u64,
 }
 
 /// Pool of shared encoders, admission-controlled by `max_concurrent_encoders`.
@@ -1162,9 +1179,10 @@ impl EncoderPool {
         }
 
         let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+        let id = NEXT_IDLE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         {
             let mut idle_tasks = self.idle_tasks.lock().await;
-            idle_tasks.insert(key.clone(), IdleHandle { cancel_tx });
+            idle_tasks.insert(key.clone(), IdleHandle { cancel_tx, id });
         }
 
         let pool = Arc::downgrade(self);
@@ -1187,14 +1205,13 @@ impl EncoderPool {
                             }
                         }
                         let mut idle_tasks = pool.idle_tasks.lock().await;
-                        idle_tasks.remove(&key);
+                        if idle_tasks.get(&key).is_some_and(|h| h.id == id) {
+                            idle_tasks.remove(&key);
+                        }
                     }
                 }
                 _ = cancel_rx => {
-                    if let Some(pool) = pool.upgrade() {
-                        let mut idle_tasks = pool.idle_tasks.lock().await;
-                        idle_tasks.remove(&key);
-                    }
+                    // Whoever cancelled already removed or replaced the entry.
                 }
             }
         });
@@ -1917,6 +1934,37 @@ mod tests {
         );
 
         encoder.finish("test cleanup").await;
+    }
+
+    /// Once the chain stops reading, the feeder blocks and no more input is
+    /// recorded; that must still count as a stall.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn watchdog_kills_a_chain_that_stops_reading_its_input() {
+        let pool = EncoderPool::new(2);
+        let tuner = test_tuner(1);
+        let key = EncodeKey::new(tuner.key.clone(), vec![], 1);
+        let cfg = EncoderRuntimeConfig {
+            command_path: "sleep".to_string(),
+            arguments: "30".to_string(),
+            read_timeout_ms: 200,
+            preprocessor_path: String::new(),
+            preprocessor_arguments: String::new(),
+        };
+        let encoder = pool
+            .get_or_create(key, Arc::clone(&tuner), cfg)
+            .await
+            .expect("get_or_create should succeed");
+        let mut out_rx = encoder.subscribe();
+
+        // Far more than a pipe buffer, all at once, then silence.
+        tuner.test_broadcast(Bytes::from(vec![0u8; 4 * 1024 * 1024]));
+
+        let closed = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await;
+        assert!(
+            matches!(closed, Ok(Err(broadcast::error::RecvError::Closed))),
+            "expected the watchdog to stop the chain, got {closed:?}"
+        );
     }
 
     #[cfg(unix)]
