@@ -3386,12 +3386,15 @@ mod tests {
             set_channel_retry_timeout_ms: 30_000,
             ..test_startup_config()
         };
-        let source = FakeTsSource::new()
-            .with_set_channel_error(std::io::ErrorKind::AddrNotAvailable);
+        let source =
+            FakeTsSource::new().with_set_channel_error(std::io::ErrorKind::AddrNotAvailable);
         let ready_rx = shared.spawn_fake_reader(source, 0, 1, config).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        assert!(shared.stop_reader().await, "the retry loop must notice the stop");
+        assert!(
+            shared.stop_reader().await,
+            "the retry loop must notice the stop"
+        );
         assert!(ready_rx.await.expect("ready channel closed").is_err());
     }
 
