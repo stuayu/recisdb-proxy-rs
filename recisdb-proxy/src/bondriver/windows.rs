@@ -368,10 +368,22 @@ pub struct BonDriverTuner {
 
 impl Drop for BonDriverTuner {
     fn drop(&mut self) {
+        let started = std::time::Instant::now();
         unsafe {
             self.ibon.close_tuner();
+            let close_ms = started.elapsed().as_millis();
             ManuallyDrop::drop(&mut self.ibon);
+            let release_ms = started.elapsed().as_millis() - close_ms;
             ManuallyDrop::drop(&mut self._dll);
+            let total_ms = started.elapsed().as_millis();
+            if total_ms >= 500 {
+                log::warn!(
+                    "[BonDriver] Slow unload: CloseTuner={}ms Release={}ms FreeLibrary={}ms",
+                    close_ms,
+                    release_ms,
+                    total_ms - close_ms - release_ms
+                );
+            }
         }
     }
 }

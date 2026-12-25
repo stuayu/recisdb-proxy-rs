@@ -182,7 +182,7 @@ use crate::server::session_backpressure::{
     send_ts_frame, should_auto_promote_to_record, TsFrameSendOutcome, RECORD_OVERFLOW_TIMEOUT,
     RECORD_PRIORITY_THRESHOLD,
 };
-use crate::server::ts_queue::{budget_bytes, TsWriteQueue};
+use crate::server::ts_queue::{session_budget_bytes, TsWriteQueue};
 
 /// A client session.
 pub struct Session {
@@ -245,6 +245,8 @@ pub struct Session {
     ts_bytes_sent: u64,
     ts_msgs_sent: u64,
     last_ts_log: std::time::Instant,
+    /// Rate limit for the "Write buffer full" warning.
+    last_drop_warn: Option<std::time::Instant>,
     /// region_key ("関東"/"BS"/...) -> クライアントに列挙するチャンネル一覧。
     /// EnumChannelName はチャンネル数ぶん呼ばれるので、リージョンごとに
     /// 1回だけDBスキャンする (clear_caches でクリア)。
@@ -389,6 +391,7 @@ impl Session {
             ts_bytes_sent: 0,
             ts_msgs_sent: 0,
             last_ts_log: std::time::Instant::now(),
+            last_drop_warn: None,
             channel_map_cache: HashMap::new(),
             space_list_cache: HashMap::new(),
             session_registry,
@@ -493,6 +496,10 @@ impl Session {
             prefill_ms, cfg.safety_factor, target_bytes
         );
 
+        // Measure the new stream from now. Without this the first sample
+        // divides one chunk by the time since the session connected.
+        self.last_ts_log = std::time::Instant::now();
+        self.bytes_since_last = 0;
         self.prefill_buffer.reset(target_bytes);
         self.resize_ts_write_budget().await;
     }
@@ -524,7 +531,11 @@ impl Session {
             StreamClass::Record => cfg.record_ms,
         };
         let bitrate_bps = self.sizing_bitrate_bps();
-        let budget = budget_bytes(bitrate_bps, queue_ms);
+        let budget = session_budget_bytes(
+            self.measured_bitrate_bps,
+            default_bitrate_bps(self.current_nid.map(BandType::from_nid)),
+            queue_ms,
+        );
 
         debug!(
             "[Session {}] TS write budget: class={:?} bitrate_bps={} queue_ms={} budget_bytes={} (queued={})",
@@ -3477,20 +3488,25 @@ impl Session {
                     self.packets_dropped += 1;
                     self.loss_ts_queue_chunks += 1;
 
-                    // Log once per second to avoid flooding.
-                    static LAST_WARN: std::sync::atomic::AtomicU64 =
-                        std::sync::atomic::AtomicU64::new(0);
-                    let now_ms = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis() as u64;
-                    let prev = LAST_WARN.load(std::sync::atomic::Ordering::Relaxed);
-                    if now_ms.saturating_sub(prev) >= 1000 {
-                        LAST_WARN.store(now_ms, std::sync::atomic::Ordering::Relaxed);
+                    // Once per second per session: a shared limit would let
+                    // one busy session hide the others' losses.
+                    if self
+                        .last_drop_warn
+                        .map_or(true, |at| at.elapsed() >= std::time::Duration::from_secs(1))
+                    {
+                        self.last_drop_warn = Some(std::time::Instant::now());
+                        let queue = self.ts_write_queue.shared();
                         warn!(
                             "[Session {}] Write buffer full, dropped TS frame ({} bytes). \
-                             Total dropped: {} (loss_ts_queue_chunks={})",
-                            self.id, data_len, self.packets_dropped, self.loss_ts_queue_chunks
+                             Total dropped: {} (loss_ts_queue_chunks={}) class={:?} \
+                             queued={} budget={}",
+                            self.id,
+                            data_len,
+                            self.packets_dropped,
+                            self.loss_ts_queue_chunks,
+                            self.stream_class,
+                            queue.queued(),
+                            queue.budget()
                         );
                     }
                 }
@@ -3797,6 +3813,7 @@ impl Drop for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::ts_queue::budget_bytes;
 
     #[test]
     fn sid_placeholder_session_uses_only_the_current_service() {
