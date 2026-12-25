@@ -561,6 +561,8 @@ pub struct SharedTuner {
     /// handed to `start_bondriver_reader`/`WarmTunerHandle::activate`, which
     /// store it back here for the reader's lifetime.
     slot: std::sync::Mutex<Option<SlotPermit>>,
+    /// Live while the request that claimed the reader start is around.
+    start_claim: std::sync::Mutex<std::sync::Weak<()>>,
     route_change_notify: Option<Arc<tokio::sync::Notify>>,
 }
 
@@ -607,6 +609,7 @@ impl SharedTuner {
             packets_received: AtomicU64::new(0),
             mmt_status: std::sync::Mutex::new(None),
             slot: std::sync::Mutex::new(None),
+            start_claim: Default::default(),
             route_change_notify,
         })
     }
@@ -668,6 +671,23 @@ impl SharedTuner {
     /// `server/session.rs`'s permit-handoff on channel switch.
     pub fn take_slot_permit(&self) -> Option<SlotPermit> {
         self.slot.lock().unwrap().take()
+    }
+
+    /// Take the slot permit in order to start this entry's reader. The
+    /// returned token marks the claim as live for as long as it is held, so a
+    /// later request can tell "about to start" from "abandoned".
+    pub(crate) fn claim_start(&self) -> Option<(SlotPermit, Arc<()>)> {
+        let mut claim = self.start_claim.lock().unwrap_or_else(|e| e.into_inner());
+        let permit = self.take_slot_permit()?;
+        let token = Arc::new(());
+        *claim = Arc::downgrade(&token);
+        Some((permit, token))
+    }
+
+    /// Whether whoever claimed the start is still around.
+    pub(crate) fn start_claim_alive(&self) -> bool {
+        let claim = self.start_claim.lock().unwrap_or_else(|e| e.into_inner());
+        claim.strong_count() > 0
     }
 
     /// Get a reference to the tuner lock.
