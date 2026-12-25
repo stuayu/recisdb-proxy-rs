@@ -105,10 +105,13 @@ impl ShutdownState {
 
     async fn cancelled(&self) {
         loop {
+            // Created before the check: `notify_waiters` only reaches futures
+            // that already exist, so a cancel in between would be lost.
+            let notified = self.notify.notified();
             if self.is_cancelled() {
                 return;
             }
-            self.notify.notified().await;
+            notified.await;
         }
     }
 }

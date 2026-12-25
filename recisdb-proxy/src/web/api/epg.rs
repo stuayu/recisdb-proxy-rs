@@ -349,15 +349,19 @@ pub async fn delete_epg_preset(
         [id],
         |r| r.get(0),
     )?;
-    db.connection()
-        .execute_batch(&format!(
-            "BEGIN IMMEDIATE;
+    let deleted = db.connection().execute_batch(&format!(
+        "BEGIN IMMEDIATE;
          UPDATE physical_tuner_epg_settings SET preset_id=NULL WHERE preset_id={id};
          UPDATE epg_global_settings SET selected_preset_id=NULL WHERE selected_preset_id={id};
          DELETE FROM epg_scan_presets WHERE id={id};
          COMMIT;"
-        ))
-        .map_err(crate::database::DatabaseError::from)?;
+    ));
+    if let Err(e) = deleted {
+        // The connection is shared: an open transaction would swallow every
+        // later write.
+        let _ = db.connection().execute_batch("ROLLBACK");
+        return Err(crate::database::DatabaseError::from(e).into());
+    }
     Ok(Json(json!({"success":true,"releasedTuners":in_use})))
 }
 /// Effective values with no physical tuner in play: built-in default -> global

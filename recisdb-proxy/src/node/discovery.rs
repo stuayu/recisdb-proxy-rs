@@ -65,6 +65,7 @@ pub async fn discover_tailscale_ips() -> Option<Vec<IpAddr>> {
         Duration::from_secs(2),
         Command::new("tailscale")
             .args(["status", "--json"])
+            .kill_on_drop(true)
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .output(),
@@ -239,6 +240,7 @@ async fn command_interface_addresses() -> Vec<IpAddr> {
             Duration::from_secs(2),
             Command::new(program)
                 .args(*args)
+                .kill_on_drop(true)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .output(),
@@ -364,6 +366,7 @@ pub async fn inspect_tailscale_path(target: &str, timeout: Duration) -> Tailscal
         timeout,
         Command::new("tailscale")
             .args(["ping", "--c", "1", target])
+            .kill_on_drop(true)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .output(),

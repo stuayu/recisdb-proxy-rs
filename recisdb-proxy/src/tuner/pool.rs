@@ -11,7 +11,7 @@ use tokio::sync::{Mutex, RwLock, Semaphore};
 use crate::tuner::channel_key::ChannelKey;
 use crate::tuner::open_backoff::OpenFailureBackoff;
 use crate::tuner::policy::RejectReason;
-use crate::tuner::shared::SharedTuner;
+use crate::tuner::shared::{ReaderState, SharedTuner};
 
 struct RejectGateEntry {
     until: Instant,
@@ -372,8 +372,12 @@ pub struct TunerPool {
     route_change_notify: Arc<tokio::sync::Notify>,
 }
 
+static NEXT_IDLE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 struct IdleHandle {
     cancel_tx: oneshot::Sender<()>,
+    /// Which scheduling this is, so an old timer cannot remove a newer one.
+    id: u64,
 }
 
 impl TunerPool {
@@ -641,9 +645,10 @@ impl TunerPool {
         );
 
         let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+        let id = NEXT_IDLE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         {
             let mut idle_tasks = self.idle_tasks.lock().await;
-            idle_tasks.insert(key.clone(), IdleHandle { cancel_tx });
+            idle_tasks.insert(key.clone(), IdleHandle { cancel_tx, id });
         }
 
         let pool = Arc::downgrade(self);
@@ -676,15 +681,14 @@ impl TunerPool {
                             info!("Keep-alive timeout reached but subscribers present for {:?}", key);
                         }
                         let mut idle_tasks = pool.idle_tasks.lock().await;
-                        idle_tasks.remove(&key);
+                        if idle_tasks.get(&key).is_some_and(|h| h.id == id) {
+                            idle_tasks.remove(&key);
+                        }
                     }
                 }
                 _ = cancel_rx => {
-                    if let Some(pool) = pool.upgrade() {
-                        info!("Keep-alive close canceled for {:?}", key);
-                        let mut idle_tasks = pool.idle_tasks.lock().await;
-                        idle_tasks.remove(&key);
-                    }
+                    info!("Keep-alive close canceled for {:?}", key);
+                    // Whoever cancelled already removed or replaced the entry.
                 }
             }
         });
@@ -885,6 +889,44 @@ impl TunerPool {
         before - tuners.len()
     }
 
+    /// Recover entries nobody is using and nothing is going to close: a
+    /// request cancelled between starting a reader and subscribing (an HTTP
+    /// client that disconnected early) leaves one running for good.
+    ///
+    /// `suspects` carries the candidates between calls; an entry is only acted
+    /// on when it was already one last time, so a request that is about to
+    /// subscribe is left alone.
+    pub async fn sweep_orphans(self: &Arc<Self>, suspects: &mut Vec<Arc<SharedTuner>>) {
+        let pending = self.keys_pending_idle_close().await;
+        let entries: Vec<(ChannelKey, Arc<SharedTuner>)> = self
+            .tuners
+            .read()
+            .await
+            .iter()
+            .map(|(k, t)| (k.clone(), Arc::clone(t)))
+            .collect();
+        let previous = std::mem::take(suspects);
+        for (key, tuner) in entries {
+            let abandoned_reservation =
+                tuner.state() == ReaderState::Reserved && !tuner.start_claim_alive();
+            if tuner.has_subscribers()
+                || pending.contains(&key)
+                || !(tuner.is_running() || abandoned_reservation)
+            {
+                continue;
+            }
+            if !previous.iter().any(|p| Arc::ptr_eq(p, &tuner)) {
+                suspects.push(tuner);
+            } else if abandoned_reservation {
+                warn!("Removing abandoned reservation {:?}", key);
+                self.remove(&key).await;
+            } else {
+                warn!("Closing {:?}: running with no subscribers", key);
+                self.schedule_idle_close(key, tuner).await;
+            }
+        }
+    }
+
     /// Get all active tuner keys.
     pub async fn keys(&self) -> Vec<ChannelKey> {
         self.tuners.read().await.keys().cloned().collect()
@@ -1007,6 +1049,34 @@ mod tests {
         pool.acquire_slot(dll_path, 10)
             .await
             .expect("test permit pool should never be exhausted")
+    }
+
+    #[tokio::test]
+    async fn sweep_closes_a_reader_nobody_subscribed_to_on_the_second_pass() {
+        let pool = Arc::new(TunerPool::new(4));
+        let mut config = pool.config().await;
+        config.keep_alive_secs = 0;
+        pool.update_config(config).await;
+        let key = ChannelKey::simple("/dev/orphan", 1);
+        let permit = test_permit(&pool, "/dev/orphan").await;
+        let tuner = pool
+            .get_or_create(key.clone(), 2, permit, || async { Ok(()) })
+            .await
+            .unwrap();
+        let source = FakeTsSource::new().with_chunk(vec![0u8; 188]);
+        tuner
+            .spawn_fake_reader(source, 0, 1, fast_startup_config())
+            .await
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut suspects = Vec::new();
+        pool.sweep_orphans(&mut suspects).await;
+        assert_eq!(pool.count().await, 1, "one sighting is not enough");
+        pool.sweep_orphans(&mut suspects).await;
+        assert_eq!(pool.count().await, 0);
+        assert_eq!(tuner.state(), ReaderState::Stopped);
     }
 
     #[tokio::test]

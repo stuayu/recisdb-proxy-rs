@@ -238,14 +238,17 @@ impl Drop for ActiveScanGuard {
 struct InFlightGuard {
     in_flight: Arc<StdMutex<HashSet<(u16, u16)>>>,
     mux: (u16, u16),
-    notify: Arc<Notify>,
+    /// Set once a scan is actually spawned.
+    notify: Option<Arc<Notify>>,
 }
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
         let mut in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
         in_flight.remove(&self.mux);
-        self.notify.notify_one();
+        if let Some(notify) = &self.notify {
+            notify.notify_one();
+        }
     }
 }
 
@@ -402,6 +405,13 @@ impl EpgScanScheduler {
                     continue;
                 }
             }
+            // Owns the entry from here, so every early exit (errors included)
+            // releases it.
+            let mut in_flight_guard = InFlightGuard {
+                in_flight: self.in_flight.clone(),
+                mux: mux_key,
+                notify: None,
+            };
             let effective = {
                 let db = self.database.lock().await;
                 db.get_epg_effective(Some(driver.id))?.effective
@@ -421,10 +431,6 @@ impl EpgScanScheduler {
                 state.and_then(|s| s.last_complete_at),
             );
             if decision != EpgScanDecision::Start {
-                {
-                    let mut in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-                    in_flight.remove(&mux_key);
-                }
                 if decision == EpgScanDecision::AtCapacity {
                     break;
                 }
@@ -456,10 +462,6 @@ impl EpgScanScheduler {
                 tsid: channel.tsid,
             };
             let Some(lease) = self.mux_leases.try_acquire(mux) else {
-                self.in_flight
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&mux_key);
                 let db = self.database.lock().await;
                 let reason = epg_reason(
                     EpgReasonCode::MuxLeaseUnavailable,
@@ -469,11 +471,8 @@ impl EpgScanScheduler {
                 continue;
             };
             let active_guard = ActiveScanGuard::new(self.active.clone());
-            let in_flight_guard = InFlightGuard {
-                in_flight: self.in_flight.clone(),
-                mux: mux_key,
-                notify: self.notify.clone(),
-            };
+            // Only a finished scan should wake the scheduler again.
+            in_flight_guard.notify = Some(self.notify.clone());
             let scheduler = Arc::clone(self);
             let stopped = self.stopped.subscribe();
             tokio::spawn(async move {
@@ -1461,7 +1460,7 @@ mod tests {
         let in_flight = InFlightGuard {
             in_flight: Arc::clone(&manager.in_flight),
             mux,
-            notify: Arc::clone(&manager.notify),
+            notify: Some(Arc::clone(&manager.notify)),
         };
         let (stopped, stopped_rx) = watch::channel(false);
 

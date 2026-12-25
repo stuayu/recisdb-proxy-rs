@@ -489,6 +489,8 @@ sequenceDiagram
 
 - **ScanScheduler**: `bon_drivers.next_scan_at` を定期チェック (既定 60s) し、期限が来たドライバーを
   スキャン優先度順に実行 (同時実行数上限あり、既定 1)。チューナー使用中は譲る (scan priority=0)。
+  失敗したスキャン (ドライバの列挙失敗を含む) は `next_scan_at` を 1 時間後へずらして再試行する。
+  `last_scan` は完了したスキャンだけが更新する。
 - **ts_analyzer**: PAT→SDT→NIT を解析し NID/SID/TSID・サービス名・物理 ch・リモコンキーを取得、
   `channels` に upsert。ARIB 文字は `aribb24` ラッパーでデコード (Linux の文字化け対応済み)。
 - **logo_collector**: 配信中 TS からロゴ (CDT) を収集し Web `/logos/:file` で配信。

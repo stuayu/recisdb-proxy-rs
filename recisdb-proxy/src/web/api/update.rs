@@ -517,6 +517,7 @@ async fn fetch_releases_cached(web_state: &WebState, force: bool) -> Vec<GithubR
 async fn fetch_releases_from_github() -> Result<Vec<GithubRelease>, String> {
     let client = reqwest::Client::builder()
         .user_agent(format!("recisdb-proxy/{}", crate::VERSION))
+        .timeout(Duration::from_secs(30))
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -816,8 +817,12 @@ async fn run_self_update_inner(
 }
 
 async fn download_to_file(url: &str, dest: &Path, auth_token: Option<&str>) -> Result<(), String> {
+    // Not a total timeout: a slow download is fine, a stalled one would leave
+    // the status at "downloading" until a restart.
+    const STALL: Duration = Duration::from_secs(60);
     let client = reqwest::Client::builder()
         .user_agent(format!("recisdb-proxy/{}", crate::VERSION))
+        .connect_timeout(Duration::from_secs(30))
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -826,7 +831,10 @@ async fn download_to_file(url: &str, dest: &Path, auth_token: Option<&str>) -> R
         request = request.bearer_auth(token);
     }
 
-    let mut resp = request.send().await.map_err(|e| e.to_string())?;
+    let mut resp = tokio::time::timeout(STALL, request.send())
+        .await
+        .map_err(|_| "no response from the server".to_string())?
+        .map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
         // The status is the whole diagnosis for artifacts: 401/403 means the
         // token is missing, expired or lacks the scope; 404 also shows up for
@@ -845,7 +853,11 @@ async fn download_to_file(url: &str, dest: &Path, auth_token: Option<&str>) -> R
     let mut file = tokio::fs::File::create(dest)
         .await
         .map_err(|e| e.to_string())?;
-    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+    while let Some(chunk) = tokio::time::timeout(STALL, resp.chunk())
+        .await
+        .map_err(|_| "the download stalled".to_string())?
+        .map_err(|e| e.to_string())?
+    {
         file.write_all(&chunk).await.map_err(|e| e.to_string())?;
     }
     file.flush().await.map_err(|e| e.to_string())?;
@@ -1269,6 +1281,7 @@ pub fn select_dev_artifact<'a>(
 fn github_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .user_agent(format!("recisdb-proxy/{}", crate::VERSION))
+        .timeout(Duration::from_secs(30))
         .build()
         .map_err(|e| e.to_string())
 }
