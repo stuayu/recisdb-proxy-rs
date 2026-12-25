@@ -265,6 +265,12 @@ impl ScanScheduler {
 
     /// Spawn a scan task for a BonDriver.
     async fn spawn_scan(&self, driver: BonDriverRecord) {
+        // A driver stays due until its scan finishes, and may have room for
+        // more than one opener.
+        if self.tuner_pool.is_scanning(&driver.dll_path) {
+            return;
+        }
+
         let database = self.database.clone();
         let tuner_pool = self.tuner_pool.clone();
         let active_scans = self.active_scans.clone();
@@ -378,6 +384,11 @@ impl ScanScheduler {
                     // Record failure in scan history
                     let db = database.lock().await;
                     let _ = db.insert_scan_history(driver.id, 0, false, Some(&e.to_string()));
+                    // Still due otherwise, and retried on every tick.
+                    let retry_at = chrono::Utc::now().timestamp() + FAILED_SCAN_RETRY_SECS;
+                    if let Err(e) = db.postpone_scan(driver.id, retry_at) {
+                        warn!("ScanScheduler: Failed to postpone the next scan: {}", e);
+                    }
                 }
             }
 
@@ -436,6 +447,9 @@ impl ScanScheduler {
 
 /// Minimum signal level to consider a channel as having signal.
 const MIN_SIGNAL_LEVEL: f32 = 3.0;
+
+/// How long a scan that failed waits before it is tried again.
+const FAILED_SCAN_RETRY_SECS: i64 = 3600;
 
 /// How often [`scan_space_blocking`] re-reads `GetSignalLevel` while waiting
 /// for a channel to come up.
@@ -1531,10 +1545,8 @@ async fn perform_scan(
         // 1) Open tuner and enumerate spaces/channels first
         let plans = match enumerate_spaces_and_channels_blocking(&dll) {
             Ok(p) => p,
-            Err(e) => {
-                warn!("perform_scan: Failed to enumerate spaces/channels: {}", e);
-                return Ok::<_, Box<dyn std::error::Error + Send + Sync>>((results, None));
-            }
+            // Not a successful scan of zero channels: it has to be retried.
+            Err(e) => return Err(format!("failed to enumerate spaces/channels: {e}").into()),
         };
 
         if plans.is_empty() {

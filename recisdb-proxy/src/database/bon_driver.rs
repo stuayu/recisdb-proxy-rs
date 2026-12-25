@@ -354,6 +354,16 @@ impl Database {
         Ok(())
     }
 
+    /// Try a scan again later, leaving `last_scan` (the last completed one)
+    /// alone.
+    pub fn postpone_scan(&self, id: i64, next_scan_at: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE bon_drivers SET next_scan_at = ?1 WHERE id = ?2",
+            params![next_scan_at, id],
+        )?;
+        Ok(())
+    }
+
     /// Request a one-shot scan ASAP by setting next_scan_at = 0.
     /// Does NOT touch auto_scan_enabled / scan_interval_hours: a manual or
     /// initial-setup scan must not silently opt the driver into periodic
