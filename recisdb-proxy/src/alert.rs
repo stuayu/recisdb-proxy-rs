@@ -47,6 +47,10 @@ impl AlertManager {
         let sessions = self.session_registry.get_all().await;
         let db = self.database.lock().await;
         let rules = db.get_enabled_alert_rules()?;
+        // Webhooks are sent after the database lock is released: a slow
+        // receiver must not stall everything else that needs the database.
+        #[cfg(feature = "webhook")]
+        let mut pending = Vec::new();
 
         for rule in rules.iter() {
             for session in sessions.iter() {
@@ -78,15 +82,8 @@ impl AlertManager {
                     );
 
                     #[cfg(feature = "webhook")]
-                    if let Some(url) = rule.webhook_url.as_deref() {
-                        let format = rule.webhook_format.as_deref().unwrap_or("generic");
-                        if let Err(e) = self
-                            .webhook_sender
-                            .send_alert(url, format, &rule, session.id, value, &message)
-                            .await
-                        {
-                            warn!("Webhook send failed: {}", e);
-                        }
+                    if rule.webhook_url.is_some() {
+                        pending.push((rule.clone(), session.id, value, message));
                     }
                 } else if !triggered {
                     if let Some(active_alert) = active {
@@ -94,6 +91,22 @@ impl AlertManager {
                         debug!("Alert resolved: rule={} session={}", rule.name, session.id);
                     }
                 }
+            }
+        }
+
+        drop(db);
+        #[cfg(feature = "webhook")]
+        for (rule, session_id, value, message) in pending {
+            let Some(url) = rule.webhook_url.as_deref() else {
+                continue;
+            };
+            let format = rule.webhook_format.as_deref().unwrap_or("generic");
+            if let Err(e) = self
+                .webhook_sender
+                .send_alert(url, format, &rule, session_id, value, &message)
+                .await
+            {
+                warn!("Webhook send failed: {}", e);
             }
         }
 

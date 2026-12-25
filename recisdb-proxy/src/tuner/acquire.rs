@@ -213,6 +213,18 @@ impl From<RejectReason> for AcquireError {
     }
 }
 
+/// Wait until the request that claimed `tuner`'s start gets it under way, or
+/// gives up. Bounded in case it hangs.
+async fn wait_for_claimed_start(tuner: &crate::tuner::shared::SharedTuner) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    while matches!(tuner.state(), ReaderState::Reserved | ReaderState::Stopping)
+        && tuner.start_claim_alive()
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
 /// Upper bound on `snapshot` → `decide` → act rounds within one [`acquire`].
 ///
 /// Scales with the candidate count rather than being a small constant.
@@ -900,21 +912,20 @@ pub(crate) async fn acquire(
                     continue;
                 }
 
-                let Some(start_permit) = tuner.take_slot_permit() else {
-                    // Cannot happen in practice — `get_or_create` just
-                    // stored one on this freshly `Reserved` entry, and
-                    // nothing else has had a chance to run since — but fail
-                    // safe rather than starting a reader with no
-                    // reservation backing it.
-                    if tuner.is_orphanable() {
-                        pool.remove(&key).await;
-                    }
+                // Claiming takes the permit. Another request for the same
+                // channel can create this entry, or find it still `Reserved`,
+                // before the first one has reached `Starting`.
+                let Some((start_permit, _claim)) = tuner.claim_start() else {
                     if let Some(w) = warm_to_use {
                         w.shutdown().await;
                     }
-                    return Err(AcquireError::Pool(TunerPoolError::OpenFailed(
-                        "missing slot permit after get_or_create".to_string(),
-                    )));
+                    // Someone else owns the start: wait for it, then decide
+                    // again (and join it). If they gave up, drop the entry.
+                    wait_for_claimed_start(&tuner).await;
+                    if !tuner.start_claim_alive() && tuner.is_orphanable() {
+                        pool.remove(&key).await;
+                    }
+                    continue;
                 };
 
                 let pool_config = pool.config().await;
@@ -1607,6 +1618,68 @@ mod tests {
     // -----------------------------------------------------------------
     // acquire(): open-failure backoff (tuner::open_backoff).
     // -----------------------------------------------------------------
+
+    /// Two requests for one channel: the second must not tear down the entry
+    /// the first is about to start.
+    #[tokio::test]
+    async fn a_second_request_joins_an_entry_another_is_about_to_start() {
+        let pool = Arc::new(TunerPool::new(10));
+        let path = "/nonexistent/recisdb-proxy-test-device";
+        let database = db_handle_with_driver(path, 2);
+        let key = ChannelKey::space_channel(path, 0, 5);
+
+        // The first request: entry created, start claimed, not yet `Starting`.
+        let permit = pool.acquire_slot(path, 2).await.unwrap();
+        let first = pool
+            .get_or_create(key.clone(), 2, permit, || async { Ok(()) })
+            .await
+            .unwrap();
+        let _claimed = first.claim_start().unwrap();
+
+        let second = {
+            let (pool, database, key) = (pool.clone(), database.clone(), key.clone());
+            tokio::spawn(async move {
+                acquire(&pool, &database, empty_request(vec![key]))
+                    .await
+                    .map(|outcome| outcome.reused)
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(pool.get(&key).await.is_some(), "the entry must survive");
+        first.set_state(crate::tuner::shared::ReaderState::Running);
+
+        let reused = second.await.unwrap();
+        assert!(matches!(reused, Ok(true)), "got {reused:?}");
+    }
+
+    /// A claimer that was cancelled must not leave the entry stuck.
+    #[tokio::test]
+    async fn an_abandoned_start_claim_does_not_block_the_channel() {
+        let pool = Arc::new(TunerPool::new(10));
+        let path = "/nonexistent/recisdb-proxy-test-device";
+        let database = db_handle_with_driver(path, 2);
+        let key = ChannelKey::space_channel(path, 0, 5);
+        let permit = pool.acquire_slot(path, 2).await.unwrap();
+        let first = pool
+            .get_or_create(key.clone(), 2, permit, || async { Ok(()) })
+            .await
+            .unwrap();
+        drop(first.claim_start());
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            acquire(&pool, &database, empty_request(vec![key])),
+        )
+        .await
+        .expect("must not wait on a claim nobody holds");
+
+        // It gets as far as really opening the (nonexistent) device.
+        assert!(
+            matches!(&result, Err(AcquireError::ReaderStart(_))),
+            "{:?}",
+            result.err()
+        );
+    }
 
     #[tokio::test]
     async fn repeated_open_failures_trip_a_cooldown_that_rejects_without_touching_the_pool() {
