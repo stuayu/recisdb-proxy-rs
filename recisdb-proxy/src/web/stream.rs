@@ -1513,6 +1513,8 @@ async fn stream_resolved(
         match load_preview_encoder_config(&db, preview_band) {
             Ok(v) => v,
             Err(msg) => {
+                // Releasing can wait for the reader to stop.
+                drop(db);
                 release_tuner_subscription(&web_state.tuner_pool, tuner_rx).await;
                 warn!("[HTTP stream] service {} preview unavailable: {}", sid, msg);
                 return error_response(StatusCode::SERVICE_UNAVAILABLE, msg);
