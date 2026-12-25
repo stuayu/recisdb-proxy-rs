@@ -501,6 +501,14 @@ impl LocalMuxServer {
                 Err(_) => {}
             }
         };
+        let tuner = Arc::clone(subscription.tuner());
+        drop(subscription);
+        if !tuner.has_subscribers() {
+            self.tuner_pool
+                .schedule_idle_close(tuner.key.clone(), tuner)
+                .await;
+        }
+
         let completion = progress.mux_completion(mux.nid, mux.tsid);
         Ok(RemoteEpgMetadataOutcome {
             programs: collector.drain_metadata_records(),
