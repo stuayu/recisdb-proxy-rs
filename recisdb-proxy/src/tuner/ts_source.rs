@@ -88,6 +88,8 @@ pub(crate) struct FakeTsSource {
     /// Sleep injected inside `set_channel` before it returns, to widen the
     /// `ReaderState::Starting` window for races that need to observe it.
     startup_delay: std::time::Duration,
+    /// Sleep injected on drop, like a DLL that is slow to unload.
+    close_delay: std::time::Duration,
     /// If set, `set_channel` fails with this error kind instead of
     /// succeeding.
     set_channel_error: Option<io::ErrorKind>,
@@ -175,6 +177,7 @@ impl FakeTsSource {
     pub(crate) fn new() -> Self {
         Self {
             startup_delay: std::time::Duration::ZERO,
+            close_delay: std::time::Duration::ZERO,
             set_channel_error: None,
             chunks: std::sync::Mutex::new(std::collections::VecDeque::new()),
             signal_level: 0.0,
@@ -215,6 +218,12 @@ impl FakeTsSource {
         self
     }
 
+    /// Make closing (dropping) the source take `delay`.
+    pub(crate) fn with_close_delay(mut self, delay: std::time::Duration) -> Self {
+        self.close_delay = delay;
+        self
+    }
+
     /// Make `set_channel` fail with `kind` (e.g. `AddrNotAvailable` to
     /// exercise the same retry-then-give-up path a real tuner-unavailable
     /// error takes).
@@ -232,6 +241,13 @@ impl FakeTsSource {
 
     pub(crate) fn wait_call_counter(&self) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
         self.wait_calls.clone()
+    }
+}
+
+#[cfg(test)]
+impl Drop for FakeTsSource {
+    fn drop(&mut self) {
+        std::thread::sleep(self.close_delay);
     }
 }
 

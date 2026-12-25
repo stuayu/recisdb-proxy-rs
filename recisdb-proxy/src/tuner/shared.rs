@@ -344,6 +344,13 @@ fn b25_decoder_options() -> DecoderOptions {
     }
 }
 
+/// Close the driver, then free its slot. In the other order a new reader can
+/// open the same DLL while this one is still unloading it.
+fn close_then_release<T>(shared: &SharedTuner, tuner: T) {
+    drop(tuner);
+    shared.stop_and_release_slot();
+}
+
 /// A decoder that keeps panicking is not rebuilt for the rest of the reader.
 const MAX_B25_PANICS: u32 = 3;
 
@@ -1188,7 +1195,7 @@ impl SharedTuner {
         // Wait for the reader task to finish (with timeout).
         // wait_ts_stream() is now timing::WAIT_TS_STREAM_POLL_MS (100 ms), so
         // a healthy blocking task exits within ~200 ms of the state becoming
-        // Stopping. timing::STOP_READER_TIMEOUT_MS (1 s) is a generous upper
+        // Stopping. timing::STOP_READER_TIMEOUT_MS also covers closing the driver, a generous upper
         // bound for a well-behaved DLL.
         let joined = if let Ok(mut guard) = tokio::time::timeout(
             std::time::Duration::from_millis(timing::STOP_READER_TIMEOUT_MS),
@@ -1392,7 +1399,7 @@ impl SharedTuner {
                             "[SharedTuner] Stop requested while retrying SetChannel for {:?}",
                             shared.key
                         );
-                        shared.stop_and_release_slot();
+                        close_then_release(&shared, tuner);
                         let _ = ready_tx.send(Err("stopped while setting the channel".to_string()));
                         return;
                     }
@@ -1407,7 +1414,7 @@ impl SharedTuner {
                                space, channel, e, e.kind());
                     }
                     shared.set_stop_reason(StopReason::ReaderFailed);
-                    shared.stop_and_release_slot();
+                    close_then_release(&shared, tuner);
 
                     let err_msg = match e.kind() {
                         std::io::ErrorKind::AddrNotAvailable =>
@@ -1423,7 +1430,7 @@ impl SharedTuner {
                 Err(panic_err) => {
                     error!("[SharedTuner] PANIC during SetChannel: {:?}", panic_err);
                     shared.set_stop_reason(StopReason::ReaderFailed);
-                    shared.stop_and_release_slot();
+                    close_then_release(&shared, tuner);
                     let _ = ready_tx.send(Err(
                         "SetChannel caused panic - BonDriver may be corrupted".to_string(),
                     ));
@@ -1465,7 +1472,7 @@ impl SharedTuner {
                         shared.key, e
                     );
                     let _ = ready_tx.send(Err(format!("MMT/TLV converter failed to start: {}", e)));
-                    shared.stop_and_release_slot();
+                    close_then_release(&shared, tuner);
                     return;
                 }
             },
@@ -1538,7 +1545,7 @@ impl SharedTuner {
                 shared.key
             );
             let _ = ready_tx.send(Ok(()));
-            shared.stop_and_release_slot();
+            close_then_release(&shared, tuner);
             return;
         }
         info!("[SharedTuner] BonDriver ready, signaling...");
@@ -1561,7 +1568,7 @@ impl SharedTuner {
                 "[SharedTuner] Ready receiver dropped for {:?} (caller gave up waiting); not entering read loop",
                 shared.key
             );
-            shared.stop_and_release_slot();
+            close_then_release(&shared, tuner);
             return;
         }
 
@@ -1944,7 +1951,7 @@ impl SharedTuner {
                                         if broadcast_send_errors == 1
                                             || broadcast_send_errors % 100 == 0
                                         {
-                                            warn!("[SharedTuner] Broadcast send failed ({} times total) for {:?} - no active receivers",
+                                            debug!("[SharedTuner] Broadcast send failed ({} times total) for {:?} - no active receivers",
                                                       broadcast_send_errors, shared.key);
                                         }
                                     }
@@ -2101,13 +2108,13 @@ impl SharedTuner {
                 Err(panic_err) => {
                     error!("[SharedTuner] PANIC during get_ts_stream: {:?}", panic_err);
                     shared.set_stop_reason(StopReason::ReaderFailed);
-                    shared.stop_and_release_slot();
                     break;
                 }
             }
         }
 
-        shared.stop_and_release_slot();
+        // Not yet `Stopped`: the slot stays taken until the driver is closed.
+        shared.set_state(ReaderState::Stopping);
         info!(
             "[SharedTuner] Reader task stopped for {:?}, total bytes: {}",
             shared.key, total_bytes_read
@@ -2130,6 +2137,7 @@ impl SharedTuner {
                 total_ms - b25_ms - mmt_ms
             );
         }
+        shared.stop_and_release_slot();
     }
 
     /// Single entry point for starting this tuner's reader
@@ -3396,6 +3404,33 @@ mod tests {
             "the retry loop must notice the stop"
         );
         assert!(ready_rx.await.expect("ready channel closed").is_err());
+    }
+
+    /// A remote driver takes about a second to unload. The slot must stay
+    /// taken until it has, and `stop_reader` must wait that long.
+    #[tokio::test]
+    async fn the_slot_is_held_until_a_slow_driver_has_closed() {
+        let pool = TunerPool::new(1);
+        let path = "/dev/slow-close";
+        let shared = SharedTuner::new(ChannelKey::simple(path, 1), 1);
+        shared.set_slot_permit(pool.acquire_slot(path, 1).await.unwrap());
+        let source = FakeTsSource::new()
+            .with_chunk(vec![0u8; 188])
+            .with_close_delay(Duration::from_millis(1_300));
+        let ready_rx = shared
+            .spawn_fake_reader(source, 0, 1, test_startup_config())
+            .await;
+        ready_rx.await.unwrap().unwrap();
+
+        let stopper = Arc::clone(&shared);
+        let stop = tokio::spawn(async move { stopper.stop_reader().await });
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(
+            pool.acquire_slot(path, 1).await.is_none(),
+            "the slot must not be free while the driver is still closing"
+        );
+        assert!(stop.await.unwrap(), "stop must outlast a one second unload");
+        assert!(pool.acquire_slot(path, 1).await.is_some());
     }
 
     /// `timing::reader_ready_timeout` is exercised in isolation in

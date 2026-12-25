@@ -15,11 +15,11 @@ use std::time::Duration;
 
 /// Upper bound `stop_reader()` waits for the reader task to actually exit —
 /// applied twice (once to acquire the `reader_handle` lock, once to join the
-/// task itself). The read loop re-checks its stop flag every
-/// `WAIT_TS_STREAM_POLL_MS` (100 ms), so a healthy blocking task reaches its
-/// exit point within roughly 2x that; 1000 ms leaves a 5x margin for a slow
-/// DLL callback caught mid-poll.
-pub(crate) const STOP_READER_TIMEOUT_MS: u64 = 1000;
+/// task itself). The read loop notices a stop within
+/// `WAIT_TS_STREAM_POLL_MS`, but the task also closes the driver before it
+/// exits, and a proxying DLL takes just over a second to `Release` (measured
+/// 1.02-1.03 s in production).
+pub(crate) const STOP_READER_TIMEOUT_MS: u64 = 3000;
 
 /// How long the reader loop's `wait_ts_stream` blocks per iteration before
 /// re-checking the stop flag. Small enough that `stop_reader()` observes the
