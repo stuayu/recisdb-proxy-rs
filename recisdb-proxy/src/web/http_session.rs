@@ -163,12 +163,29 @@ impl HttpStreamSession {
         let shutdown_rx = registry.register(id, addr, info.protocol).await;
 
         let started_at = chrono::Utc::now().timestamp();
-        let history_id = match database.lock().await.insert_session_start(
+        // Built before anything else is awaited: the request can be dropped at
+        // any of those points, and only `Drop` unregisters the session.
+        let mut session = Self {
+            registry: Arc::clone(&registry),
+            database,
+            id,
+            stats: Arc::new(HttpStreamStats::new()),
+            history_id: None,
+            started_at,
+            tuner_path: info.tuner_path,
+            channel_info: info.channel_info,
+            channel_name: info.channel_name,
+            stream_class: info.stream_class,
+            disconnect_reason: Arc::new(Mutex::new(None)),
+            signal_source: Arc::new(std::sync::OnceLock::new()),
+        };
+
+        session.history_id = match session.database.lock().await.insert_session_start(
             id,
             &addr.to_string(),
-            info.tuner_path.as_deref(),
-            info.channel_info.as_deref(),
-            info.channel_name.as_deref(),
+            session.tuner_path.as_deref(),
+            session.channel_info.as_deref(),
+            session.channel_name.as_deref(),
             started_at,
         ) {
             Ok(row) => Some(row),
@@ -181,13 +198,15 @@ impl HttpStreamSession {
             }
         };
 
-        registry.update_tuner(id, info.tuner_path.clone()).await;
-        registry.update_channel(id, info.channel_info.clone()).await;
+        registry.update_tuner(id, session.tuner_path.clone()).await;
         registry
-            .update_channel_name(id, info.channel_name.clone())
+            .update_channel(id, session.channel_info.clone())
+            .await;
+        registry
+            .update_channel_name(id, session.channel_name.clone())
             .await;
         registry.update_channel_ids(id, info.nid, info.sid).await;
-        registry.update_stream_class(id, info.stream_class).await;
+        registry.update_stream_class(id, session.stream_class).await;
         registry
             .update_startup_policy(id, info.startup_grace_ms, info.startup_slow)
             .await;
@@ -200,20 +219,6 @@ impl HttpStreamSession {
             addr
         );
 
-        let session = Self {
-            registry,
-            database,
-            id,
-            stats: Arc::new(HttpStreamStats::new()),
-            history_id,
-            started_at,
-            tuner_path: info.tuner_path,
-            channel_info: info.channel_info,
-            channel_name: info.channel_name,
-            stream_class: info.stream_class,
-            disconnect_reason: Arc::new(Mutex::new(None)),
-            signal_source: Arc::new(std::sync::OnceLock::new()),
-        };
         (session, shutdown_rx)
     }
 
