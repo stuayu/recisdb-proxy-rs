@@ -344,6 +344,9 @@ fn b25_decoder_options() -> DecoderOptions {
     }
 }
 
+/// Closing a reader for longer than this is worth a warning.
+const SLOW_CLOSE_MS: u64 = 500;
+
 /// `init_b25_with_deadline` の結果を helper スレッドから reader スレッドへ運ぶ。
 ///
 /// `B25Pipe` は `Send` ではないので、戻り値をこの型で包む。
@@ -2038,6 +2041,24 @@ impl SharedTuner {
             "[SharedTuner] Reader task stopped for {:?}, total bytes: {}",
             shared.key, total_bytes_read
         );
+        // Closing is measured because a slow one makes `stop_reader` time out.
+        let started = std::time::Instant::now();
+        drop(b25);
+        let b25_ms = started.elapsed().as_millis();
+        drop(mmt);
+        let mmt_ms = started.elapsed().as_millis() - b25_ms;
+        drop(tuner);
+        let total_ms = started.elapsed().as_millis();
+        if total_ms >= u128::from(SLOW_CLOSE_MS) {
+            warn!(
+                "[SharedTuner] Slow close for {:?}: total={}ms b25={}ms mmt={}ms tuner={}ms",
+                shared.key,
+                total_ms,
+                b25_ms,
+                mmt_ms,
+                total_ms - b25_ms - mmt_ms
+            );
+        }
     }
 
     /// Single entry point for starting this tuner's reader

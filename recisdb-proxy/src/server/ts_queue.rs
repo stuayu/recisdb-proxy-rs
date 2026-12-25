@@ -53,6 +53,17 @@ pub fn budget_bytes(bitrate_bps: u64, queue_ms: u64) -> usize {
     }
 }
 
+/// Byte budget for a session's queue: the configured window at the measured
+/// bitrate, but never less than half of what the band normally carries.
+///
+/// A measurement taken before the stream is really flowing can be a small
+/// fraction of the true rate, and a queue sized from it drops almost
+/// everything a VIEW session is sent.
+pub fn session_budget_bytes(measured_bps: Option<u64>, default_bps: u64, queue_ms: u64) -> usize {
+    let floor = default_bps / 2;
+    budget_bytes(measured_bps.unwrap_or(default_bps).max(floor), queue_ms)
+}
+
 /// Accounting shared between the session (producer) and the writer task
 /// (consumer).
 pub struct TsQueueShared {
@@ -217,6 +228,15 @@ pub enum TsSendError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tiny_measurement_cannot_starve_the_queue() {
+        let default = 24_000_000;
+        // 0.7 Mbps measured at stream start would have left 700 KB.
+        assert_eq!(session_budget_bytes(Some(700_000), default, 8000), 12_000_000);
+        assert_eq!(session_budget_bytes(Some(30_000_000), default, 8000), 30_000_000);
+        assert_eq!(session_budget_bytes(None, default, 8000), 24_000_000);
+    }
 
     #[test]
     fn budget_translates_bitrate_and_duration_to_bytes() {
