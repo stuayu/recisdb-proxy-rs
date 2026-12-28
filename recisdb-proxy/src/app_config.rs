@@ -32,6 +32,8 @@ pub struct ConfigFile {
     #[serde(default)]
     pub web: WebSection,
     #[serde(default)]
+    pub websocket: WebSocketSection,
+    #[serde(default)]
     pub tsreplace: TsreplaceSection,
     #[serde(default)]
     pub preview: PreviewSection,
@@ -58,6 +60,13 @@ pub struct WebSection {
     /// persisted to the database. Whatever token is in effect is printed
     /// to the startup log on every start (when auth is enabled).
     pub auth_token: Option<String>,
+}
+
+/// `/bndp` (WebSocket 経由の BNDP) 専用の待受。Web 画面とは別ポート。
+#[derive(Debug, serde::Deserialize, Default)]
+pub struct WebSocketSection {
+    /// 例: `127.0.0.1:40081`。未設定なら無効。
+    pub listen: Option<String>,
 }
 
 /// Mirakurun-compatible API subset configuration

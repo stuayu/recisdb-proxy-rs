@@ -777,6 +777,49 @@ TVTest 用 `.ch2` / EDCB 用 `ChSet4.txt`・`ChSet5.txt`、およびそれらと
 
 環境変数 (`BONDRIVER_PROXY_*` プレフィックス) でも設定可能です。
 
+#### 複数の経路と Cloudflare Tunnel
+
+`Address` はカンマ区切りで複数指定できます。接続のたびに全経路へ同時に接続して `Ping` を送り、
+LAN → Tailscale 直結 → Cloudflare → Tailscale 中継 (DERP) の順で選びます (同じ種類なら応答が速い方)。
+Tailscale が直結かどうかは `tailscale ping` で調べます。
+
+```ini
+Address = 192.168.1.50:40070, 100.64.0.1:40070, wss://tuner.example.com/bndp
+ProxyToken = <その拠点・利用者用に発行したトークン>
+CFAccessClientId = <Access のサービストークン ID (Access を使う場合)>
+CFAccessClientSecret = <同シークレット>
+```
+
+`wss://` を使うには、サーバーの `recisdb-proxy.toml` に専用の待受を設定し、Cloudflare Tunnel の
+公開ホスト名をそのポート (`http://localhost:40081`) へ向けます (`cloudflared access tcp` は不要です)。
+このポートには `/bndp` しかないので、Web 画面 (40080) は公開せずに済みます。
+
+```toml
+[websocket]
+listen = "127.0.0.1:40081"
+```
+
+トークンは拠点や利用者ごとに発行し、個別に失効できます。以下は LAN 内の Web API で行います
+(Web API の認証を有効にしている場合は `-H "Authorization: Bearer <Web のトークン>"` を付けます)。
+
+```bash
+# 発行 (平文のトークンはこの応答にしか出ません)
+curl -X POST http://<サーバー>:40080/api/bndp-tokens -H 'Content-Type: application/json' -d '{"name":"実家"}'
+# 一覧 (最終利用の日時と接続元)
+curl http://<サーバー>:40080/api/bndp-tokens
+# 失効 (そのトークンで接続中のセッションも切断します)
+curl -X DELETE http://<サーバー>:40080/api/bndp-tokens/1
+# 選局の監査ログ (token_id で絞り込めます)
+curl 'http://<サーバー>:40080/api/channel-audit?token_id=1'
+```
+
+監査ログには、日時・接続元・トークン名・クライアント名・要求した選局・成否・局名が残ります
+(180 日より古いものは起動時に削除します)。同じ内容がサーバーログにも `[audit]` で出ます。
+TCP (40070) で直接つなぐ場合も記録しますが、トークン名は付きません。HTTP の視聴 API
+(EPGStation などの Mirakurun 互換 API) は監査ログの対象外で、視聴履歴に残ります。
+接続元は `Cf-Connecting-IP` (同じ機器の cloudflared からの場合のみ) です。`ClientName`
+(省略時は PC 名) はクライアントの自己申告で、認証には使いません。
+
 **自動再接続**: サーバーの再起動や瞬断で接続が切れた場合、クライアントは
 指数バックオフ (0.5秒→最大30秒) で自動的に再接続し、切断前のチューナー・
 チャンネル・ストリーミング状態を復元します。TVTest 側での BonDriver の

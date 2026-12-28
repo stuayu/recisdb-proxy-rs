@@ -103,6 +103,7 @@ impl Server {
                                 addr
                             );
                             drop(socket);
+                            crate::server::forwarded::take(&addr);
                             continue;
                         }
                     };
@@ -111,6 +112,8 @@ impl Server {
                     // the same id — they share one map and one disconnect API.
                     let session_id = self.session_registry.allocate_id();
 
+                    let forwarded = crate::server::forwarded::take(&addr);
+                    let addr = forwarded.as_ref().map_or(addr, |f| f.addr);
                     info!("[Session {}] New connection from {}", session_id, addr);
 
                     let pool = Arc::clone(&self.tuner_pool);
@@ -124,6 +127,7 @@ impl Server {
                         // lifetime, including cleanup after client disconnect.
                         let _connection_permit = connection_permit;
                         if let Err(e) = handle_connection(
+                            forwarded,
                             socket,
                             addr,
                             session_id,
@@ -183,6 +187,7 @@ impl Server {
 
 /// Handle a single client connection.
 async fn handle_connection(
+    forwarded: Option<crate::server::forwarded::Forwarded>,
     socket: TcpStream,
     addr: SocketAddr,
     session_id: u64,
@@ -225,6 +230,27 @@ async fn handle_connection(
     let shutdown_rx = session_registry
         .register(session_id, addr, crate::web::SessionProtocol::Bndp)
         .await;
+
+    if let Some(origin) = forwarded {
+        session_registry
+            .set_identity(
+                session_id,
+                origin.token_id,
+                origin.token_name,
+                origin.client_name,
+            )
+            .await;
+        // 認証から登録までの間に失効した場合を取りこぼさない (登録後に確認する)。
+        if !database
+            .lock()
+            .await
+            .is_bndp_token_active(origin.token_id)
+            .unwrap_or(false)
+        {
+            session_registry.unregister(session_id).await;
+            return Ok(());
+        }
+    }
 
     let mut session = Session::new(
         session_id,

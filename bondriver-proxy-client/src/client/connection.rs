@@ -17,6 +17,7 @@ use recisdb_protocol::{
 };
 
 use crate::client::buffer::TsRingBuffer;
+use crate::client::transport::establish;
 use crate::file_log;
 
 #[cfg(feature = "tls")]
@@ -74,6 +75,15 @@ pub struct ConnectionConfig {
     /// auto-promotes VIEW/PREVIEW sessions to RECORD when the effective
     /// channel priority is high enough, so this is a hint, not the only path.
     pub stream_class: StreamClass,
+    /// Cloudflare Access のサービストークン (`wss://` 接続のみ)。
+    pub cf_access_client_id: Option<String>,
+    pub cf_access_client_secret: Option<String>,
+    /// recisdb-proxy の `[web] bndp_token` (`wss://` 接続のみ)。
+    pub proxy_token: Option<String>,
+    /// サーバーのログに残すクライアント名 (自己申告)。
+    pub client_name: Option<String>,
+    /// `tailscale` コマンドのパス (未指定なら既定の場所)。
+    pub tailscale_path: Option<String>,
 }
 
 impl Default for ConnectionConfig {
@@ -94,6 +104,11 @@ impl Default for ConnectionConfig {
             tls_ca_cert: None,
             single_service: false,
             stream_class: StreamClass::View,
+            cf_access_client_id: None,
+            cf_access_client_secret: None,
+            proxy_token: None,
+            client_name: None,
+            tailscale_path: None,
         }
     }
 }
@@ -1076,8 +1091,8 @@ impl Connection {
 
 /// Boxed read/write halves so the plain-TCP and TLS transports share one type
 /// and can be swapped on every reconnect attempt without duplicating the loop.
-type BoxReader = Box<dyn AsyncRead + Unpin + Send>;
-type BoxWriter = Box<dyn AsyncWrite + Unpin + Send>;
+pub(crate) type BoxReader = Box<dyn AsyncRead + Unpin + Send>;
+pub(crate) type BoxWriter = Box<dyn AsyncWrite + Unpin + Send>;
 
 /// Why the steady-state connection loop returned.
 enum LoopExit {
@@ -1205,23 +1220,24 @@ fn configure_keepalive(stream: &TcpStream) {
 
 /// Establish a fresh transport (TCP, optionally wrapped in TLS) and return its
 /// boxed read/write halves.
-async fn establish(
+pub(crate) async fn establish_tcp(
     config: &ConnectionConfig,
+    addr: &str,
 ) -> Result<(BoxReader, BoxWriter), Box<dyn std::error::Error + Send + Sync>> {
     file_log!(
         debug,
         "establish: TCP connect to {} (timeout {:?})",
-        config.server_addr,
+        addr,
         config.connect_timeout
     );
     let stream = tokio::time::timeout(
         config.connect_timeout,
-        TcpStream::connect(&config.server_addr),
+        TcpStream::connect(addr),
     )
     .await??;
     stream.set_nodelay(true)?;
     configure_keepalive(&stream);
-    info!("Connected to {}", config.server_addr);
+    info!("Connected to {}", addr);
 
     #[cfg(feature = "tls")]
     {
@@ -1229,7 +1245,7 @@ async fn establish(
             info!("Establishing TLS connection...");
             let tls_config = build_tls_config(config.tls_ca_cert.as_deref())?;
             let connector = TlsConnector::from(Arc::new(tls_config));
-            let server_name = extract_server_name(&config.server_addr);
+            let server_name = extract_server_name(addr);
             let tls_stream = connector.connect(server_name, stream).await?;
             info!("TLS connection established");
             let (reader, writer) = tokio::io::split(tls_stream);

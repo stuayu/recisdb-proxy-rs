@@ -242,3 +242,9 @@ preprocessor_path = "C:\\DTV\\KonomiTV\\server\\thirdparty\\tsreadex\\tsreadex.e
 # "FFFE" = "boncaslink://192.168.1.10:6902" # NIDごとの固定接続先
 # "0004" = "SCM Microsystems Inc. SCR33x USB Smart Card Reader 0"
 # NIDキーは16進数。大文字小文字と0x接頭辞を許容。
+
+# チューナー接続 (BNDP) を WebSocket (/bndp) でも受け付ける、Web 画面とは別の待受。
+# Cloudflare Tunnel では、このポートだけを HTTP ingress で公開します。
+# 接続にはトークンが必要です。発行・失効は Web API (/api/bndp-tokens) で行います。
+# [websocket]
+# listen = "127.0.0.1:40081"
