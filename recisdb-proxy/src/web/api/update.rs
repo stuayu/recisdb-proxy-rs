@@ -1000,7 +1000,7 @@ async fn smoke_test_binary(path: &Path) -> Result<(), String> {
 
     let output = tokio::time::timeout(
         SMOKE_TEST_TIMEOUT,
-        tokio::process::Command::new(path).arg("--version").output(),
+        tokio::process::Command::new(path).arg("--version").kill_on_drop(true).output(),
     )
     .await
     .map_err(|_| {

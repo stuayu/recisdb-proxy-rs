@@ -540,15 +540,19 @@ impl EpgScanScheduler {
                 _ = stopped.changed() => {
                     let now = chrono::Utc::now().timestamp();
                     let db = self.database.lock().await;
-                    let _ = db.epg_scan_finished(
+                    if let Err(e) = db.epg_scan_finished(
                         history,
                         "preempted",
                         channel.nid,
                         channel.tsid,
                         None,
                         config.target_refresh_secs,
-                    );
-                    let _ = db.set_epg_scan_status(channel.nid, channel.tsid, EpgScanStatus::Preempted, now);
+                    ) {
+                        log::warn!("EpgScheduler: epg_scan_finished failed: {}", e);
+                    }
+                    if let Err(e) = db.set_epg_scan_status(channel.nid, channel.tsid, EpgScanStatus::Preempted, now) {
+                        log::warn!("EpgScheduler: set_epg_scan_status failed: {}", e);
+                    }
                     return Ok(());
                 }
                 result = self.try_remote_metadata(&config, channel.nid, channel.tsid) => result,
@@ -563,22 +567,26 @@ impl EpgScanScheduler {
                     }),
                 );
                 let db = self.database.lock().await;
-                let _ = db.epg_scan_finished(
+                if let Err(e) = db.epg_scan_finished(
                     history,
                     "failed",
                     channel.nid,
                     channel.tsid,
                     Some(&reason),
                     config.target_refresh_secs,
-                );
-                let _ = db.record_epg_deferred(channel.nid, channel.tsid, &reason, true);
+                ) {
+                    log::warn!("EpgScheduler: epg_scan_finished failed: {}", e);
+                }
+                if let Err(e) = db.record_epg_deferred(channel.nid, channel.tsid, &reason, true) {
+                    log::warn!("EpgScheduler: record_epg_deferred failed: {}", e);
+                }
             } else {
                 let outcome = metadata_result.unwrap();
                 let status = history_status(outcome.status);
                 log::info!("EPG scan nid={} tsid={} path=remote_metadata status={} elapsed={}s sections={} services={}/{} coverage={:?}->{:?}", channel.nid, channel.tsid, outcome.status.as_str(), outcome.elapsed_secs, outcome.sections_seen, outcome.services_complete, outcome.services_total, outcome.coverage_before, outcome.coverage_after);
                 let db = self.database.lock().await;
                 let details = outcome_details(&outcome);
-                let _ = db.epg_scan_finished(
+                if let Err(e) = db.epg_scan_finished(
                     history,
                     status,
                     channel.nid,
@@ -589,8 +597,12 @@ impl EpgScanScheduler {
                         Some(&details)
                     },
                     config.target_refresh_secs,
-                );
-                let _ = db.refresh_epg_coverage();
+                ) {
+                    log::warn!("EpgScheduler: epg_scan_finished failed: {}", e);
+                }
+                if let Err(e) = db.refresh_epg_coverage() {
+                    log::warn!("EpgScheduler: refresh_epg_coverage failed: {}", e);
+                }
                 return Ok(());
             }
         }
@@ -609,22 +621,26 @@ impl EpgScanScheduler {
                     }),
                 );
                 let db = self.database.lock().await;
-                let _ = db.epg_scan_finished(
+                if let Err(e) = db.epg_scan_finished(
                     history,
                     "failed",
                     channel.nid,
                     channel.tsid,
                     Some(&reason),
                     config.target_refresh_secs,
-                );
-                let _ = db.record_epg_deferred(channel.nid, channel.tsid, &reason, true);
+                ) {
+                    log::warn!("EpgScheduler: epg_scan_finished failed: {}", e);
+                }
+                if let Err(e) = db.record_epg_deferred(channel.nid, channel.tsid, &reason, true) {
+                    log::warn!("EpgScheduler: record_epg_deferred failed: {}", e);
+                }
             } else {
                 let outcome = remote_ts_result.unwrap();
                 let status = history_status(outcome.status);
                 log::info!("EPG scan nid={} tsid={} path=remote_ts status={} elapsed={}s sections={} services={}/{} coverage={:?}->{:?}", channel.nid, channel.tsid, outcome.status.as_str(), outcome.elapsed_secs, outcome.sections_seen, outcome.services_complete, outcome.services_total, outcome.coverage_before, outcome.coverage_after);
                 let db = self.database.lock().await;
                 let details = outcome_details(&outcome);
-                let _ = db.epg_scan_finished(
+                if let Err(e) = db.epg_scan_finished(
                     history,
                     status,
                     channel.nid,
@@ -635,24 +651,33 @@ impl EpgScanScheduler {
                         Some(&details)
                     },
                     config.target_refresh_secs,
-                );
-                let _ = db.refresh_epg_coverage();
+                ) {
+                    log::warn!("EpgScheduler: epg_scan_finished failed: {}", e);
+                }
+                if let Err(e) = db.refresh_epg_coverage() {
+                    log::warn!("EpgScheduler: refresh_epg_coverage failed: {}", e);
+                }
                 return Ok(());
             }
         }
         if *stopped.borrow() {
             let now = chrono::Utc::now().timestamp();
             let db = self.database.lock().await;
-            let _ = db.epg_scan_finished(
+            if let Err(e) = db.epg_scan_finished(
                 history,
                 "preempted",
                 channel.nid,
                 channel.tsid,
                 None,
                 config.target_refresh_secs,
-            );
-            let _ =
-                db.set_epg_scan_status(channel.nid, channel.tsid, EpgScanStatus::Preempted, now);
+            ) {
+                log::warn!("EpgScheduler: epg_scan_finished failed: {}", e);
+            }
+            if let Err(e) =
+                db.set_epg_scan_status(channel.nid, channel.tsid, EpgScanStatus::Preempted, now)
+            {
+                log::warn!("EpgScheduler: set_epg_scan_status failed: {}", e);
+            }
             return Ok(());
         }
         let Some((space, number)) = channel.bon_space.zip(channel.bon_channel) else {
@@ -683,7 +708,7 @@ impl EpgScanScheduler {
                 let status = history_status(outcome.status);
                 let details = outcome_details(&outcome);
                 log::info!("EPG scan nid={} tsid={} path=local status={} elapsed={}s sections={} services={}/{} coverage={:?}->{:?}", channel.nid, channel.tsid, outcome.status.as_str(), outcome.elapsed_secs, outcome.sections_seen, outcome.services_complete, outcome.services_total, outcome.coverage_before, outcome.coverage_after);
-                let _ = db.epg_scan_finished(
+                if let Err(e) = db.epg_scan_finished(
                     history,
                     status,
                     channel.nid,
@@ -694,7 +719,9 @@ impl EpgScanScheduler {
                         Some(&details)
                     },
                     config.target_refresh_secs,
-                );
+                ) {
+                    log::warn!("EpgScheduler: epg_scan_finished failed: {}", e);
+                }
             }
             Err(e) => {
                 let (code, conflict) =
@@ -727,17 +754,21 @@ impl EpgScanScheduler {
                         "conflict_tuner": conflict.map(|tuner| format!("{tuner:?}")),
                     }),
                 );
-                let _ = db.epg_scan_finished(
+                if let Err(e) = db.epg_scan_finished(
                     history,
                     "failed",
                     channel.nid,
                     channel.tsid,
                     Some(&reason),
                     config.target_refresh_secs,
-                );
+                ) {
+                    log::warn!("EpgScheduler: epg_scan_finished failed: {}", e);
+                }
             }
         }
-        let _ = db.refresh_epg_coverage();
+        if let Err(e) = db.refresh_epg_coverage() {
+            log::warn!("EpgScheduler: refresh_epg_coverage failed: {}", e);
+        }
         Ok(())
     }
 
@@ -807,8 +838,14 @@ impl EpgScanScheduler {
                     let now = chrono::Utc::now().timestamp();
                     let coverage_after = self.coverage_until(network_id, tsid).await;
                     let db = self.database.lock().await;
-                    let _ = db.set_epg_scan_status(network_id, tsid, status, now);
-                    let _ = db.set_epg_remote_coverage(network_id, tsid, reply.coverage_until, now);
+                    if let Err(e) = db.set_epg_scan_status(network_id, tsid, status, now) {
+                        log::warn!("EpgScheduler: set_epg_scan_status failed: {}", e);
+                    }
+                    if let Err(e) =
+                        db.set_epg_remote_coverage(network_id, tsid, reply.coverage_until, now)
+                    {
+                        log::warn!("EpgScheduler: set_epg_remote_coverage failed: {}", e);
+                    }
                     return Ok(EpgScanOutcome {
                         status,
                         elapsed_secs: reply.elapsed_secs.unwrap_or_default(),
@@ -965,7 +1002,9 @@ impl EpgScanScheduler {
                 let mux = progress.mux_completion(network_id, tsid);
                 let coverage_after = self.coverage_until(network_id, tsid).await;
                 let db = self.database.lock().await;
-                let _ = db.set_epg_scan_status(network_id, tsid, status, now);
+                if let Err(e) = db.set_epg_scan_status(network_id, tsid, status, now) {
+                    log::warn!("EpgScheduler: set_epg_scan_status failed: {}", e);
+                }
                 drop(remote);
                 return Ok(EpgScanOutcome {
                     status,
@@ -1108,7 +1147,9 @@ impl EpgScanScheduler {
         let coverage_after = self.coverage_until(network_id, tsid).await;
         {
             let db = self.database.lock().await;
-            let _ = db.set_epg_scan_status(network_id, tsid, status, now);
+            if let Err(e) = db.set_epg_scan_status(network_id, tsid, status, now) {
+                log::warn!("EpgScheduler: set_epg_scan_status failed: {}", e);
+            }
         }
         Ok(EpgScanOutcome {
             status,

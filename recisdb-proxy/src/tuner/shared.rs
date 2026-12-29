@@ -489,6 +489,21 @@ impl From<&TunerPoolConfig> for ReaderStartupConfig {
     }
 }
 
+/// What a starting reader reports back: `Ok` once it is `Running`, otherwise
+/// why not, as a kind the caller can branch on plus a message for the log.
+///
+/// `ErrorKind::Interrupted` means `stop_reader()` cut the startup short. That
+/// says nothing about the driver, so it must not be counted as a failed open.
+pub type ReadyResult = Result<(), (std::io::ErrorKind, String)>;
+
+/// The [`ReadyResult`] of a startup that `stop_reader()` cut short.
+fn stopped_during_startup() -> ReadyResult {
+    Err((
+        std::io::ErrorKind::Interrupted,
+        "reader was stopped during startup".to_string(),
+    ))
+}
+
 /// A shared tuner instance that can broadcast TS data to multiple clients.
 pub struct SharedTuner {
     /// The channel key identifying this tuner/channel combination.
@@ -531,6 +546,8 @@ pub struct SharedTuner {
     /// their reader died *when it dies*, rather than on the next poll tick
     /// (docs/TUNER_PIPELINE_REDESIGN.md §2.1-7).
     state_tx: watch::Sender<ReaderState>,
+    /// What data subscribers need to end their stream; see [`ReaderLifecycle`].
+    lifecycle_tx: watch::Sender<ReaderLifecycle>,
     /// Why the reader stopped. See [`StopReason`].
     stop_reason: AtomicU8,
     /// Handle to the reader task (if running).
@@ -601,6 +618,7 @@ impl SharedTuner {
             no_data_timeouts: AtomicU64::new(0),
             reader_state: AtomicU8::new(ReaderState::Idle as u8),
             state_tx: watch::channel(ReaderState::Idle).0,
+            lifecycle_tx: watch::channel(ReaderLifecycle::default()).0,
             stop_reason: AtomicU8::new(StopReason::Unspecified as u8),
             reader_handle: tokio::sync::Mutex::new(None),
             signal_level: AtomicU32::new(0),
@@ -881,10 +899,13 @@ impl SharedTuner {
             self.key,
             self.subscriber_count.load(Ordering::SeqCst)
         );
+        let (lifecycle, ended_runs) = self.watch_lifecycle();
         TunerSubscription {
             tuner: Arc::clone(self),
             rx: self.tx.subscribe(),
             claim_id: Some(id),
+            lifecycle,
+            ended_runs,
         }
     }
 
@@ -901,9 +922,18 @@ impl SharedTuner {
     /// contract is visible in the type, not just the doc comment; its `Drop`
     /// does nothing (there is no count to decrement).
     pub(crate) fn subscribe_untracked(&self) -> UntrackedSubscription {
+        let (lifecycle, ended_runs) = self.watch_lifecycle();
         UntrackedSubscription {
             rx: self.tx.subscribe(),
+            lifecycle,
+            ended_runs,
         }
+    }
+
+    fn watch_lifecycle(&self) -> (watch::Receiver<ReaderLifecycle>, u64) {
+        let lifecycle = self.lifecycle_tx.subscribe();
+        let ended_runs = lifecycle.borrow().ended_runs;
+        (lifecycle, ended_runs)
     }
 
     /// Subscribe to channel change notifications.
@@ -1020,7 +1050,7 @@ impl SharedTuner {
 
     /// Transition the reader lifecycle state and publish it to watchers.
     pub(crate) fn set_state(&self, state: ReaderState) {
-        self.reader_state.store(state as u8, Ordering::Release);
+        let previous = self.reader_state.swap(state as u8, Ordering::AcqRel);
         self.notify_route_change();
         if state == ReaderState::Running {
             *self.running_since.lock().unwrap() = Some(std::time::Instant::now());
@@ -1035,6 +1065,16 @@ impl SharedTuner {
         // only subscribes once it has selected this tuner), so that is the
         // normal case, not an edge case.
         self.state_tx.send_replace(state);
+        let ran = previous == ReaderState::Running as u8 && state != ReaderState::Running;
+        self.lifecycle_tx.send_modify(|lifecycle| {
+            // The current state, not `state`: a concurrent `set_state` may
+            // have stored a newer one since.
+            lifecycle.stopped =
+                matches!(self.state(), ReaderState::Stopping | ReaderState::Stopped);
+            if ran {
+                lifecycle.ended_runs += 1;
+            }
+        });
     }
 
     /// Watch this reader's lifecycle state.
@@ -1322,7 +1362,7 @@ impl SharedTuner {
     fn sleep_unless_stopping(&self, ms: u64) -> bool {
         let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
         loop {
-            if self.state() == ReaderState::Stopping {
+            if matches!(self.state(), ReaderState::Stopping | ReaderState::Stopped) {
                 return false;
             }
             let left = until.saturating_duration_since(std::time::Instant::now());
@@ -1340,7 +1380,7 @@ impl SharedTuner {
         space: u32,
         channel: u32,
         startup_config: ReaderStartupConfig,
-        ready_tx: tokio::sync::oneshot::Sender<Result<(), String>>,
+        ready_tx: tokio::sync::oneshot::Sender<ReadyResult>,
     ) {
         // The caller sets `Starting` before scheduling this blocking task.
         // Do not write it again here: `stop_reader()` may have changed the
@@ -1420,7 +1460,7 @@ impl SharedTuner {
                             shared.key
                         );
                         close_then_release(&shared, tuner);
-                        let _ = ready_tx.send(Err("stopped while setting the channel".to_string()));
+                        let _ = ready_tx.send(stopped_during_startup());
                         return;
                     }
 
@@ -1436,24 +1476,29 @@ impl SharedTuner {
                     shared.set_stop_reason(StopReason::ReaderFailed);
                     close_then_release(&shared, tuner);
 
-                    let err_msg = match e.kind() {
-                        std::io::ErrorKind::AddrNotAvailable =>
+                    let failure = match e.kind() {
+                        std::io::ErrorKind::AddrNotAvailable => (
+                            std::io::ErrorKind::AddrNotAvailable,
                             "Channel not available - check space/channel number or signal is too weak".to_string(),
-                        std::io::ErrorKind::Unsupported =>
+                        ),
+                        std::io::ErrorKind::Unsupported => (
+                            std::io::ErrorKind::Other,
                             "IBonDriver version does not support SetChannel2".to_string(),
-                        _ => format!("SetChannel error: {}", e)
+                        ),
+                        _ => (std::io::ErrorKind::Other, format!("SetChannel error: {}", e)),
                     };
 
-                    let _ = ready_tx.send(Err(err_msg));
+                    let _ = ready_tx.send(Err(failure));
                     return;
                 }
                 Err(panic_err) => {
                     error!("[SharedTuner] PANIC during SetChannel: {:?}", panic_err);
                     shared.set_stop_reason(StopReason::ReaderFailed);
                     close_then_release(&shared, tuner);
-                    let _ = ready_tx.send(Err(
+                    let _ = ready_tx.send(Err((
+                        std::io::ErrorKind::Other,
                         "SetChannel caused panic - BonDriver may be corrupted".to_string(),
-                    ));
+                    )));
                     return;
                 }
             }
@@ -1491,7 +1536,10 @@ impl SharedTuner {
                         "[SharedTuner] Failed to start MMT/TLV converter for {:?}: {}",
                         shared.key, e
                     );
-                    let _ = ready_tx.send(Err(format!("MMT/TLV converter failed to start: {}", e)));
+                    let _ = ready_tx.send(Err((
+                        std::io::ErrorKind::Other,
+                        format!("MMT/TLV converter failed to start: {}", e),
+                    )));
                     close_then_release(&shared, tuner);
                     return;
                 }
@@ -1564,8 +1612,8 @@ impl SharedTuner {
                 "[SharedTuner] Stop requested during startup for {:?}; exiting before entering the read loop",
                 shared.key
             );
-            let _ = ready_tx.send(Ok(()));
             close_then_release(&shared, tuner);
+            let _ = ready_tx.send(stopped_during_startup());
             return;
         }
         info!("[SharedTuner] BonDriver ready, signaling...");
@@ -2342,6 +2390,10 @@ impl SharedTuner {
                 );
                 let warm_thread_gone = e.kind() == std::io::ErrorKind::NotConnected;
                 warm.shutdown().await;
+                if e.kind() == std::io::ErrorKind::Interrupted {
+                    // The warm driver is closed now, so the slot can go.
+                    self.stop_and_release_slot();
+                }
 
                 // Cold fallback (restored behaviour): a warm handle whose
                 // thread already exited — overwhelmingly the common case,
@@ -2357,13 +2409,21 @@ impl SharedTuner {
                 // open, so a cold open would be a double open (see
                 // `WarmTunerHandle::activate`'s doc comment).
                 if warm_thread_gone {
+                    // A stop that arrived while we were here wins: opening
+                    // cold now would bring the stopped entry back to life.
+                    if matches!(self.state(), ReaderState::Stopping | ReaderState::Stopped) {
+                        self.stop_and_release_slot();
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::Interrupted,
+                            "reader was stopped during startup",
+                        ));
+                    }
                     if let Some(permit) = self.take_slot_permit() {
                         info!(
                             "[SharedTuner] Warm thread was already gone for {:?}; falling back to a cold open on the same slot",
                             self.key
                         );
                         self.set_slot_permit(permit);
-                        self.set_state(ReaderState::Starting);
                         return self
                             .start_reader_cold(
                                 tuner_path_for_fallback,
@@ -2402,7 +2462,7 @@ impl SharedTuner {
         info!("[SharedTuner] Starting BonDriver reader for {:?}", self.key);
 
         // Use a oneshot channel to signal when the reader is ready
-        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<ReadyResult>();
 
         // Spawn a single blocking task that handles everything:
         // - Opens the BonDriver
@@ -2442,7 +2502,7 @@ impl SharedTuner {
                             ),
                             _ => format!("BonDriver error: {}", e),
                         };
-                        let _ = ready_tx.send(Err(err_msg));
+                        let _ = ready_tx.send(Err((std::io::ErrorKind::Other, err_msg)));
                         return;
                     }
                 };
@@ -2490,17 +2550,15 @@ impl SharedTuner {
                 info!("[SharedTuner] Reader ready for {:?}", self.key);
                 Ok(())
             }
-            Ok(Ok(Err(e))) => {
-                let kind = if e.contains("Channel not available") {
-                    std::io::ErrorKind::AddrNotAvailable
-                } else {
-                    std::io::ErrorKind::Other
-                };
-
-                if kind == std::io::ErrorKind::AddrNotAvailable {
-                    warn!("[SharedTuner] Reader failed to start: {}", e);
-                } else {
-                    error!("[SharedTuner] Reader failed to start: {}", e);
+            Ok(Ok(Err((kind, e)))) => {
+                match kind {
+                    std::io::ErrorKind::Interrupted => {
+                        info!("[SharedTuner] Reader start interrupted: {}", e)
+                    }
+                    std::io::ErrorKind::AddrNotAvailable => {
+                        warn!("[SharedTuner] Reader failed to start: {}", e)
+                    }
+                    _ => error!("[SharedTuner] Reader failed to start: {}", e),
                 }
 
                 Err(std::io::Error::new(kind, e))
@@ -2637,9 +2695,75 @@ pub struct TunerSubscription {
     tuner: Arc<SharedTuner>,
     rx: broadcast::Receiver<Bytes>,
     claim_id: Option<u64>,
+    lifecycle: watch::Receiver<ReaderLifecycle>,
+    /// [`ReaderLifecycle::ended_runs`] when this subscription was made.
+    ended_runs: u64,
+}
+
+/// The part of the reader lifecycle a data subscriber acts on.
+#[derive(Debug, Clone, Copy, Default)]
+struct ReaderLifecycle {
+    /// The reader is `Stopping` or `Stopped`.
+    stopped: bool,
+    /// Times a `Running` reader has ended. A change means the data stream a
+    /// subscriber was following is over, even if this same entry has already
+    /// been restarted by the time the subscriber looks.
+    ended_runs: u64,
+}
+
+/// `rx.recv()` that also reports `Closed` once the reader it was following is
+/// gone. The broadcast alone never does: [`SharedTuner`] keeps the sender.
+///
+/// Cancel-safe. A reader that has not started yet (`Idle`, `Reserved`,
+/// `Starting`) is waited for, and so is one that restarts without ever having
+/// been `Running`, since no data can be missing then.
+async fn recv_from_live_reader(
+    rx: &mut broadcast::Receiver<Bytes>,
+    lifecycle: &mut watch::Receiver<ReaderLifecycle>,
+    ended_runs: u64,
+) -> Result<Bytes, broadcast::error::RecvError> {
+    use broadcast::error::{RecvError, TryRecvError};
+    loop {
+        let now = *lifecycle.borrow_and_update();
+        if now.stopped {
+            // Hand out what the reader sent before it stopped.
+            return match rx.try_recv() {
+                Ok(data) => Ok(data),
+                Err(TryRecvError::Lagged(n)) => Err(RecvError::Lagged(n)),
+                Err(TryRecvError::Empty | TryRecvError::Closed) => Err(RecvError::Closed),
+            };
+        }
+        if now.ended_runs != ended_runs {
+            // Restarted: the ring may already hold the new run's data, and
+            // splicing it on would hide the gap.
+            return Err(RecvError::Closed);
+        }
+        tokio::select! {
+            biased;
+            received = rx.recv() => {
+                let now = *lifecycle.borrow();
+                if !now.stopped && now.ended_runs != ended_runs {
+                    return Err(RecvError::Closed);
+                }
+                return received;
+            }
+            changed = lifecycle.changed() => {
+                if changed.is_err() {
+                    return Err(RecvError::Closed);
+                }
+            }
+        }
+    }
 }
 
 impl TunerSubscription {
+    /// Like [`Self::recv`], but returns `Closed` once the reader has stopped
+    /// (after the chunks it had already sent). For consumers that do not watch
+    /// [`SharedTuner::subscribe_state`] themselves.
+    pub async fn recv_until_stopped(&mut self) -> Result<Bytes, broadcast::error::RecvError> {
+        recv_from_live_reader(&mut self.rx, &mut self.lifecycle, self.ended_runs).await
+    }
+
     /// Receive the next TS chunk. Equivalent to
     /// `broadcast::Receiver::recv`, provided directly so callers don't need
     /// `use std::ops::DerefMut` in scope just to call it.
@@ -2735,11 +2859,20 @@ fn monotonic_millis() -> u64 {
 /// of only in a doc comment.
 pub(crate) struct UntrackedSubscription {
     rx: broadcast::Receiver<Bytes>,
+    lifecycle: watch::Receiver<ReaderLifecycle>,
+    ended_runs: u64,
 }
 
 impl UntrackedSubscription {
     pub(crate) async fn recv(&mut self) -> Result<Bytes, broadcast::error::RecvError> {
         self.rx.recv().await
+    }
+
+    /// See [`TunerSubscription::recv_until_stopped`].
+    pub(crate) async fn recv_until_stopped(
+        &mut self,
+    ) -> Result<Bytes, broadcast::error::RecvError> {
+        recv_from_live_reader(&mut self.rx, &mut self.lifecycle, self.ended_runs).await
     }
 }
 
@@ -2769,7 +2902,7 @@ impl SharedTuner {
         space: u32,
         channel: u32,
         startup_config: ReaderStartupConfig,
-    ) -> tokio::sync::oneshot::Receiver<Result<(), String>> {
+    ) -> tokio::sync::oneshot::Receiver<ReadyResult> {
         // Mirrors `start_bondriver_reader`'s synchronous Starting transition
         // (see that function's comment) — set before scheduling the blocking
         // task, not inside it.
@@ -2781,7 +2914,7 @@ impl SharedTuner {
         self.begin_startup_metrics();
 
         let shared = Arc::clone(self);
-        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<ReadyResult>();
         let handle = tokio::task::spawn_blocking(move || {
             SharedTuner::run_bondriver_reader_with_tuner(
                 shared,
@@ -2817,6 +2950,96 @@ fn test_startup_config() -> ReaderStartupConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn running_tuner() -> Arc<SharedTuner> {
+        let tuner = SharedTuner::new(ChannelKey::simple("until-stopped", 1), 2);
+        tuner.set_state(ReaderState::Starting);
+        tuner.set_state(ReaderState::Running);
+        tuner
+    }
+
+    async fn next_chunk(sub: &mut TunerSubscription) -> Result<Bytes, broadcast::error::RecvError> {
+        tokio::time::timeout(Duration::from_millis(500), sub.recv_until_stopped())
+            .await
+            .expect("recv_until_stopped should return")
+    }
+
+    #[tokio::test]
+    async fn recv_until_stopped_drains_then_closes() {
+        let tuner = running_tuner();
+        let mut sub = tuner.subscribe();
+        tuner.test_broadcast(Bytes::from_static(b"a"));
+        tuner.set_state(ReaderState::Stopping);
+        assert_eq!(
+            next_chunk(&mut sub).await.unwrap(),
+            Bytes::from_static(b"a")
+        );
+        assert!(matches!(
+            next_chunk(&mut sub).await,
+            Err(broadcast::error::RecvError::Closed)
+        ));
+    }
+
+    #[tokio::test]
+    async fn recv_until_stopped_wakes_a_waiting_subscriber() {
+        let tuner = running_tuner();
+        let mut sub = tuner.subscribe();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), sub.recv_until_stopped())
+                .await
+                .is_err(),
+            "a quiet but running reader must not close the subscription"
+        );
+        let task = tokio::spawn(async move { next_chunk(&mut sub).await });
+        tokio::task::yield_now().await;
+        tuner.set_state(ReaderState::Stopped);
+        assert!(matches!(
+            task.await.unwrap(),
+            Err(broadcast::error::RecvError::Closed)
+        ));
+    }
+
+    #[tokio::test]
+    async fn recv_until_stopped_waits_for_a_reader_that_is_starting() {
+        let tuner = SharedTuner::new(ChannelKey::simple("until-stopped", 2), 2);
+        tuner.set_state(ReaderState::Starting);
+        let mut sub = tuner.subscribe();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), sub.recv_until_stopped())
+                .await
+                .is_err()
+        );
+        tuner.set_state(ReaderState::Running);
+        tuner.test_broadcast(Bytes::from_static(b"a"));
+        assert_eq!(
+            next_chunk(&mut sub).await.unwrap(),
+            Bytes::from_static(b"a")
+        );
+    }
+
+    /// A subscriber that was not polling while the reader stopped and was
+    /// restarted on the same entry must not be handed the new run's data.
+    #[tokio::test]
+    async fn recv_until_stopped_does_not_splice_a_restarted_reader() {
+        let tuner = running_tuner();
+        let mut sub = tuner.subscribe();
+        tuner.set_state(ReaderState::Stopping);
+        tuner.set_state(ReaderState::Stopped);
+        tuner.set_state(ReaderState::Starting);
+        tuner.set_state(ReaderState::Running);
+        tuner.test_broadcast(Bytes::from_static(b"after the gap"));
+        assert!(matches!(
+            next_chunk(&mut sub).await,
+            Err(broadcast::error::RecvError::Closed)
+        ));
+        // A subscription to the new run is unaffected.
+        let mut fresh = tuner.subscribe();
+        tuner.test_broadcast(Bytes::from_static(b"b"));
+        assert_eq!(
+            next_chunk(&mut fresh).await.unwrap(),
+            Bytes::from_static(b"b")
+        );
+    }
 
     #[tokio::test]
     async fn route_change_notifier_fires_for_subscription_and_reader_state() {
@@ -3263,7 +3486,8 @@ mod tests {
             .await
             .expect("ready signal timed out")
             .expect("ready channel closed unexpectedly");
-        assert!(ready.is_ok(), "ready_tx still fires (startup itself succeeded); the state, not this value, is authoritative");
+        let (kind, _) = ready.expect_err("a stopped startup must not report success");
+        assert_eq!(kind, std::io::ErrorKind::Interrupted);
         assert_eq!(
             shared.state(),
             ReaderState::Stopped,
@@ -3295,11 +3519,12 @@ mod tests {
             );
         });
 
-        tokio::time::timeout(std::time::Duration::from_secs(2), ready_rx)
+        let (kind, _) = tokio::time::timeout(std::time::Duration::from_secs(2), ready_rx)
             .await
             .expect("reader ready signal timed out")
             .expect("reader ready channel closed")
-            .expect("fake reader startup failed");
+            .expect_err("a stopped startup must not report success");
+        assert_eq!(kind, std::io::ErrorKind::Interrupted);
         let state_after_startup = tokio::time::timeout(std::time::Duration::from_secs(2), async {
             loop {
                 let state = shared.state();
@@ -3423,7 +3648,11 @@ mod tests {
             shared.stop_reader().await,
             "the retry loop must notice the stop"
         );
-        assert!(ready_rx.await.expect("ready channel closed").is_err());
+        let (kind, _) = ready_rx
+            .await
+            .expect("ready channel closed")
+            .expect_err("a stopped startup must not report success");
+        assert_eq!(kind, std::io::ErrorKind::Interrupted);
     }
 
     /// A remote driver takes about a second to unload. The slot must stay

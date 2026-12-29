@@ -73,6 +73,14 @@ const NO_OUTPUT_ERROR_AFTER: Duration = Duration::from_secs(30);
 /// operator is not left watching warnings for the whole read timeout.
 const STALLED_DROP_LIMIT: u64 = 64;
 
+/// How long `Drop` waits, in total, for the converter's I/O threads.
+///
+/// Killing the child does not close pipes that its own children still hold (a
+/// wrapper script, `cmd /c`), and `Drop` runs on the reader's shutdown path,
+/// where an endless join would keep the tuner slot occupied.
+const WORKER_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
+const WORKER_JOIN_POLL: Duration = Duration::from_millis(20);
+
 /// Configuration for the external converter.
 ///
 /// `command_path` is TOML-only for the same reason as `[tsreplace]`: the
@@ -670,8 +678,25 @@ impl Drop for MmtPipe {
         self.to_child = None;
         let _ = self.child.kill();
         let _ = self.child.wait();
-        for worker in self.workers.drain(..) {
-            let _ = worker.join();
+
+        let deadline = Instant::now() + WORKER_JOIN_TIMEOUT;
+        loop {
+            let (finished, running): (Vec<_>, Vec<_>) =
+                self.workers.drain(..).partition(|w| w.is_finished());
+            for worker in finished {
+                let _ = worker.join();
+            }
+            self.workers = running;
+            if self.workers.is_empty() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                warn!("[MmtPipe] converter I/O thread(s) did not exit within 2s; detaching");
+                // Dropping a JoinHandle detaches its thread.
+                self.workers.clear();
+                break;
+            }
+            std::thread::sleep(WORKER_JOIN_POLL);
         }
     }
 }
@@ -920,6 +945,36 @@ mod tests {
         assert_eq!(pipe.status().written_bytes(), payload.len() as u64);
         assert_eq!(pipe.status().read_bytes(), payload.len() as u64);
         assert_eq!(pipe.status().dropped_chunks(), 0);
+    }
+
+    /// A wrapper's grandchild keeps stdout/stderr open after the wrapper is
+    /// killed, so the reader threads see no EOF. `Drop` must not wait for it.
+    #[cfg(unix)]
+    #[test]
+    fn drop_does_not_wait_for_a_grandchild_holding_the_pipes() {
+        let mut pipe = MmtPipe::spawn_with_no_output_timeout(
+            "/bin/sh",
+            &["-c".to_string(), "(sleep 30) & cat".to_string()],
+            NO_OUTPUT_ERROR_AFTER,
+        )
+        .expect("spawn sh");
+
+        // An echo proves the shell has got past starting the grandchild;
+        // killing it earlier would make this test pass for nothing.
+        pipe.push(b"ready").expect("push");
+        let started = Instant::now();
+        while pipe.status().read_bytes() == 0 {
+            assert!(started.elapsed() < Duration::from_secs(5), "no echo");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let dropping = Instant::now();
+        drop(pipe);
+        assert!(
+            dropping.elapsed() < Duration::from_secs(5),
+            "drop took {:?}",
+            dropping.elapsed()
+        );
     }
 
     /// End-to-end through a real child process: `cat` stands in for the

@@ -1026,6 +1026,23 @@ pub(crate) async fn acquire(
                     )
                     .await
                 {
+                    // A stop (typically an eviction by a higher priority
+                    // request) cut the startup short. That is no evidence about
+                    // the driver: no health sample, no backoff. Move on to the
+                    // next candidate, as after losing a race for a slot.
+                    if e.kind() == std::io::ErrorKind::Interrupted {
+                        pool.open_backoff().abandon_trial(&key.tuner_path);
+                        if tuner.is_orphanable() {
+                            pool.remove(&key).await;
+                        }
+                        info!(
+                            "[acquire] start of {} was interrupted; trying another candidate",
+                            key.tuner_path
+                        );
+                        exhausted.push(key.tuner_path.clone());
+                        last_start_failure = Some(AcquireError::ReaderStart(e));
+                        continue;
+                    }
                     // Health, not just backoff: a driver that fails to open
                     // stays demoted for future selection even after its
                     // cooldown expires. `AddrNotAvailable` is a tuning problem
@@ -2119,5 +2136,58 @@ mod tests {
 
         let result = acquire(&pool, &database, empty_request(vec![])).await;
         assert!(matches!(result, Err(AcquireError::NoCandidates)));
+    }
+
+    /// A reader evicted while it is still retrying SetChannel says nothing
+    /// about its driver, so it must not count towards the open backoff.
+    #[tokio::test]
+    async fn an_interrupted_start_is_not_counted_as_an_open_failure() {
+        let path = "fake://interrupted";
+        let pool = Arc::new(TunerPool::new(10));
+        let database = db_handle_with_driver(path, 1);
+        let key = ChannelKey::space_channel(path, 0, 1);
+
+        let permit = pool.acquire_slot(path, 1).await.unwrap();
+        let warm = WarmTunerHandle::spawn_fake(
+            path.to_string(),
+            FakeTsSource::new().with_set_channel_error(std::io::ErrorKind::AddrNotAvailable),
+            permit,
+        );
+        let mut request = empty_request(vec![key.clone()]);
+        request.warm = Some(warm);
+
+        let task = {
+            let pool = Arc::clone(&pool);
+            let database = database.clone();
+            tokio::spawn(async move { acquire(&pool, &database, request).await })
+        };
+
+        let tuner = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(tuner) = pool.get(&key).await {
+                    break tuner;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("acquire never created the entry");
+        // Long enough to be inside the SetChannel retry loop.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(tuner.stop_reader().await);
+
+        let result = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("acquire did not return")
+            .unwrap();
+        match result {
+            Err(AcquireError::ReaderStart(e)) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::Interrupted)
+            }
+            other => panic!("expected an interrupted start, got {other:?}"),
+        }
+        assert_eq!(pool.open_backoff().consecutive_failures(path), 0);
+        assert!(pool.get(&key).await.is_none());
+        assert!(pool.acquire_slot(path, 1).await.is_some());
     }
 }

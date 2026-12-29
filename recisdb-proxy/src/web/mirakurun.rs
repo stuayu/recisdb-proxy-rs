@@ -838,11 +838,12 @@ fn is_placeholder_name(c: &ChannelRecord) -> bool {
     let Some((head, tail)) = name.split_once("/TS") else {
         return false;
     };
+    let head = head.as_bytes();
     tail.chars().all(|ch| ch.is_ascii_digit())
         && !tail.is_empty()
         && head.len() > 2
-        && head[..2].chars().all(|ch| ch.is_ascii_uppercase())
-        && head[2..].chars().all(|ch| ch.is_ascii_digit())
+        && head[..2].iter().all(|b| b.is_ascii_uppercase())
+        && head[2..].iter().all(|b| b.is_ascii_digit())
 }
 
 /// One row per `(nid, sid)` — the highest-[`representative_rank`] row of each
@@ -2062,6 +2063,9 @@ mod tests {
         assert!(!placeholder(Some("ＢＳ１１イレブン")));
         // A real service name that merely contains digits and a slash.
         assert!(!placeholder(Some("15Ch(NHK-G)")));
+        // Multi-byte characters before byte 2 must not panic (byte slicing).
+        assert!(!placeholder(Some("ＢＳ01/TS0")));
+        assert!(!placeholder(Some("Ｂ1/TS0")));
     }
 
     /// The production case this dedup exists for: one service present on four
