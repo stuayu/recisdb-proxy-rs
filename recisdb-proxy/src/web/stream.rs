@@ -112,6 +112,47 @@ impl BodyReceiver {
     }
 }
 
+/// Per-connection `RecvError::Lagged` accounting for log throttling.
+/// The first lag warns immediately; afterwards warnings are at most once
+/// per 10 seconds, with the chunks seen in between accumulated into the
+/// next warning. `StreamCleanup::record_lagged` owns the warn! itself so
+/// every body stream shares the same cadence and identification.
+struct LagTracker {
+    total: std::sync::atomic::AtomicU64,
+    unreported: std::sync::atomic::AtomicU64,
+    last_report: Mutex<Option<Instant>>,
+}
+
+impl LagTracker {
+    fn new() -> Self {
+        Self {
+            total: std::sync::atomic::AtomicU64::new(0),
+            unreported: std::sync::atomic::AtomicU64::new(0),
+            last_report: Mutex::new(None),
+        }
+    }
+
+    /// Accumulate `n`. Returns `(unreported, total)` when a warning is due
+    /// (first lag, `force`, or >= 10s since the last one), else `None`.
+    fn accumulate(&self, n: u64, force: bool) -> Option<(u64, u64)> {
+        use std::sync::atomic::Ordering;
+        let total = self.total.fetch_add(n, Ordering::Relaxed) + n;
+        let unreported = self.unreported.fetch_add(n, Ordering::Relaxed) + n;
+        let due = force
+            || self.last_report.lock().map_or(true, |last| {
+                last.map_or(true, |instant| instant.elapsed() >= Duration::from_secs(10))
+            });
+        if !due {
+            return None;
+        }
+        let reported = self.unreported.swap(0, Ordering::Relaxed);
+        if let Ok(mut last) = self.last_report.lock() {
+            *last = Some(Instant::now());
+        }
+        Some((reported.max(unreported), total))
+    }
+}
+
 /// RAII guard tying an HTTP response body's lifetime to a tuner subscription
 /// (and, for `?profile=preview`, a shared-encoder subscription).
 ///
@@ -160,6 +201,7 @@ pub(crate) struct StreamCleanup {
     /// here rather than in a separate parameter so that every existing
     /// `broadcast_to_body_stream(rx, cleanup)` call site keeps working.
     shutdown_rx: Option<mpsc::Receiver<()>>,
+    lag: LagTracker,
 }
 
 impl StreamCleanup {
@@ -178,6 +220,7 @@ impl StreamCleanup {
             encoder: None,
             session: None,
             shutdown_rx: None,
+            lag: LagTracker::new(),
         }
     }
 
@@ -199,6 +242,7 @@ impl StreamCleanup {
             encoder: None,
             session: None,
             shutdown_rx: None,
+            lag: LagTracker::new(),
         }
     }
 
@@ -234,6 +278,34 @@ impl StreamCleanup {
         if let Some(session) = self.session.as_ref() {
             session.record_sent(len);
         }
+    }
+
+    /// Account for `n` broadcast chunks skipped via `RecvError::Lagged`.
+    ///
+    /// Always feeds the session's cumulative counter (surfaced through
+    /// `update_stats`'s `loss_broadcast_lag_chunks`); warns at most once
+    /// per 10 seconds per connection, accumulating chunks between warnings,
+    /// except for fatal (`force`) losses which always warn. `label`
+    /// distinguishes the body-stream flavour (e.g. `"filtered RECORD"`).
+    pub(crate) fn record_lagged(&self, n: u64, force: bool, label: &'static str) {
+        if let Some(session) = self.session.as_ref() {
+            session.record_lagged(n);
+        }
+        let Some((unreported, total)) = self.lag.accumulate(n, force) else {
+            return;
+        };
+        let identity = match (&self.session, &self.tuner) {
+            (Some(session), Some(tuner)) => {
+                format!("session {} tuner {:?}", session.id(), tuner.key.tuner_path)
+            }
+            (Some(session), None) => format!("session {} tuner remote", session.id()),
+            (None, Some(tuner)) => format!("unregistered tuner {:?}", tuner.key.tuner_path),
+            (None, None) => "unregistered tuner remote".to_string(),
+        };
+        warn!(
+            "[HTTP stream] {} {} lagged: {} chunk(s) skipped since last report ({} total on this connection)",
+            identity, label, unreported, total
+        );
     }
 
     /// Record why this stream is ending, for `session_history`. No-op for
@@ -341,7 +413,7 @@ pub(crate) fn broadcast_to_body_stream(
                         return Some((Ok(data), state));
                     }
                     Err(broadcast::error::RecvError::Lagged(n)) => {
-                        debug!("[HTTP stream] receiver lagged, skipped {} chunks", n);
+                        state._cleanup.record_lagged(n as u64, false, "receiver");
                         continue;
                     }
                     Err(broadcast::error::RecvError::Closed) => return None,
@@ -526,11 +598,15 @@ pub(crate) fn tlv_body_stream(
                     state.aligner.reset();
                     match state.loss_policy {
                         LossPolicy::Recover => {
-                            debug!("[HTTP stream] TLV receiver lagged, skipped {} chunks", n);
+                            state
+                                ._cleanup
+                                .record_lagged(n as u64, false, "TLV receiver");
                             continue;
                         }
                         LossPolicy::Fatal => {
-                            warn!("[HTTP stream] TLV RECORD receiver lagged by {} chunks", n);
+                            state
+                                ._cleanup
+                                .record_lagged(n as u64, true, "TLV RECORD receiver");
                             state._cleanup.set_disconnect_reason("record_broadcast_lag");
                             state.fatal = true;
                             let error =
@@ -634,16 +710,16 @@ pub(crate) fn service_filtered_body_stream(
                     state.aligner.on_gap();
                     match state.loss_policy {
                         LossPolicy::Recover => {
-                            debug!(
-                                "[HTTP stream] filtered receiver lagged, skipped {} chunks",
-                                n
-                            );
+                            state
+                                ._cleanup
+                                .record_lagged(n as u64, false, "filtered receiver");
                             continue;
                         }
                         LossPolicy::Fatal => {
-                            warn!(
-                                "[HTTP stream] RECORD receiver lagged by {} chunks; terminating rather than silently corrupting the recording",
-                                n
+                            state._cleanup.record_lagged(
+                                n as u64,
+                                true,
+                                "RECORD filtered receiver",
                             );
                             state._cleanup.set_disconnect_reason("record_broadcast_lag");
                             state.fatal = true;
@@ -964,6 +1040,39 @@ fn current_unix_timestamp() -> Option<i64> {
         .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())
 }
 
+/// Throttled `Lagged` reporting for the short-lived preview probes below,
+/// which have no `StreamCleanup`/`HttpStreamSession` to share a tracker with.
+/// First lag warns immediately; later ones accumulate for at most 10 seconds.
+struct ProbeLagReport {
+    unreported: u64,
+    last_report: Option<Instant>,
+}
+
+impl ProbeLagReport {
+    fn new() -> Self {
+        Self {
+            unreported: 0,
+            last_report: None,
+        }
+    }
+
+    fn report(&mut self, n: u64, context: &str) {
+        self.unreported += n;
+        let due = self
+            .last_report
+            .map_or(true, |last| last.elapsed() >= Duration::from_secs(10));
+        if !due {
+            return;
+        }
+        warn!(
+            "[HTTP stream] preview probe {context} lagged: {} chunk(s) skipped since last report",
+            self.unreported
+        );
+        self.unreported = 0;
+        self.last_report = Some(Instant::now());
+    }
+}
+
 /// Inspect the requested service's PMT briefly so HEVC services on networks
 /// whose NID is not one of the BS4K IDs still get the progressive 4K preview
 /// profile. The encoder subscribes independently after this probe, so these
@@ -1002,6 +1111,7 @@ async fn detect_preview_band(
     let mut eit_probe = PreviewEitProbe::new();
     let mut current_resolution = None;
     let mut state_rx = tuner.subscribe_state();
+    let mut lag_report = ProbeLagReport::new();
     let detected = tokio::time::timeout_at(deadline, async {
         loop {
             if matches!(
@@ -1032,7 +1142,10 @@ async fn detect_preview_band(
                         ));
                     }
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    lag_report.report(n as u64, &format!("PMT probe for NID=0x{nid:04X} SID={sid}"));
+                    continue;
+                }
                 Err(broadcast::error::RecvError::Closed) => return None,
                 },
                 state = state_rx.changed() => {
@@ -1131,6 +1244,7 @@ async fn wait_for_current_preview_eit_resolution(
 ) -> PreviewEitWaitResult {
     let tuner = tuner_rx.tuner().clone();
     let mut state_rx = tuner.subscribe_state();
+    let mut lag_report = ProbeLagReport::new();
     match tokio::time::timeout_at(deadline, async {
         loop {
             if matches!(
@@ -1149,7 +1263,10 @@ async fn wait_for_current_preview_eit_resolution(
                             }
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        lag_report.report(n as u64, &format!("EIT probe for NID=0x{nid:04X} SID={sid}"));
+                        continue;
+                    }
                     Err(broadcast::error::RecvError::Closed) => return PreviewEitWaitResult::ReaderStopped,
                 },
                 state = state_rx.changed() => {
@@ -1685,6 +1802,7 @@ async fn stream_resolved(
                 }),
                 session: None,
                 shutdown_rx: None,
+                lag: LagTracker::new(),
             }
             .with_session(session, shutdown_rx);
             respond_with_stream(broadcast_to_body_stream(
@@ -1893,6 +2011,7 @@ mod tests {
             encoder: None,
             session: None,
             shutdown_rx: None,
+            lag: LagTracker::new(),
         };
         drop(cleanup);
 
