@@ -937,11 +937,16 @@ impl SharedTuner {
         }
     }
 
-    /// Whether this reader receives MMT/TLV (4K/8K). Its TS broadcast then
-    /// carries only the programme information built by `crate::mmt_si`, so it
-    /// must not be served to a client that asked for TS.
+    /// Whether this reader receives MMT/TLV (4K/8K). Its TS broadcast is then
+    /// the remux made by `crate::mmt_si`.
     pub fn is_mmt_tlv(&self) -> bool {
         self.mmt_active.load(Ordering::Relaxed)
+    }
+
+    /// Whether the TS broadcast has no playable video: a bonded tune that
+    /// cannot be descrambled carries programme information only.
+    pub fn ts_unavailable(&self) -> bool {
+        self.is_mmt_tlv() && self.raw_tlv_withheld.load(Ordering::Relaxed)
     }
 
     /// Whether this reader can hand MMT/TLV to a client.
@@ -1528,13 +1533,18 @@ impl SharedTuner {
         }
 
         // ===== MMT/TLV (4K/8K) =====
-        // TLV は TLV のまま配信する。以降の処理 (解析、番組表、ロゴ) には、
-        // MMT-SI から組み立てた番組情報だけの TS を渡す。
+        // TLV は TLV のまま配信する。以降の処理 (B25、解析、番組表、broadcast) には、
+        // MMT-SI の番組情報と HEVC/AAC を詰めた TS を渡す。
         shared
             .mmt_active
             .store(startup_config.mmt_tlv.is_some(), Ordering::Relaxed);
-        let mut mmt = match startup_config.mmt_tlv {
-            Some(_) => match crate::mmt_si::MmtSi::new() {
+        // 復号できない合成受信は、番組情報だけを組み立てる。
+        let mut mmt = match startup_config.mmt_tlv.as_ref() {
+            Some(cfg) => match if cfg.withhold_raw_tlv {
+                crate::mmt_si::MmtSi::new()
+            } else {
+                crate::mmt_si::MmtSi::with_media()
+            } {
                 Ok(parser) => Some(parser),
                 Err(e) => {
                     error!(

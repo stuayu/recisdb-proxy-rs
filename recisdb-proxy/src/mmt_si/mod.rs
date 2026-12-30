@@ -1,10 +1,11 @@
-//! MMT/TLV の番組情報 (MMT-SI, ARIB STD-B60) を読み、番組情報だけの
-//! MPEG-2 TS に組み直す。
+//! MMT/TLV (ARIB STD-B60) を読み、MPEG-2 TS に組み直す。
 //!
-//! 映像と音声は含まない。スキャン・EPG 収集・番組の待ち合わせが TS と同じ経路で
-//! 動くようにするための内部用で、クライアントへ配信する TS にはならない。
+//! 番組情報 (MMT-SI) はスキャンと番組表が TS と同じ経路で読めるようにする。
+//! `with_media` なら HEVC と AAC もそのまま PES に詰めるので、TS しか扱えない
+//! クライアントとプレビューのエンコーダーが使える。
 //! 解析は同梱の libaribtlv (`vendor/aribtlv`、MIT) が行う。
 
+mod mux;
 mod synth;
 
 use std::ffi::c_void;
@@ -16,6 +17,7 @@ type Callback = unsafe extern "C" fn(*mut c_void, i32, *const u8, usize);
 extern "C" {
     fn mmtsi_new(callback: Callback, opaque: *mut c_void) -> *mut c_void;
     fn mmtsi_push(parser: *mut c_void, data: *const u8, size: usize) -> i32;
+    fn mmtsi_enable_media(parser: *mut c_void);
     fn mmtsi_free(parser: *mut c_void);
 }
 
@@ -45,6 +47,13 @@ impl MmtSi {
             return Err(std::io::Error::other("MMT-SI parser could not be created"));
         }
         Ok(Self { parser, synth })
+    }
+
+    /// 映像と音声も TS に詰める (再符号化はしない)。TLV は復号済みであること。
+    pub fn with_media() -> std::io::Result<Self> {
+        let this = Self::new()?;
+        unsafe { mmtsi_enable_media(this.parser) };
+        Ok(this)
     }
 
     /// TLV のバイト列 (区切り位置は任意) を与え、できた TS を返す。
@@ -79,7 +88,12 @@ mod tests {
     fn recorded_tlv_yields_services_and_events() {
         let path = std::env::var("MMT_SI_SAMPLE").expect("MMT_SI_SAMPLE");
         let mut file = std::fs::File::open(path).expect("sample");
-        let mut mmt = MmtSi::new().expect("parser");
+        let mut mmt = if std::env::var_os("MMT_SI_MEDIA").is_some() {
+            MmtSi::with_media()
+        } else {
+            MmtSi::new()
+        }
+        .expect("parser");
         let mut analyzer = TsAnalyzer::new_default();
         let mut ts = Vec::new();
         let mut buffer = vec![0u8; 188 * 1024];

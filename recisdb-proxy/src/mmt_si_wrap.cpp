@@ -26,7 +26,7 @@ struct Writer {
 	void str(const std::string& s) { bytes(s.data(), s.size()); }
 };
 
-enum { KIND_SDT = 1, KIND_EIT = 2, KIND_TOT = 3, KIND_NIT = 4 };
+enum { KIND_SDT = 1, KIND_EIT = 2, KIND_TOT = 3, KIND_NIT = 4, KIND_MPT = 5, KIND_UNIT = 6 };
 
 unsigned Read16(const uint8_t* p) { return p[0] << 8 | p[1]; }
 
@@ -77,7 +77,7 @@ struct Parser {
 		  ip(limits,
 		     [](ServiceInfo) {},
 		     [this](TrackInfo info) { return this->TrackID(info); },
-		     [](detail::TimedAccessUnit) {},
+		     [this](detail::TimedAccessUnit u) { this->OnUnit(u); },
 		     [](ApplicationServiceInfo) {},
 		     [](LayoutConfiguration) {},
 		     [](DataAssetInfo) {},
@@ -89,7 +89,7 @@ struct Parser {
 		     [](StreamEvent) {},
 		     [](ViewerParticipationNotification) {},
 		     [](ApplicationInfo) {},
-		     [](MptSnapshot) {},
+		     [this](MptSnapshot s) { this->OnMpt(s); },
 		     [](MhAitSnapshot) {},
 		     [](DataTransmissionTable) {},
 		     [](DataDirectoryTable) {},
@@ -178,6 +178,60 @@ struct Parser {
 		for (const auto& g : x.groups) w.bytes(g.data(), g.size());
 	}
 
+	// 映像と音声を使うときだけ MPT とアクセスユニットを渡す
+	bool media = false;
+
+	static int64_t To90k(const Timestamp& t) {
+		const int64_t scale = t.timescale ? t.timescale : 1;
+		return t.value / scale * 90000 + t.value % scale * 90000 / scale;
+	}
+
+	void OnMpt(const MptSnapshot& s) {
+		if (!media || s.package_id.size() < 2) return;
+		std::vector<const TrackInfo*> tracks;
+		for (const TrackInfo& t : s.tracks) {
+			if (t.kind == TrackKind::Video || t.kind == TrackKind::Audio) tracks.push_back(&t);
+		}
+		Writer w;
+		// package_id の下位 16 ビットはサービス識別
+		w.u16(Read16(s.package_id.data() + s.package_id.size() - 2));
+		w.u8(static_cast<unsigned>(tracks.size()));
+		for (const TrackInfo* t : tracks) {
+			w.u32(static_cast<uint32_t>(t->track_id));
+			w.u8(t->kind == TrackKind::Video);
+			w.u8(t->component_tag);
+			w.u8(t->audio && t->audio->channel_layout == AudioChannelLayout::Channels22_2);
+		}
+		Emit(KIND_MPT, w);
+	}
+
+	// アクセスユニットの時刻は MPU の提示時刻 (NTP) からの差なので、最初の
+	// ユニットを起点にした通しの時刻にする(上流の demuxer.cpp と同じ)
+	bool hasOrigin = false;
+	uint64_t originNtp = 0;
+	int64_t originPts = 0;
+
+	void OnUnit(const detail::TimedAccessUnit& timed) {
+		const AccessUnit& u = timed.unit;
+		if (!media || u.codec == Codec::Ttml) return;
+		if (!hasOrigin) {
+			hasOrigin = true;
+			originNtp = timed.source_ntp_raw;
+			originPts = To90k(u.pts);
+		}
+		// NTP は 32.32 の固定小数点
+		const int64_t delta = static_cast<int64_t>(timed.source_ntp_raw - originNtp);
+		const int64_t base = (delta >> 32) * 90000 +
+			static_cast<int64_t>((static_cast<uint64_t>(delta) & 0xFFFFFFFFu) * 90000 >> 32) - originPts;
+		Writer w;
+		w.u32(static_cast<uint32_t>(u.track_id));
+		w.i64(base + To90k(u.pts));
+		w.i64(base + To90k(u.dts));
+		w.u8(u.random_access);
+		w.bytes(u.data.data(), u.data.size());
+		Emit(KIND_UNIT, w);
+	}
+
 	void OnSdt(const MhSdtSnapshot& s) {
 		if (s.table_id != 0x9F) return; // 0x9F は自ストリーム
 		Writer w;
@@ -238,6 +292,8 @@ void* mmtsi_new(mmtsi_callback cb, void* opaque) {
 int mmtsi_push(void* parser, const uint8_t* data, size_t size) {
 	try { static_cast<Parser*>(parser)->tlv.push(data, size); return 0; } catch (...) { return -1; }
 }
+
+void mmtsi_enable_media(void* parser) { static_cast<Parser*>(parser)->media = true; }
 
 void mmtsi_free(void* parser) { delete static_cast<Parser*>(parser); }
 

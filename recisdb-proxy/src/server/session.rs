@@ -2702,12 +2702,10 @@ impl Session {
                 .await;
         }
 
-        // 4K/8K は MMT/TLV のまま配るので、TLV を受け取れないクライアントには流せない。
-        if tuner.as_ref().is_some_and(|tuner| {
-            tuner.is_mmt_tlv() && !(self.wants_raw_tlv() && tuner.delivers_tlv())
-        }) {
+        // 復号できない 4K/8K の合成受信には、配れる映像が無い。
+        if tuner.as_ref().is_some_and(|tuner| tuner.ts_unavailable()) {
             warn!(
-                "[Session {}] 4K/8K needs a raw TLV client (RawTlv=1); refusing the stream",
+                "[Session {}] this 4K/8K tune cannot be descrambled; refusing the stream",
                 self.id
             );
             return self

@@ -1502,7 +1502,7 @@ async fn stream_resolved(
 
     // Show up in the dashboard's client list for as long as the body lives
     // (`web/http_session.rs`).
-    if tuner.is_mmt_tlv() {
+    if tuner.ts_unavailable() {
         // この TS には映像も音声も無い。読み手は通常のアイドル終了に任せる。
         if !tuner.has_subscribers() {
             web_state
@@ -1512,7 +1512,7 @@ async fn stream_resolved(
         }
         return (
             StatusCode::NOT_ACCEPTABLE,
-            "4K/8K is MMT/TLV only and cannot be streamed or previewed as TS",
+            "this 4K/8K tune cannot be descrambled",
         )
             .into_response();
     }

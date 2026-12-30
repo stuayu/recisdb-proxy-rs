@@ -328,7 +328,7 @@ impl LocalMuxServer {
         // `acquire` returns only after the reader reported ready, so the
         // converter state is settled here.
         let unavailable = match payload {
-            StreamPayload::Ts => outcome.tuner.is_mmt_tlv(),
+            StreamPayload::Ts => outcome.tuner.ts_unavailable(),
             StreamPayload::Tlv => !outcome.tuner.delivers_tlv(),
         };
         if unavailable {

@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use super::mux::{Muxer, Track};
 use crate::aribb24::UTF8_MARKER;
 use crate::ts_analyzer::psi::crc32_mpeg2;
 
@@ -9,6 +10,8 @@ const KIND_SDT: i32 = 1;
 const KIND_EIT: i32 = 2;
 const KIND_TOT: i32 = 3;
 const KIND_NIT: i32 = 4;
+const KIND_MPT: i32 = 5;
+const KIND_UNIT: i32 = 6;
 
 /// PAT/PMT/SDT/NIT/TOT を出し直す間隔 (入力 TLV のバイト数)。
 const PSI_INTERVAL: usize = 1024 * 1024;
@@ -83,6 +86,7 @@ pub struct SiSynthesizer {
     input_since_psi: usize,
     psi_sent: bool,
     version: u8,
+    muxer: Muxer,
 }
 
 impl SiSynthesizer {
@@ -115,6 +119,20 @@ impl SiSynthesizer {
                 }
             }
             KIND_TOT => self.tot_ms = r.i64(),
+            KIND_MPT => {
+                if let Some((service_id, tracks)) = parse_mpt(&mut r) {
+                    if self.muxer.set_tracks(service_id, tracks) {
+                        self.version = (self.version + 1) & 0x1F;
+                        self.psi_sent = false;
+                    }
+                }
+            }
+            KIND_UNIT => {
+                // PAT/PMT より前の映像は、受け側で使えないので捨てる。
+                if self.psi_sent {
+                    write_unit(&mut r, &self.muxer, &mut self.continuity, &mut self.out);
+                }
+            }
             KIND_EIT => {
                 if let Some(section) = build_eit(&mut r) {
                     self.packetize(0x0012, &section);
@@ -154,8 +172,7 @@ impl SiSynthesizer {
         self.packetize(0x0000, &section);
 
         for (i, service) in sdt.services.iter().enumerate() {
-            // PCR_PID なし、記述子なし、ES なし。
-            let body = [0xFF, 0xFF, 0xF0, 0x00];
+            let body = self.muxer.pmt_body(service.id);
             let section = long_section(0x02, service.id, version, 0, 0, &body);
             self.packetize(PMT_PID_BASE + i as u16, &section);
         }
@@ -232,6 +249,36 @@ impl SiSynthesizer {
             self.out.resize(self.out.len() + 184 - chunk.len(), 0xFF);
         }
     }
+}
+
+fn parse_mpt(r: &mut Reader) -> Option<(u16, Vec<Track>)> {
+    let service_id = r.u16()?;
+    let count = r.u8()?;
+    let mut tracks = Vec::new();
+    for _ in 0..count {
+        tracks.push(Track {
+            id: r.u32()?,
+            video: r.u8()? != 0,
+            component_tag: r.u8()?,
+            surround_22_2: r.u8()? != 0,
+            pid: 0,
+        });
+    }
+    Some((service_id, tracks))
+}
+
+fn write_unit(
+    r: &mut Reader,
+    muxer: &Muxer,
+    continuity: &mut HashMap<u16, u8>,
+    out: &mut Vec<u8>,
+) -> Option<()> {
+    let id = r.u32()?;
+    let pts = r.i64()?;
+    let dts = r.i64()?;
+    let random_access = r.u8()? != 0;
+    muxer.write_unit(id, pts, dts, random_access, r.bytes()?, continuity, out);
+    Some(())
 }
 
 fn parse_sdt(r: &mut Reader) -> Option<Sdt> {
