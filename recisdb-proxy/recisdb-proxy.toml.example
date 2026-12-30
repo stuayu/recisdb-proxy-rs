@@ -190,7 +190,18 @@ preprocessor_path = "C:\\DTV\\KonomiTV\\server\\thirdparty\\tsreadex\\tsreadex.e
 # require_client_cert = false
 
 # =====================================================
-# BS4K (MMT/TLV) 変換設定
+# 4K/8K (MMT/TLV)
+# =====================================================
+# 4K/8K のチューナーは MMT/TLV を出力します。番組情報の解析と TS への詰め直しは
+# サーバー自身が行うので、追加のプログラムは要りません。対象の BonDriver は
+# ストリーム形式 MMT/TLV で登録します。
+#
+# 3 搬送波を合成する受信 (tsmfbond:) で TLV がスクランブルされたままの場合だけ、
+# 復号プログラム (stdin → stdout) を指定します。
+# [mmttlv]
+# bond_descrambler_command = "C:\\DTV\\b61pipe\\b61pipe.exe"
+# bond_descrambler_args = []
+
 # =====================================================
 # 4Kチューナーは MPEG-2 TS ではなく MMT/TLV を出力します。本体が生の
 # MMT/TLV を読み出し、この設定の変換器 (dantto4k) にパイプで渡して TS へ

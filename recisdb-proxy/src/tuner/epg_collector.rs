@@ -4,7 +4,7 @@
 //! listens to raw TS chunks from the live tuner reader loop, reassembles
 //! EIT sections (PID 0x0012 for H-EIT, plus M-EIT/L-EIT PIDs 0x0026/0x0027),
 //! and forwards parsed events
-//! best-effort. MMT/TLV 4K input reaches this collector only after dantto4k
+//! best-effort. MMT/TLV 4K input reaches this collector only after `mmt_si`
 //! remuxes MH-EIT to the ordinary TS EIT PID 0x0012. It is
 //! created fresh per reader-task start (`tuner/shared.rs`), so PSI
 //! reassembly state is naturally reset on every channel switch/reconnect —

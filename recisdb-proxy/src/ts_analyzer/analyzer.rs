@@ -320,7 +320,7 @@ impl TsAnalyzer {
         // Reject an older version, but retain every section of the current
         // version. PAT may span multiple sections.
         if let Some(ref existing) = self.result.pat {
-            // A PAT without services (e.g. dantto4k built it from a PLT that
+            // A PAT without services (e.g. built from a list that
             // lost data) is never worth keeping over a later one.
             if pat_has_services(existing)
                 && existing.version_number != section.header.version_number
@@ -603,7 +603,7 @@ mod tests {
         };
         let mut analyzer = TsAnalyzer::new(config);
 
-        // dantto4k builds PAT from PLT; a PLT that lost data yields a PAT with
+        // A converter may build the PAT from a list that lost data, yielding a PAT with
         // no services, and a newer version number must not lock it in.
         assert!(!analyzer.feed(&pat_packet(5, &[], 0)));
         assert!(!analyzer.is_complete());

@@ -20,7 +20,7 @@ use log::{info, warn};
 /// visible gap is better than a wedged tuner.
 ///
 /// The limit is in bytes because chunk sizes vary from a few KB to hundreds of
-/// KB. dantto4k stops reading stdin until the first ECM is answered by the
+/// KB. A descrambler may stop reading stdin until the first ECM is answered by the
 /// card (measured 0.2–0.4 s over BonCasLink, up to its own 10 s timeout); at
 /// ~38 Mbit/s a 64-chunk limit of 8 KB reads held only ~0.1 s and shredded the
 /// start of every stream. 16 MiB is ~3.5 s at that rate.
@@ -153,7 +153,7 @@ impl ConverterStatus {
     }
 }
 
-/// A running `dantto4k` process wired up as a byte-stream transform.
+/// A running filter process wired up as a byte-stream transform.
 ///
 /// Shaped like [`crate::tuner::b25_pipe::B25Pipe`] on purpose — `push` takes
 /// whatever the driver handed over and returns whatever conversion has
@@ -522,7 +522,7 @@ mod tests {
 
     /// The converter exits successfully and writes a full-size TS even when it
     /// anyone gets that the output is ciphertext.
-    /// dantto4k does not read stdin until the card answers the first ECM.
+    /// A descrambler may not read stdin until the card answers the first ECM.
     /// Several MB of small reads arriving meanwhile must be held, not dropped.
     #[cfg(unix)]
     #[test]

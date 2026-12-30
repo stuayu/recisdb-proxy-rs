@@ -22,7 +22,6 @@ const listColumns: ColumnDef[] = [
   { key: 'group', label: 'グループ' },
   { key: 'max_instances', label: '最大数' },
   { key: 'stream_format', label: '形式' },
-  { key: 'converter', label: '4K変換器' },
   { key: 'state', label: '状態' },
 ]
 const {
@@ -126,18 +125,6 @@ function rankedDriver(item: JsonRecord): JsonRecord {
   const value = item.driver
   return value && typeof value === 'object' && !Array.isArray(value) ? (value as JsonRecord) : {}
 }
-function converter(row: JsonRecord): JsonRecord {
-  return row.mmt_converter && typeof row.mmt_converter === 'object'
-    ? (row.mmt_converter as JsonRecord)
-    : {}
-}
-function converterText(row: JsonRecord): string {
-  const value = converter(row)
-  return `${String(value.output_bytes ?? 0)}B出力 / 待ち${String(value.queued_chunks ?? 0)} / Drop${String(value.dropped_chunks ?? 0)}`
-}
-function converterActive(row: JsonRecord): boolean {
-  return converter(row).active === true
-}
 onMounted(load)
 </script>
 <template>
@@ -213,7 +200,6 @@ onMounted(load)
               <th v-if="listIsVisible('group')">グループ</th>
               <th v-if="listIsVisible('max_instances')">最大数</th>
               <th v-if="listIsVisible('stream_format')">形式</th>
-              <th v-if="listIsVisible('converter')">4K変換器</th>
               <th v-if="listIsVisible('state')">状態</th>
               <th>操作</th>
             </tr>
@@ -237,16 +223,9 @@ onMounted(load)
                 v-text="String(row.max_instances ?? 1)"
               />
               <td v-if="listIsVisible('stream_format')" data-label="形式">
-                <span v-if="row.stream_format === 'mmttlv'" class="badge">4K MMT/TLV</span>
+                <span v-if="row.stream_format === 'mmttlv'" class="badge">MMT/TLV</span>
                 <span v-else>TS</span>
                 <span v-if="row.disable_b25" class="badge muted">B25無効</span>
-              </td>
-              <td v-if="listIsVisible('converter')" data-label="4K変換器">
-                <span v-if="row.stream_format !== 'mmttlv'">—</span>
-                <span v-else-if="converterActive(row)">
-                  {{ converterText(row) }}
-                </span>
-                <span v-else class="badge muted">停止中</span>
               </td>
               <!-- スキャンは視聴と同じくチューナー枠を1つ占有する。
                    占有されている理由が分からないと、視聴できない原因を
@@ -307,13 +286,12 @@ onMounted(load)
           ><span>ストリーム形式</span
           ><select v-model="form.stream_format">
             <option value="ts">MPEG-2 TS（通常）</option>
-            <option value="mmttlv">MMT/TLV（BS4K・要変換器）</option>
+            <option value="mmttlv">MMT/TLV（4K・8K）</option>
           </select></label
         >
         <p class="hint">
-          MMT/TLV を選ぶと、受信した生ストリームを外部変換器（dantto4k）で TS
-          に変換してから配信・スキャンします。変換器のパスと ACAS の設定は設定ファイルの [mmttlv]
-          セクションで行います。
+          MMT/TLV を選ぶと、TLV に対応したクライアントにはそのまま配信し、TS を求めるクライアントと
+          プレビューには映像と音声を TS に詰め直して配ります（再符号化はしません）。
         </p>
         <label class="check"
           ><input
