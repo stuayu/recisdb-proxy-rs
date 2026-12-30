@@ -6,6 +6,8 @@
 
 use std::sync::Mutex;
 
+const TONEMAP: &str = "tonemap_opencl=tonemap=hable:desat=0:t=bt709:m=bt709:p=bt709:format=nv12";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Gpu {
     Qsv,
@@ -122,8 +124,9 @@ pub fn rewrite(args: &mut Vec<String>, gpu: Gpu, source: Source, windows: bool) 
             (devices, decode, chain)
         }
         Gpu::Nvenc => {
+            // 内蔵 GPU もある機器では、OpenCL の機器を指定しないと失敗する。
             let devices = if hlg {
-                "-init_hw_device opencl=ocl -filter_hw_device ocl"
+                "-init_hw_device opencl=ocl:,platform_vendor=NVIDIA -filter_hw_device ocl"
             } else {
                 ""
             };
@@ -174,38 +177,71 @@ pub fn rewrite(args: &mut Vec<String>, gpu: Gpu, source: Source, windows: bool) 
     true
 }
 
-/// GPU フィルターまで通した短い試験変換。エンコーダー単体は動いても、
-/// フレームの受け渡しで失敗する ffmpeg とドライバーの組があるため。
-fn test_pipeline(ffmpeg: &str, gpu: Gpu) -> bool {
-    let (init, chain) = match gpu {
-        Gpu::Qsv => (
-            if cfg!(windows) {
-                "-init_hw_device qsv=qs:hw,child_device_type=d3d11va -filter_hw_device qs"
-            } else {
-                "-init_hw_device qsv=qs:hw -filter_hw_device qs"
-            },
-            "format=nv12,hwupload=extra_hw_frames=16,format=qsv,vpp_qsv=deinterlace=2:w=640:h=360:format=nv12",
-        ),
-        Gpu::Nvenc => (
-            "-init_hw_device cuda=cu -filter_hw_device cu",
-            "format=nv12,hwupload,scale_cuda=640:360",
-        ),
+fn run_quietly(ffmpeg: &str, args: &[String]) -> bool {
+    std::process::Command::new(ffmpeg)
+        .args(["-hide_banner", "-v", "error", "-y"])
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// 本番と同じ組み立ての引数で、短い MPEG-2 を復号から符号化まで通す。
+/// エンコーダー単体は動いても、フレームの受け渡しで失敗する ffmpeg と
+/// ドライバーの組があるため。
+fn test_video(ffmpeg: &str, gpu: Gpu, sample: &str) -> bool {
+    let mut args: Vec<String> = [
+        "-f",
+        "mpegts",
+        "-i",
+        sample,
+        "-vf",
+        "scale=640:360,setsar=1",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .chain(words(&format!("-c:v {} -f null -", gpu.encoder())))
+    .collect();
+    rewrite(&mut args, gpu, Source::Interlaced, cfg!(windows)) && run_quietly(ffmpeg, &args)
+}
+
+/// HLG の色変換 (OpenCL) が通るか。
+fn test_tonemap(ffmpeg: &str, gpu: Gpu) -> bool {
+    let devices = match gpu {
+        Gpu::Qsv if cfg!(windows) => {
+            "-init_hw_device d3d11va=dx:,vendor=0x8086 -init_hw_device opencl=ocl@dx"
+        }
+        Gpu::Qsv => "-init_hw_device vaapi=va -init_hw_device opencl=ocl@va",
+        Gpu::Nvenc => "-init_hw_device opencl=ocl:,platform_vendor=NVIDIA",
     };
-    let mut command = std::process::Command::new(ffmpeg);
-    command
-        .args(words("-hide_banner -v error"))
-        .args(words(init))
-        .args(words("-f lavfi -i testsrc2=s=1280x720:d=0.3"))
-        .args(["-vf", chain, "-c:v", gpu.encoder(), "-f", "null", "-"])
-        .stdin(std::process::Stdio::null());
-    command.output().is_ok_and(|o| o.status.success())
+    let mut args: Vec<String> = words(devices)
+        .chain(words("-filter_hw_device ocl -f lavfi -i"))
+        .collect();
+    // 色変換は、HLG と指定した入力でないと通らない。
+    args.push(
+        "testsrc2=s=1280x720:d=0.3,format=p010,\
+         setparams=color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc"
+            .to_owned(),
+    );
+    args.push("-vf".to_owned());
+    args.push(format!(
+        "format=p010,hwupload,{TONEMAP},hwdownload,format=nv12"
+    ));
+    args.extend(words(&format!("-c:v {} -f null -", gpu.encoder())));
+    run_quietly(ffmpeg, &args)
+}
+
+/// GPU ごとの、通る処理。
+#[derive(Clone, Copy, Default)]
+struct Support {
+    video: bool,
+    tonemap: bool,
 }
 
 #[derive(Clone, Copy)]
 struct Capabilities {
-    qsv: bool,
-    nvenc: bool,
-    tonemap: bool,
+    qsv: Support,
+    nvenc: Support,
 }
 
 /// この ffmpeg で GPU の処理が通るか。実行ファイルごとに一度だけ調べる。
@@ -215,17 +251,44 @@ fn capabilities(ffmpeg: &str) -> Capabilities {
     if let Some((_, found)) = cache.iter().find(|c| c.0 == ffmpeg) {
         return *found;
     }
-    let mut command = std::process::Command::new(ffmpeg);
-    command.args(["-hide_banner", "-filters"]);
-    let found = Capabilities {
-        qsv: test_pipeline(ffmpeg, Gpu::Qsv),
-        nvenc: test_pipeline(ffmpeg, Gpu::Nvenc),
-        tonemap: command
-            .output()
-            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("tonemap_opencl")),
+    let sample = std::env::temp_dir().join(format!("recisdb-gpu-test-{}.ts", std::process::id()));
+    let path = sample.to_string_lossy().into_owned();
+    let mut make: Vec<String> =
+        words("-f lavfi -i testsrc2=s=1280x720:d=0.3 -c:v mpeg2video -f mpegts").collect();
+    make.push(path.clone());
+    let made = run_quietly(ffmpeg, &make);
+    let support = |gpu| {
+        let video = made && test_video(ffmpeg, gpu, &path);
+        Support {
+            video,
+            tonemap: video && test_tonemap(ffmpeg, gpu),
+        }
     };
+    let found = Capabilities {
+        qsv: support(Gpu::Qsv),
+        nvenc: support(Gpu::Nvenc),
+    };
+    let _ = std::fs::remove_file(&sample);
     cache.push((ffmpeg.to_owned(), found));
     found
+}
+
+/// 使う GPU を選ぶ。4K/8K は NVIDIA の方が速いので、あれば優先する
+/// (GTX 1660 Ti の 8K は、内蔵の UHD 730 の約 2 倍)。
+fn choose(encoder: &str, source: Source, found: Capabilities) -> Option<Gpu> {
+    let usable = |s: Support| s.video && (source != Source::HevcHlg || s.tonemap);
+    let (nvenc, qsv) = if source == Source::HevcHlg && !found.nvenc.tonemap && !found.qsv.tonemap {
+        (found.nvenc.video, found.qsv.video)
+    } else {
+        (usable(found.nvenc), usable(found.qsv))
+    };
+    let prefer_nvenc = source != Source::Interlaced || encoder == "h264_nvenc";
+    match (nvenc, qsv) {
+        (true, _) if prefer_nvenc => Some(Gpu::Nvenc),
+        (_, true) => Some(Gpu::Qsv),
+        (true, false) => Some(Gpu::Nvenc),
+        (false, false) => None,
+    }
 }
 
 /// 自動生成の引数か。4K の旧版には `setsar=1` が無い。
@@ -268,20 +331,18 @@ pub fn apply(ffmpeg: &str, args: &mut Vec<String>, mmt: bool, hlg: bool) {
         Source::Interlaced
     };
     let found = capabilities(ffmpeg);
-    let gpu = match encoder {
-        "h264_qsv" => found.qsv.then_some(Gpu::Qsv),
-        "h264_nvenc" => found.nvenc.then_some(Gpu::Nvenc),
-        _ if found.qsv => Some(Gpu::Qsv),
-        _ => found.nvenc.then_some(Gpu::Nvenc),
-    };
-    let Some(gpu) = gpu else {
+    let Some(gpu) = choose(encoder, source, found) else {
         log::warn!(
             "[preview] {ffmpeg} では GPU の変換が通らないため、引数を変えない (別の版の ffmpeg を指定する)"
         );
         return;
     };
-    let source = if source == Source::HevcHlg && !found.tonemap {
-        log::warn!("[preview] {ffmpeg} に tonemap_opencl が無いため、HLG の色を変換できない");
+    let tonemap = match gpu {
+        Gpu::Qsv => found.qsv.tonemap,
+        Gpu::Nvenc => found.nvenc.tonemap,
+    };
+    let source = if source == Source::HevcHlg && !tonemap {
+        log::warn!("[preview] {ffmpeg} は tonemap_opencl が通らないため、HLG の色を変換できない");
         Source::Hevc
     } else {
         source
@@ -340,6 +401,43 @@ mod tests {
         assert!(is_generated(filter, "-skip_loop_filter:v all -i pipe:0"));
         assert!(!is_generated(filter, "-i pipe:0"));
         assert!(!is_generated("scale=640:360", "-skip_loop_filter:v all"));
+    }
+
+    #[test]
+    fn four_k_prefers_nvidia_and_interlaced_keeps_the_configured_gpu() {
+        let both = Support {
+            video: true,
+            tonemap: true,
+        };
+        let found = Capabilities {
+            qsv: both,
+            nvenc: both,
+        };
+        assert_eq!(choose("h264_qsv", Source::HevcHlg, found), Some(Gpu::Nvenc));
+        assert_eq!(
+            choose("h264_qsv", Source::Interlaced, found),
+            Some(Gpu::Qsv)
+        );
+        let intel_only = Capabilities {
+            qsv: both,
+            nvenc: Support::default(),
+        };
+        assert_eq!(
+            choose("h264_nvenc", Source::Hevc, intel_only),
+            Some(Gpu::Qsv)
+        );
+    }
+
+    /// この機器の GPU 判定を確かめる:
+    /// `GPU_TEST_FFMPEG=<ffmpeg> cargo test --lib gpu_preview -- --ignored --nocapture`
+    #[test]
+    #[ignore = "needs a GPU and ffmpeg"]
+    fn probe_this_machine() {
+        let found = capabilities(&std::env::var("GPU_TEST_FFMPEG").expect("GPU_TEST_FFMPEG"));
+        println!(
+            "qsv video={} tonemap={} nvenc video={} tonemap={}",
+            found.qsv.video, found.qsv.tonemap, found.nvenc.video, found.nvenc.tonemap
+        );
     }
 
     #[test]

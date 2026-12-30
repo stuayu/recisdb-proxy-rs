@@ -8,7 +8,7 @@
 
 - ブラウザープレビューの復号・インターレース解除・縮小・色変換・エンコードを GPU (Intel QSV / NVIDIA) で行うようにした。起動時に自動生成の引数を組み直し、手で書き換えた引数は変えない。GPU の試験変換が通らない ffmpeg では引数を変えず、ログに警告を出す。
 - 4K/8K の HLG (BT.2020) は `tonemap_opencl` で SDR (BT.709) に変換する (30fps)。変換しないと色が薄くなる。
-- 確認した環境は Intel UHD 630 と ffmpeg 7.1。同じ機器の ffmpeg 9.1 は GPU フィルターが動かない。NVIDIA と Linux は実機未確認。
+- 確認した環境は Intel UHD 630 と ffmpeg 7.1。同じ機器の ffmpeg 9.1 は GPU フィルターが動かない。NVIDIA は GTX 1660 Ti と ffmpeg 9.0 で確認した (8K も実時間)。Linux は実機未確認。
 - ダッシュボードの配置崩れを直した (BonDriver の長いパスは短い名前で表示し、登録フォームは必要なときだけ開く)。
 - **4K/8K の外部変換器をやめ、サーバー自身で MMT/TLV を扱う。** 外部の変換プログラムは使わず、同梱の MIT ライブラリ libaribtlv (`recisdb-proxy/vendor/aribtlv`、cargo でビルド) を使う `mmt_si` (`recisdb-proxy/src/mmt_si/`) が、番組情報 (サービス一覧・番組表) を MMT-SI から読み、TS クライアントとブラウザプレビュー向けに HEVC と AAC を MPEG-2 TS の PES へ詰め直す (再符号化はしない)。22.2ch 音声は他の音声があるときに省略し、字幕は含めない。プレビュー速度は GPU が 4K/8K の HEVC を実時間で復号できるかで決まる。TLV クライアント (Mirakurun `?format=tlv`、BonDriver クライアント INI の `RawTlv=1`) には従来どおり復号済みの MMT/TLV をそのまま配る。3 搬送波から合成した BS8K の復号器 (`[mmttlv] bond_descrambler_command`) が無い受信は映像が無く、TS 要求は 406、BonDriver の選局は拒否される。詳細: `docs/FOURK_SETUP.md`。
 - **`[mmttlv]` は 2 キーのみ。** `bond_descrambler_command` / `bond_descrambler_args` (合成した BS8K の復号器) だけで、以前の変換器用キーは残っていても無視される。ドライバはダッシュボードの BonDriver ページでストリーム形式 MMT/TLV として登録する。
