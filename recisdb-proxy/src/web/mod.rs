@@ -469,7 +469,6 @@ pub async fn start_web_server(
     node_serve_on_web: bool,
     boncaslink_toml: (
         Option<String>,
-        Option<String>,
         std::collections::HashMap<String, String>,
     ),
 ) -> Result<(), Box<dyn std::error::Error>> {

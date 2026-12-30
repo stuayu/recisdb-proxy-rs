@@ -587,14 +587,12 @@ const cardReaderBusy = ref(false)
 type BonCaslinkEntry = { nid: number; value: string; source: 'db' | 'toml' | 'none' }
 type BonCaslinkResponse = {
   b25: { value: string | null; source: 'db' | 'toml' | 'none' }
-  mmttlv: { value: string | null; source: 'db' | 'toml' | 'none' }
   network_readers: BonCaslinkEntry[]
   readers: string[]
 }
 type BonCaslinkEdit = { nid: string; reader: string; custom: boolean; source: 'db' | 'toml' | 'none' }
 const boncaslink = ref<BonCaslinkResponse | null>(null)
 const boncaslinkB25 = ref('')
-const boncaslinkMmttlv = ref('')
 const boncaslinkRows = ref<BonCaslinkEdit[]>([])
 const boncaslinkBusy = ref(false)
 const boncaslinkMessage = ref('')
@@ -616,7 +614,6 @@ async function loadBonCaslink() {
     const response = await api<BonCaslinkResponse>('/boncaslink')
     boncaslink.value = response
     boncaslinkB25.value = response.b25.value ?? ''
-    boncaslinkMmttlv.value = response.mmttlv.value ?? ''
     boncaslinkRows.value = response.network_readers.map(editBonCaslinkRow)
     boncaslinkError.value = ''
   } catch (cause) {
@@ -660,7 +657,6 @@ async function saveBonCaslink() {
       method: 'POST',
       body: JSON.stringify({
         b25_server: boncaslinkB25.value,
-        mmttlv_server: boncaslinkMmttlv.value,
         network_readers: boncaslinkNetworkReaderPayload(boncaslinkRows.value),
       }),
     })
@@ -928,12 +924,6 @@ onMounted(() => {
             <p class="boncaslink-source">現在値: {{ boncaslink.b25.value || '無効' }} · {{ sourceLabel(boncaslink.b25.source) }}</p>
             <label class="field"><span>BonCasLink サーバー host[:port]</span><input v-model="boncaslinkB25" type="text" placeholder="例: 192.168.1.20:6900" autocomplete="off" /></label>
             <div class="actions"><button class="button secondary" type="button" :disabled="boncaslinkBusy || !boncaslinkB25.trim()" @click="testBonCaslink('b25', boncaslinkB25)">接続テスト</button><span v-if="boncaslinkTestMessage.b25" class="muted" role="status">{{ boncaslinkTestMessage.b25 }}</span></div>
-          </section>
-          <section class="boncaslink-address-card">
-            <h4>4K（dantto4k）</h4>
-            <p class="boncaslink-source">現在値: {{ boncaslink.mmttlv.value || '無効' }} · {{ sourceLabel(boncaslink.mmttlv.source) }}</p>
-            <label class="field"><span>BonCasLink サーバー host[:port]</span><input v-model="boncaslinkMmttlv" type="text" placeholder="例: 192.168.1.20:6900" autocomplete="off" /></label>
-            <div class="actions"><button class="button secondary" type="button" :disabled="boncaslinkBusy || !boncaslinkMmttlv.trim()" @click="testBonCaslink('mmttlv', boncaslinkMmttlv)">接続テスト</button><span v-if="boncaslinkTestMessage.mmttlv" class="muted" role="status">{{ boncaslinkTestMessage.mmttlv }}</span></div>
           </section>
         </div>
         <section class="boncaslink-network-readers">

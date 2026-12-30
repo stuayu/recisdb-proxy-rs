@@ -629,7 +629,7 @@ async fn run_server(
                         min_hold_secs,
                         reject_cooldown_ms,
                         no_data_timeout_secs,
-                        mmt_converter: Default::default(),
+                        mmt_tlv: Default::default(),
                     },
                     (
                         prefill_view_ms,
@@ -646,28 +646,11 @@ async fn run_server(
         }
     };
 
-    // The MMT/TLV converter is config-file-only (it names an executable), so
-    // it is layered on after the DB-backed tuner settings rather than being
-    // one of them.
+    // The bonded-TLV descrambler is config-file-only (it names an executable),
+    // so it is layered on after the DB-backed tuner settings.
     let tuner_config = {
         let mut cfg = tuner_config;
-        let db_mmt_boncaslink = {
-            let db_guard = db.lock().await;
-            db_guard.get_boncaslink_setting("mmttlv").ok().flatten()
-        };
-        let mmt_boncaslink = recisdb_proxy::resolve_boncaslink_value(
-            db_mmt_boncaslink,
-            file_config.mmttlv.boncaslink_server.clone(),
-        )
-        .value;
-        cfg.mmt_converter = recisdb_proxy::tuner::mmt_pipe::MmtConverterConfig {
-            command_path: file_config.mmttlv.command_path.clone().unwrap_or_default(),
-            boncaslink_server: mmt_boncaslink,
-            cas_proxy_server: file_config.mmttlv.cas_proxy_server.clone(),
-            smart_card_reader_name: file_config.mmttlv.smart_card_reader_name.clone(),
-            frontend_descrambled: file_config.mmttlv.frontend_descrambled,
-            upstream_descrambled: file_config.mmttlv.upstream_descrambled,
-            extra_args: file_config.mmttlv.extra_args.clone(),
+        cfg.mmt_tlv = recisdb_proxy::tuner::mmt_pipe::MmtTlvConfig {
             tlv_descrambler: file_config
                 .mmttlv
                 .bond_descrambler_command
@@ -681,41 +664,6 @@ async fn run_server(
                 ),
             withhold_raw_tlv: false,
         };
-        if cfg.mmt_converter.upstream_descrambled {
-            let cas: Vec<String> = [
-                cfg.mmt_converter
-                    .boncaslink_server
-                    .as_ref()
-                    .map(|v| format!("boncaslink_server={v}")),
-                cfg.mmt_converter
-                    .cas_proxy_server
-                    .as_ref()
-                    .map(|v| format!("cas_proxy_server={v}")),
-                cfg.mmt_converter
-                    .smart_card_reader_name
-                    .as_ref()
-                    .map(|v| format!("smart_card_reader_name={v}")),
-            ]
-            .into_iter()
-            .flatten()
-            .collect();
-            if !cas.is_empty() {
-                warn!(
-                    "[mmttlv] upstream_descrambled=true のため CAS 設定 ({}) は使いません",
-                    cas.join(", ")
-                );
-            }
-        }
-        if !cfg.mmt_converter.command_path.is_empty() {
-            info!(
-                "  MMT/TLV converter: {} (bonCasLink={:?}, casProxy={:?}, reader={:?}, frontendDescrambled={})",
-                cfg.mmt_converter.command_path,
-                cfg.mmt_converter.boncaslink_server,
-                cfg.mmt_converter.cas_proxy_server,
-                cfg.mmt_converter.smart_card_reader_name,
-                cfg.mmt_converter.frontend_descrambled,
-            );
-        }
         cfg
     };
 
@@ -1088,7 +1036,6 @@ async fn run_server(
             resolved.node_serve_on_web,
             (
                 file_config.b25.boncaslink_server.clone(),
-                file_config.mmttlv.boncaslink_server.clone(),
                 file_config.b25.network_readers.clone(),
             ),
         )

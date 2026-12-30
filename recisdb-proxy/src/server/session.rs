@@ -2702,6 +2702,20 @@ impl Session {
                 .await;
         }
 
+        // 復号できない 4K/8K の合成受信には、配れる映像が無い。
+        if tuner.as_ref().is_some_and(|tuner| tuner.ts_unavailable()) {
+            warn!(
+                "[Session {}] this 4K/8K tune cannot be descrambled; refusing the stream",
+                self.id
+            );
+            return self
+                .send_message(ServerMessage::StartStreamAck {
+                    success: false,
+                    error_code: ErrorCode::InvalidState.into(),
+                })
+                .await;
+        }
+
         info!("[Session {}] Starting stream", self.id);
 
         // ★ Cancel idle-close BEFORE subscribing.

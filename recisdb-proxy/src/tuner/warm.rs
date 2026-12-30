@@ -313,7 +313,7 @@ mod tests {
             slow_start: false,
             b25_enabled: true,
             b25_card_reader: None,
-            mmt_converter: None,
+            mmt_tlv: None,
         }
     }
 

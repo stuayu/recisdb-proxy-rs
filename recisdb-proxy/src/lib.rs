@@ -55,6 +55,7 @@ pub mod fourk_setup;
 pub mod guide_services;
 pub mod logging;
 pub mod metrics;
+pub mod mmt_si;
 pub mod nit_writer;
 pub mod node;
 pub mod preview_setup;

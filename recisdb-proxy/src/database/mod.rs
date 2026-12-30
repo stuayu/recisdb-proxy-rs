@@ -394,11 +394,10 @@ impl Database {
     pub fn set_boncaslink_settings(
         &self,
         b25: &Option<String>,
-        fourk: &Option<String>,
         readers: &std::collections::HashMap<u16, String>,
     ) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
-        for (key, value) in [("b25", b25), ("mmttlv", fourk)] {
+        for (key, value) in [("b25", b25)] {
             match value {
                 Some(value) => {
                     tx.execute("INSERT INTO boncaslink_settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", rusqlite::params![key,value])?;

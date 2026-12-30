@@ -21,7 +21,7 @@
 //!
 //! このドライバは空間 0・チャンネル 0 だけを持つ (`BS8K`)。出力は合成した生 TLV で、
 //! 受信機側で復号していない (B61 は合成の後でしか掛けられない)。登録は
-//! `stream_format='mmttlv'` で、変換器 (dantto4k) に CAS を渡して復号させる。
+//! `stream_format='mmttlv'` で、復号には `[mmttlv] bond_descrambler_command` を使う。
 //!
 //! 搬送波が 1 本でも欠けると合成できない。欠けたまま待ち続けず、[`STALL_LIMIT`] の
 //! 間 TLV が出なければ読み出しをエラーにして、リーダーを止める (録画側は失敗として
@@ -373,40 +373,23 @@ impl<T: TsSource> BondedSource<T> {
     }
 }
 
-/// `path` の選局で使う変換器の設定。
-///
-/// 合成ドライバの出力は受信機側で復号されていない (B61 は合成の後でしか掛けられない)。
-/// - `[mmttlv] bond_descrambler_command` があれば、合成した TLV をそれで復号してから
-///   変換器に渡し (変換器は復号済みとして扱う)、生 TLV のクライアントにも渡す。
-/// - なければ変換器に CAS を渡して復号させる (`upstream_descrambled` は B61 で復号
-///   済みの 4K 用なので無視する)。生 TLV は復号されていないので、生 TLV を求める
-///   クライアントには渡さない (`withhold_raw_tlv`)。
-///
-/// 合成ドライバ以外では復号器を走らせない。
-pub fn converter_config_for(
+/// 合成ドライバ (`tsmfbond:`) だけが復号器を通す。復号器が無いと合成した TLV は
+/// スクランブルされたままなので、TLV のクライアントには渡さない。番組情報は
+/// スクランブルされないので、スキャンと番組表はそのまま動く。
+pub fn mmt_config_for(
     path: &str,
-    config: &crate::tuner::mmt_pipe::MmtConverterConfig,
-) -> crate::tuner::mmt_pipe::MmtConverterConfig {
+    config: &crate::tuner::mmt_pipe::MmtTlvConfig,
+) -> crate::tuner::mmt_pipe::MmtTlvConfig {
     let mut config = config.clone();
     if !is_bond_path(path) {
         config.tlv_descrambler = None;
         config.withhold_raw_tlv = false;
         return config;
     }
-    if config.tlv_descrambler.is_some() {
-        config.upstream_descrambled = true;
-        config.withhold_raw_tlv = false;
-        return config;
-    }
-    config.upstream_descrambled = false;
-    config.withhold_raw_tlv = true;
-    if config.boncaslink_server.is_none()
-        && config.cas_proxy_server.is_none()
-        && config.smart_card_reader_name.is_none()
-    {
+    config.withhold_raw_tlv = config.tlv_descrambler.is_none();
+    if config.withhold_raw_tlv {
         warn!(
-            "[tsmfbond] the combined TLV is scrambled but [mmttlv] has neither \
-             bond_descrambler_command nor a CAS setting; the converter will output undecodable TS"
+            "[tsmfbond] [mmttlv] bond_descrambler_command が無いため、合成した TLV は配信しません"
         );
     }
     config
@@ -555,40 +538,22 @@ mod tests {
     }
 
     #[test]
-    fn bonded_tunes_ignore_upstream_descrambled() {
-        let base = crate::tuner::mmt_pipe::MmtConverterConfig {
-            command_path: "dantto4k".into(),
-            boncaslink_server: Some("127.0.0.1:6900".into()),
-            upstream_descrambled: true,
-            ..Default::default()
-        };
-        let bonded = converter_config_for("tsmfbond:0/1,2|a|b", &base);
-        assert!(
-            !bonded.upstream_descrambled,
-            "the converter must descramble"
-        );
-        assert!(bonded.withhold_raw_tlv, "scrambled TLV is not offered raw");
-        let single = converter_config_for(r"C:\DTV\BonDriver.dll", &base);
-        assert!(single.upstream_descrambled && !single.withhold_raw_tlv);
-    }
-
-    #[test]
-    fn a_bond_descrambler_runs_only_for_bonded_tunes() {
-        let base = crate::tuner::mmt_pipe::MmtConverterConfig {
-            command_path: "dantto4k".into(),
-            tlv_descrambler: Some(crate::tuner::mmt_pipe::TlvFilterCommand {
+    fn only_a_bonded_tune_without_a_descrambler_withholds_raw_tlv() {
+        use crate::tuner::mmt_pipe::{MmtTlvConfig, TlvFilterCommand};
+        let base = MmtTlvConfig {
+            tlv_descrambler: Some(TlvFilterCommand {
                 command_path: "b61pipe".into(),
-                args: vec![],
+                args: Vec::new(),
             }),
-            ..Default::default()
+            withhold_raw_tlv: false,
         };
-        let bonded = converter_config_for("tsmfbond:0/1,2|a|b", &base);
-        assert!(bonded.tlv_descrambler.is_some());
-        assert!(bonded.upstream_descrambled && !bonded.withhold_raw_tlv);
-        let single = converter_config_for(r"C:\DTV\BonDriver.dll", &base);
-        assert!(single.tlv_descrambler.is_none());
+        let bonded = mmt_config_for("tsmfbond:0/1,2|a|b", &base);
+        assert!(bonded.tlv_descrambler.is_some() && !bonded.withhold_raw_tlv);
+        let single = mmt_config_for(r"C:\DTV\BonDriver.dll", &base);
+        assert!(single.tlv_descrambler.is_none() && !single.withhold_raw_tlv);
+        let none = mmt_config_for("tsmfbond:0/1,2|a|b", &MmtTlvConfig::default());
+        assert!(none.withhold_raw_tlv);
     }
-
     #[test]
     fn rejects_malformed_paths() {
         for bad in [

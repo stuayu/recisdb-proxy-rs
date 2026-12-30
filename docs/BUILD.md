@@ -84,8 +84,11 @@ Linux/macOS ビルドは PC/SC を**リンクしない**。`b25-sys/src/pcsc_shi
 `recisdb-proxy.toml` の `[b25] boncaslink_server = "host:port"` を初期値として使う。ダッシュボードの「設定 > B-CASカードリーダー > BonCasLink」からも変更でき、保存後は次にチューナーを起動した時点で反映される。
 Linux/macOS/Windows の B25 用 PC/SC 一覧の先頭に `BonCasLink Client Card Reader` を追加する。
 ポート省略時は 6900。接続設定は TOML 専用で Web API から変更できない。
-この項目は地デジ/BS/CS の libaribb25 に使われる。4K の dantto4k 設定は
-`[mmttlv] boncaslink_server` はダッシュボードで設定されていない場合の初期値。
+この項目は地デジ/BS/CS の libaribb25 に使われる。4K/8K の MMT/TLV は
+`mmt_si` (同梱の libaribtlv) がサーバー自身で読み、変換器は使わない。
+`[mmttlv]` には `bond_descrambler_command` / `bond_descrambler_args` (3 搬送波から
+合成した BS8K の復号器。FOURK_SETUP.md 参照) しかなく、以前の版の変換器用キーは
+無視される。
 
 PC/SC シムは BonCasLink の length-prefix APDU プロトコルを使う。カード接続は3秒、
 APDUの送受信は5秒でタイムアウトする。BonCasLink サーバーが無い環境でも、通常の

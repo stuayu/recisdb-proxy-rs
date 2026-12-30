@@ -173,6 +173,9 @@ impl RequestedFormat {
     }
 }
 
+const MMT_TS_UNAVAILABLE: &str =
+    "Requested Stream Format Unavailable: this 4K/8K tune cannot be descrambled";
+
 /// Why `source` cannot serve `format=tlv`, or `None` when it can.
 ///
 /// A local tuner must be running the MMT/TLV converter. A remote lease must
@@ -1451,6 +1454,13 @@ pub async fn stream_channel_by_type(
         Err(e) => return channel_resolve_error_response(format!("{nid}/{tsid}"), &e),
     };
 
+    if format == RequestedFormat::Ts && tuner.ts_unavailable() {
+        drop(StreamCleanup::tuner_only(
+            tuner,
+            Arc::clone(&web_state.tuner_pool),
+        ));
+        return error_response(StatusCode::NOT_ACCEPTABLE, MMT_TS_UNAVAILABLE);
+    }
     if format == RequestedFormat::Tlv && !tuner.delivers_tlv() {
         drop(StreamCleanup::tuner_only(
             tuner,

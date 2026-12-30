@@ -1502,6 +1502,21 @@ async fn stream_resolved(
 
     // Show up in the dashboard's client list for as long as the body lives
     // (`web/http_session.rs`).
+    if tuner.ts_unavailable() {
+        // この TS には映像も音声も無い。読み手は通常のアイドル終了に任せる。
+        if !tuner.has_subscribers() {
+            web_state
+                .tuner_pool
+                .schedule_idle_close(tuner.key.clone(), Arc::clone(&tuner))
+                .await;
+        }
+        return (
+            StatusCode::NOT_ACCEPTABLE,
+            "this 4K/8K tune cannot be descrambled",
+        )
+            .into_response();
+    }
+
     let (session, shutdown_rx) = HttpStreamSession::register(
         Arc::clone(&web_state.session_registry),
         Arc::clone(&web_state.database),

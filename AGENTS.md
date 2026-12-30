@@ -31,7 +31,7 @@ cargo build --release                 # 配布用。debugと挙動が変わり�
 - GetTsStreamは必ず **`C_GetTsStream2`(BYTE**ゼロコピー版)** を使う。BYTE*コピー版は未実装/バグ持ちのDLLが多く、リリースビルドのみクラッシュするUBの原因。
 - **GetTsStreamが返した `size` は全バイト受け取る。** DLLは返した時点で内部バッファを消費済み。呼び出し側バッファに入らない分を切り捨てると、そのTSは永久に失われ、しかも切れ目が188境界に乗らないので以降の同期も壊れる。入らなかった分は `IBon::pending` に退避し次回返す(`bondriver/windows.rs`)。プロキシ系DLL(BonDriver_NetworkProxy / BonDriverProxyEx)はハードウェアDLLよりずっと大きいチャンクを返すため、多段構成で顕在化する。
 - **クライアントDLLは `CreateBonDriver()` ごとに独立インスタンスを返す。** 接続・リングバッファ・選局状態をプロセス共有にしない(詳細と理由: `docs/DESIGN.md` §5)。
-- **4Kドライバ(`bon_drivers.stream_format='mmttlv'`)は生MMT/TLVを返す。** リーダーは `tuner/mmt_pipe.rs` の外部変換器(dantto4k CLI)を通してからbroadcastする。変換をbroadcastの後(セッション側)でやらない——TS解析・EPG/ロゴ収集もTSしか解さない。
+- **4K/8Kドライバ(`bon_drivers.stream_format='mmttlv'`)は生MMT/TLVを返す。** dantto4k などの外部変換器は使わない(ダウンロードも同梱もしない)。`mmt_si/`(同梱の libaribtlv)がプロセス内で番組情報を読み、HEVC と AAC を再符号化せず TS に詰める。broadcast の TS はこの出力で、生 TLV は `tlv_tx` で配る。復号できない合成受信はどちらも映像を配らない。
 - **4K(NID 0x000B/0x000C)ではB25を走らせない。** 変換器が復号済みにするがPMTにCA記述子が残り、そのCA system IDが0x0005で我々のB-CASシムと一致するため、libaribb25が死んだECM PIDを掴む。判定は `tuner/acquire.rs::b25_enabled_for` の1箇所(詳細: `docs/FOURK_SETUP.md`)。
 - C++側FFIラッパーは必ず `try { } catch (...) { }` で包む。Rustの `catch_unwind` はC++/SEH例外を捕まえられない。SEHには `/EHa`。
 - Rust panic がFFI境界(`extern "system"`)を越えるとプロセスabort(TVTestが無言で落ちる)。クライアントDLL内では panic し得るコード(unwrap/添字)を書かない。
@@ -145,7 +145,7 @@ cargo build --release                 # 配布用。debugと挙動が変わり�
 - `docs/SYSTEM_REVIEW_2026-07.md` — レビュー指摘と対応状況の台帳
 - `docs/CLIENT_REVIEW_2026-08.md` — **クライアントDLLのレビュー台帳**。多段構成・拠点間WAN前提で洗い出した18件と対応状況
 - `docs/UPDATE.md` — 自己更新(リリース版/開発版アーティファクト)。トークン要件、入れ替え前の起動確認、Windowsでブロックされた場合の復旧
-- `docs/FOURK_SETUP.md` — **BS4K対応**。生MMT/TLVを本体で読みdantto4k CLIで変換する構成、復号失敗の見分け方、4Kの分類とB25無効化の理由、未対応事項
+- `docs/FOURK_SETUP.md` — **4K/8K対応**。生MMT/TLVの受信・配信と登録方法
 - `docs/EPGSTATION_COMPAT.md` — **Mirakurun互換API(`/mirakurun/api/*`)のクライアント側仕様の調査台帳**。EPGStation(stuayuフォーク)が要求するAPI・データ構造・ストリームの挙動と、現状の実装との差分
 - `docs/DISTRIBUTED_TUNER_FABRIC.md` — **分散チューナーファブリック**。ノードID/受信経路/通信経路の分離、ノード間トランスポート (`/node/v3/*`)、ワンタイムペアリング (§4.1)、VIEW/PREVIEW/RECORD 別の経路選択、実装状況
 - `docs/WEB_DASHBOARD.md` / `docs/QUICKSTART.md`
