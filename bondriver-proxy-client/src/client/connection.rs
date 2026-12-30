@@ -74,6 +74,21 @@ pub struct ConnectionConfig {
     /// auto-promotes VIEW/PREVIEW sessions to RECORD when the effective
     /// channel priority is high enough, so this is a hint, not the only path.
     pub stream_class: StreamClass,
+    /// Accept raw MMT/TLV for 4K/8K tunes (`RawTlv=1`). Opt-in: a host that
+    /// only understands TS (TVTest) would receive bytes it cannot parse.
+    /// EDCB's `.mmts` recording (CTlvAlign) is the intended user.
+    pub raw_tlv: bool,
+}
+
+impl ConnectionConfig {
+    /// `Hello.capabilities` for this configuration.
+    pub fn hello_capabilities(&self) -> u8 {
+        if self.raw_tlv {
+            recisdb_protocol::CAP_RAW_TLV
+        } else {
+            0
+        }
+    }
 }
 
 impl Default for ConnectionConfig {
@@ -94,6 +109,7 @@ impl Default for ConnectionConfig {
             tls_ca_cert: None,
             single_service: false,
             stream_class: StreamClass::View,
+            raw_tlv: false,
         }
     }
 }
@@ -727,14 +743,25 @@ impl Connection {
             ClientMessage::Hello {
                 version: PROTOCOL_VERSION,
                 stream_class: self.config.stream_class,
+                capabilities: self.config.hello_capabilities(),
             },
             timeout,
         );
 
         match resp {
-            Some(ServerMessage::HelloAck { version, success }) => {
+            Some(ServerMessage::HelloAck {
+                version,
+                success,
+                capabilities,
+            }) => {
                 if success {
-                    info!("Connected to server, protocol version {}", version);
+                    info!(
+                        "Connected to server, protocol version {}, capabilities {:#04x}",
+                        version, capabilities
+                    );
+                    if self.config.raw_tlv && capabilities & recisdb_protocol::CAP_RAW_TLV == 0 {
+                        warn!("RawTlv=1 but the server does not offer raw TLV; 4K stays TS");
+                    }
                     true
                 } else {
                     error!("Server rejected hello, version mismatch");
@@ -755,14 +782,25 @@ impl Connection {
             ClientMessage::Hello {
                 version: PROTOCOL_VERSION,
                 stream_class: self.config.stream_class,
+                capabilities: self.config.hello_capabilities(),
             },
             self.config.connect_timeout,
         );
 
         match resp {
-            Some(ServerMessage::HelloAck { version, success }) => {
+            Some(ServerMessage::HelloAck {
+                version,
+                success,
+                capabilities,
+            }) => {
                 if success {
-                    info!("Connected to server, protocol version {}", version);
+                    info!(
+                        "Connected to server, protocol version {}, capabilities {:#04x}",
+                        version, capabilities
+                    );
+                    if self.config.raw_tlv && capabilities & recisdb_protocol::CAP_RAW_TLV == 0 {
+                        warn!("RawTlv=1 but the server does not offer raw TLV; 4K stays TS");
+                    }
                     true
                 } else {
                     error!("Server rejected hello, version mismatch");
@@ -1274,6 +1312,22 @@ fn process_frames(
                 // Consume header bytes.
                 let _ = read_buf.split_to(HEADER_SIZE);
 
+                // --- TlvData: raw MMT/TLV, whole packets per frame ---
+                if header.message_type == MessageType::TlvData {
+                    let tlv_payload = read_buf.split_to(header.payload_len as usize);
+                    ts_seen = true;
+                    let before = buffer.dropped_bytes();
+                    buffer.write_tlv(&tlv_payload);
+                    if buffer.dropped_bytes() != before && buffer.should_log_drop() {
+                        crate::file_log!(
+                            warn,
+                            "Buffer full, dropped TLV data (total_dropped={} bytes)",
+                            buffer.dropped_bytes()
+                        );
+                    }
+                    continue;
+                }
+
                 // --- TsData fast path (single copy into the ring buffer) ---
                 if header.message_type == MessageType::TsData {
                     let ts_payload = read_buf.split_to(header.payload_len as usize);
@@ -1394,6 +1448,7 @@ async fn restore_session(
         &ClientMessage::Hello {
             version: PROTOCOL_VERSION,
             stream_class: config.stream_class,
+            capabilities: config.hello_capabilities(),
         },
     )
     .await?;

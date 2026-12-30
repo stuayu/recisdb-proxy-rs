@@ -148,10 +148,84 @@ use crate::web::mirakurun_program_stream;
 use crate::web::state::{SessionProtocol, WebState};
 use crate::web::stream::{
     broadcast_to_body_stream, channel_resolve_error_response, error_response, respond_with_stream,
-    service_filtered_body_stream, session_info_for, session_info_for_source, BodyReceiver,
-    LossPolicy, StreamCleanup,
+    respond_with_stream_typed, service_filtered_body_stream, session_info_for,
+    session_info_for_source, tlv_body_stream, BodyReceiver, LossPolicy, StreamCleanup,
 };
 use recisdb_protocol::{broadcast_region::is_real_broadcast_service, BandType, StreamClass};
+
+#[derive(Default, Deserialize)]
+pub struct StreamFormatQuery {
+    pub format: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RequestedFormat {
+    Ts,
+    Tlv,
+}
+
+impl RequestedFormat {
+    pub(crate) fn payload(self) -> crate::node::StreamPayload {
+        match self {
+            RequestedFormat::Ts => crate::node::StreamPayload::Ts,
+            RequestedFormat::Tlv => crate::node::StreamPayload::Tlv,
+        }
+    }
+}
+
+/// Why `source` cannot serve `format=tlv`, or `None` when it can.
+///
+/// A local tuner must be running the MMT/TLV converter. A remote lease must
+/// have been opened as TLV (`RemoteMuxStream::open_with_payload` already
+/// refuses a peer that answers with TS; this is the belt to that brace).
+fn tlv_unavailable_reason(source: &channel_resolve::StreamSource) -> Option<&'static str> {
+    match source {
+        channel_resolve::StreamSource::Local { tuner, .. } if !tuner.delivers_tlv() => {
+            Some("Requested Stream Format Unavailable: tuner does not deliver MMT/TLV")
+        }
+        channel_resolve::StreamSource::Remote(remote)
+            if remote.payload() != crate::node::StreamPayload::Tlv =>
+        {
+            Some("Requested Stream Format Unavailable: the remote lease does not carry MMT/TLV")
+        }
+        _ => None,
+    }
+}
+
+/// Give back a source that was acquired but will not be streamed (no
+/// subscription was ever taken). A local reader left without subscribers is
+/// scheduled for the normal idle close; a remote lease is released on drop.
+fn release_unused_source(
+    source: channel_resolve::StreamSource,
+    tuner_pool: &Arc<crate::tuner::TunerPool>,
+) {
+    match source {
+        channel_resolve::StreamSource::Local { tuner, .. } => {
+            drop(StreamCleanup::tuner_only(tuner, Arc::clone(tuner_pool)));
+        }
+        channel_resolve::StreamSource::Remote(remote) => drop(remote),
+    }
+}
+
+/// A query string the extractor cannot parse (a repeated key, say) must not
+/// turn into a 400: before `format` existed these endpoints ignored the
+/// query entirely, so anything unparsable keeps meaning TS.
+fn requested_format_or_ts(
+    q: Result<Query<StreamFormatQuery>, axum::extract::rejection::QueryRejection>,
+) -> RequestedFormat {
+    match q {
+        Ok(Query(q)) => requested_format(&q),
+        Err(_) => RequestedFormat::Ts,
+    }
+}
+
+fn requested_format(q: &StreamFormatQuery) -> RequestedFormat {
+    if q.format.as_deref() == Some("tlv") {
+        RequestedFormat::Tlv
+    } else {
+        RequestedFormat::Ts
+    }
+}
 
 // ============================================================================
 // Service id <-> (nid, sid) conversion
@@ -1179,7 +1253,9 @@ pub async fn stream_service_by_mirakurun_id(
     peer: Option<ConnectInfo<SocketAddr>>,
     Path(id): Path<u64>,
     headers: HeaderMap,
+    q: Result<Query<StreamFormatQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
+    let format = requested_format_or_ts(q);
     let priority = parse_mirakurun_priority(&headers);
     debug!(
         "mirakurun: GET /services/{}/stream (X-Mirakurun-Priority={})",
@@ -1214,12 +1290,13 @@ pub async fn stream_service_by_mirakurun_id(
 
     // Local tuner first; a paired node advertising the same mux is the
     // fallback, never a preference (`server/channel_resolve.rs`).
-    let source = match channel_resolve::start_source_for_service_with_claim(
+    let source = match channel_resolve::start_source_for_service_with_payload(
         &web_state.tuner_pool,
         &web_state.database,
         &resolved,
         EffectiveClaim::new(priority, false),
         stream_class,
+        format.payload(),
     )
     .await
     {
@@ -1227,17 +1304,24 @@ pub async fn stream_service_by_mirakurun_id(
         Err(e) => return channel_resolve_error_response(id, &e),
     };
 
+    if format == RequestedFormat::Tlv {
+        if let Some(reason) = tlv_unavailable_reason(&source) {
+            release_unused_source(source, &web_state.tuner_pool);
+            return error_response(StatusCode::NOT_ACCEPTABLE, reason);
+        }
+    }
+
     let (rx, cleanup, info) = match &source {
         channel_resolve::StreamSource::Local {
             tuner,
             claim,
             usage,
         } => (
-            BodyReceiver::Tuner(tuner.subscribe_with_claim_class(
-                claim.priority,
-                claim.exclusive,
-                *usage,
-            )),
+            BodyReceiver::Tuner(if format == RequestedFormat::Tlv {
+                tuner.subscribe_tlv_with_claim_class(claim.priority, claim.exclusive, *usage)
+            } else {
+                tuner.subscribe_with_claim_class(claim.priority, claim.exclusive, *usage)
+            }),
             StreamCleanup::tuner_only(Arc::clone(tuner), Arc::clone(&web_state.tuner_pool)),
             session_info_for_source(
                 SessionProtocol::Mirakurun,
@@ -1265,7 +1349,7 @@ pub async fn stream_service_by_mirakurun_id(
     let (session, shutdown_rx) = HttpStreamSession::register(
         Arc::clone(&web_state.session_registry),
         Arc::clone(&web_state.database),
-        info,
+        info.with_stream_format(format.payload().as_str()),
     )
     .await;
     session.set_signal_source(crate::web::stream::signal_source_for(&source));
@@ -1276,7 +1360,14 @@ pub async fn stream_service_by_mirakurun_id(
             .await;
     }
     let cleanup = cleanup.with_session(session, shutdown_rx);
-    respond_with_stream(service_filtered_body_stream(rx, cleanup, sid, loss_policy))
+    if format == RequestedFormat::Tlv {
+        respond_with_stream_typed(
+            tlv_body_stream(rx, cleanup, loss_policy),
+            "application/octet-stream",
+        )
+    } else {
+        respond_with_stream(service_filtered_body_stream(rx, cleanup, sid, loss_policy))
+    }
 }
 
 /// `GET /mirakurun/api/channels/:type/:channel/stream`.
@@ -1292,7 +1383,9 @@ pub async fn stream_channel_by_type(
     State(web_state): State<Arc<WebState>>,
     peer: Option<ConnectInfo<SocketAddr>>,
     Path((channel_type, channel_str)): Path<(String, String)>,
+    q: Result<Query<StreamFormatQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
+    let format = requested_format_or_ts(q);
     let Some(candidates) = mirakurun_type_to_band_candidates(&channel_type) else {
         return error_response(
             StatusCode::BAD_REQUEST,
@@ -1358,6 +1451,17 @@ pub async fn stream_channel_by_type(
         Err(e) => return channel_resolve_error_response(format!("{nid}/{tsid}"), &e),
     };
 
+    if format == RequestedFormat::Tlv && !tuner.delivers_tlv() {
+        drop(StreamCleanup::tuner_only(
+            tuner,
+            Arc::clone(&web_state.tuner_pool),
+        ));
+        return error_response(
+            StatusCode::NOT_ACCEPTABLE,
+            "Requested Stream Format Unavailable: tuner does not deliver MMT/TLV",
+        );
+    }
+
     let (session, shutdown_rx) = HttpStreamSession::register(
         Arc::clone(&web_state.session_registry),
         Arc::clone(&web_state.database),
@@ -1367,26 +1471,42 @@ pub async fn stream_channel_by_type(
             &resolved,
             &tuner,
             StreamClass::View,
-        ),
+        )
+        .with_stream_format(format.payload().as_str()),
     )
     .await;
     session.set_signal_source(crate::web::stream::tuner_signal_source(&tuner));
 
-    let tuner_rx = tuner.subscribe_with_claim_class(
-        resolved.channel.priority,
-        false,
-        crate::tuner::shared::TunerUsage::View,
-    );
+    let tuner_rx = if format == RequestedFormat::Tlv {
+        tuner.subscribe_tlv_with_claim_class(
+            resolved.channel.priority,
+            false,
+            crate::tuner::shared::TunerUsage::View,
+        )
+    } else {
+        tuner.subscribe_with_claim_class(
+            resolved.channel.priority,
+            false,
+            crate::tuner::shared::TunerUsage::View,
+        )
+    };
     web_state
         .session_registry
         .bind_tuner_claim(session.id(), Arc::clone(&tuner), &tuner_rx)
         .await;
     let cleanup = StreamCleanup::tuner_only(Arc::clone(&tuner), Arc::clone(&web_state.tuner_pool))
         .with_session(session, shutdown_rx);
-    respond_with_stream(broadcast_to_body_stream(
-        BodyReceiver::Tuner(tuner_rx),
-        cleanup,
-    ))
+    if format == RequestedFormat::Tlv {
+        respond_with_stream_typed(
+            tlv_body_stream(BodyReceiver::Tuner(tuner_rx), cleanup, LossPolicy::Recover),
+            "application/octet-stream",
+        )
+    } else {
+        respond_with_stream(broadcast_to_body_stream(
+            BodyReceiver::Tuner(tuner_rx),
+            cleanup,
+        ))
+    }
 }
 
 /// `GET /mirakurun/api/tuners`.
@@ -1563,7 +1683,9 @@ pub async fn stream_program_by_mirakurun_id(
     peer: Option<ConnectInfo<SocketAddr>>,
     Path(id): Path<u64>,
     headers: HeaderMap,
+    q: Result<Query<StreamFormatQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
+    let format = requested_format_or_ts(q);
     let priority = parse_mirakurun_priority(&headers);
     debug!(
         "mirakurun: GET /programs/{}/stream (X-Mirakurun-Priority={})",
@@ -1607,18 +1729,24 @@ pub async fn stream_program_by_mirakurun_id(
     // 番組ストリームは録画クライアント (EPGStation) 用なので record 扱い。
     // ローカルのチューナーが取れないときだけ、同じ mux を広告している
     // ペアリング済みノードへフォールバックする。
-    let source = match channel_resolve::start_source_for_service_with_claim(
+    let source = match channel_resolve::start_source_for_service_with_payload(
         &web_state.tuner_pool,
         &web_state.database,
         &resolved,
         EffectiveClaim::new(priority, false),
         StreamClass::Record,
+        format.payload(),
     )
     .await
     {
         Ok(source) => source,
         Err(e) => return channel_resolve_error_response(id, &e),
     };
+
+    if format == RequestedFormat::Tlv {
+        return stream_program_tlv(web_state, peer, &resolved, source, sid, event_id, deadline)
+            .await;
+    }
 
     let (rx, cleanup, info) = match &source {
         channel_resolve::StreamSource::Local {
@@ -1674,9 +1802,138 @@ pub async fn stream_program_by_mirakurun_id(
     ))
 }
 
+/// `programs/:id/stream?format=tlv`: the same EIT[p/f] gate as the TS
+/// endpoint, read from the converted TS of the same reception, in front of
+/// the raw TLV body (`mirakurun_program_stream::gated_tlv_program_stream`).
+///
+/// Local: the TLV subscription is the claim; the gate's TS receiver is
+/// untracked. Remote: the TLV lease is the source and a companion TS lease
+/// on the same peer feeds the gate; both are released with the body.
+async fn stream_program_tlv(
+    web_state: Arc<WebState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    resolved: &channel_resolve::ResolvedService,
+    source: channel_resolve::StreamSource,
+    sid: u16,
+    event_id: u16,
+    deadline: chrono::DateTime<chrono::Utc>,
+) -> Response {
+    if let Some(reason) = tlv_unavailable_reason(&source) {
+        release_unused_source(source, &web_state.tuner_pool);
+        return error_response(StatusCode::NOT_ACCEPTABLE, reason);
+    }
+
+    let (rx, gate_rx, cleanup, info) = match &source {
+        channel_resolve::StreamSource::Local {
+            tuner,
+            claim,
+            usage,
+        } => (
+            BodyReceiver::Tuner(tuner.subscribe_tlv_with_claim_class(
+                claim.priority,
+                claim.exclusive,
+                *usage,
+            )),
+            tuner.subscribe_untracked().into_receiver(),
+            StreamCleanup::tuner_only(Arc::clone(tuner), Arc::clone(&web_state.tuner_pool)),
+            session_info_for_source(
+                SessionProtocol::Mirakurun,
+                peer,
+                resolved,
+                Some(tuner),
+                None,
+                StreamClass::Record,
+            ),
+        ),
+        channel_resolve::StreamSource::Remote(remote) => {
+            let companion = match remote.open_companion(crate::node::StreamPayload::Ts).await {
+                Ok(companion) => Arc::new(companion),
+                Err(e) => {
+                    log::warn!(
+                        "mirakurun: program {} TLV gate needs the peer's TS too, which failed: {}",
+                        event_id,
+                        e
+                    );
+                    release_unused_source(source, &web_state.tuner_pool);
+                    return error_response(
+                        StatusCode::NOT_ACCEPTABLE,
+                        format!(
+                            "Requested Stream Format Unavailable: could not open the peer's TS for the program gate ({e})"
+                        ),
+                    );
+                }
+            };
+            (
+                BodyReceiver::Remote(remote.subscribe()),
+                companion.subscribe(),
+                StreamCleanup::remote_only(Arc::clone(remote), Arc::clone(&web_state.tuner_pool))
+                    .with_companion_remote(companion),
+                session_info_for_source(
+                    SessionProtocol::Mirakurun,
+                    peer,
+                    resolved,
+                    None,
+                    Some(remote),
+                    StreamClass::Record,
+                ),
+            )
+        }
+    };
+
+    let (session, shutdown_rx) = HttpStreamSession::register(
+        Arc::clone(&web_state.session_registry),
+        Arc::clone(&web_state.database),
+        info.with_stream_format("tlv"),
+    )
+    .await;
+    session.set_signal_source(crate::web::stream::signal_source_for(&source));
+    if let BodyReceiver::Tuner(sub) = &rx {
+        web_state
+            .session_registry
+            .bind_tuner_claim(session.id(), Arc::clone(sub.tuner()), sub)
+            .await;
+    }
+    let cleanup = cleanup.with_session(session, shutdown_rx);
+    respond_with_stream_typed(
+        mirakurun_program_stream::gated_tlv_program_stream(
+            rx, gate_rx, cleanup, sid, event_id, deadline,
+        ),
+        "application/octet-stream",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tlv_requires_a_converter_on_a_local_tuner() {
+        let tuner =
+            crate::tuner::SharedTuner::new(crate::tuner::ChannelKey::simple("/dev/ts", 1), 1);
+        let source = channel_resolve::StreamSource::Local {
+            tuner,
+            claim: EffectiveClaim::new(0, false),
+            usage: crate::tuner::shared::TunerUsage::Record,
+        };
+        assert!(tlv_unavailable_reason(&source)
+            .unwrap()
+            .starts_with("Requested Stream Format Unavailable"));
+    }
+
+    #[test]
+    fn only_the_tlv_query_value_selects_tlv() {
+        let q = |v: Option<&str>| StreamFormatQuery {
+            format: v.map(str::to_owned),
+        };
+        assert!(requested_format(&q(Some("tlv"))) == RequestedFormat::Tlv);
+        assert!(requested_format(&q(Some("ts"))) == RequestedFormat::Ts);
+        assert!(requested_format(&q(Some("TLV"))) == RequestedFormat::Ts);
+        assert!(requested_format(&q(None)) == RequestedFormat::Ts);
+        assert_eq!(
+            RequestedFormat::Tlv.payload(),
+            crate::node::StreamPayload::Tlv
+        );
+    }
 
     #[test]
     fn program_json_includes_component_shapes_and_safe_audio_fallback() {

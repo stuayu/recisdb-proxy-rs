@@ -25,9 +25,13 @@ pub fn encode_client_message(msg: &ClientMessage) -> Result<Bytes, ProtocolError
         ClientMessage::Hello {
             version,
             stream_class,
+            capabilities,
         } => {
             payload.put_u16_le(*version);
             payload.put_u8((*stream_class).into());
+            // Trailing capability byte (see CAP_RAW_TLV). Older servers stop
+            // reading after stream_class, so it is safe to always send.
+            payload.put_u8(*capabilities);
         }
         ClientMessage::Ping => {
             // Empty payload
@@ -139,9 +143,14 @@ pub fn encode_server_message(msg: &ServerMessage) -> Result<Bytes, ProtocolError
     let mut payload = BytesMut::new();
 
     match msg {
-        ServerMessage::HelloAck { version, success } => {
+        ServerMessage::HelloAck {
+            version,
+            success,
+            capabilities,
+        } => {
             payload.put_u16_le(*version);
             payload.put_u8(if *success { 1 } else { 0 });
+            payload.put_u8(*capabilities);
         }
         ServerMessage::Pong => {
             // Empty payload
@@ -191,7 +200,7 @@ pub fn encode_server_message(msg: &ServerMessage) -> Result<Bytes, ProtocolError
         ServerMessage::StopStreamAck { success } => {
             payload.put_u8(if *success { 1 } else { 0 });
         }
-        ServerMessage::TsData { data } => {
+        ServerMessage::TsData { data } | ServerMessage::TlvData { data } => {
             payload.put_slice(data);
         }
         ServerMessage::PurgeStreamAck { success } => {
@@ -609,9 +618,16 @@ pub fn decode_client_message(
             } else {
                 StreamClass::View
             };
+            // Capability byte: absent from clients before the extension.
+            let capabilities = if payload.remaining() >= 1 {
+                payload.get_u8()
+            } else {
+                0
+            };
             Ok(ClientMessage::Hello {
                 version,
                 stream_class,
+                capabilities,
             })
         }
         MessageType::Ping => Ok(ClientMessage::Ping),
@@ -779,7 +795,16 @@ pub fn decode_server_message(
             }
             let version = payload.get_u16_le();
             let success = payload.get_u8() != 0;
-            Ok(ServerMessage::HelloAck { version, success })
+            let capabilities = if payload.remaining() >= 1 {
+                payload.get_u8()
+            } else {
+                0
+            };
+            Ok(ServerMessage::HelloAck {
+                version,
+                success,
+                capabilities,
+            })
         }
         MessageType::Pong => Ok(ServerMessage::Pong),
         MessageType::OpenTunerAck => {
@@ -881,6 +906,10 @@ pub fn decode_server_message(
         MessageType::TsData => {
             let data = payload.to_vec();
             Ok(ServerMessage::TsData { data })
+        }
+        MessageType::TlvData => {
+            let data = payload.to_vec();
+            Ok(ServerMessage::TlvData { data })
         }
         MessageType::PurgeStreamAck => {
             if payload.remaining() < 1 {
@@ -995,11 +1024,72 @@ pub fn decode_server_message(
 mod tests {
     use super::*;
 
+    /// A server from before the capability extension decodes `version` and
+    /// `stream_class` and stops; the capability byte must sit after them so
+    /// such a server still sees the same two fields.
+    #[test]
+    fn hello_capability_byte_trails_the_v2_fields() {
+        let encoded = encode_client_message(&ClientMessage::Hello {
+            version: 2,
+            stream_class: StreamClass::Record,
+            capabilities: CAP_RAW_TLV,
+        })
+        .unwrap();
+        assert_eq!(&encoded[HEADER_SIZE..], &[2, 0, 1, CAP_RAW_TLV]);
+    }
+
+    /// A HelloAck from a server before the extension is 3 bytes; a new client
+    /// reads it as "no capabilities accepted".
+    #[test]
+    fn short_hello_ack_means_no_capabilities() {
+        let decoded =
+            decode_server_message(MessageType::HelloAck, Bytes::from_static(&[2, 0, 1])).unwrap();
+        assert_eq!(
+            decoded,
+            ServerMessage::HelloAck {
+                version: 2,
+                success: true,
+                capabilities: 0,
+            }
+        );
+        let encoded = encode_server_message(&ServerMessage::HelloAck {
+            version: 2,
+            success: true,
+            capabilities: CAP_RAW_TLV,
+        })
+        .unwrap();
+        let payload = Bytes::copy_from_slice(&encoded[HEADER_SIZE..]);
+        assert_eq!(payload.len(), 4, "old clients read the first 3 bytes only");
+        assert_eq!(
+            decode_server_message(MessageType::HelloAck, payload).unwrap(),
+            ServerMessage::HelloAck {
+                version: 2,
+                success: true,
+                capabilities: CAP_RAW_TLV,
+            }
+        );
+    }
+
+    #[test]
+    fn tlv_data_roundtrips_with_its_own_type() {
+        let data = vec![0x7f, 0x03, 0x00, 0x01, 0xaa];
+        let encoded =
+            encode_server_message(&ServerMessage::TlvData { data: data.clone() }).unwrap();
+        let header = decode_header(&encoded).unwrap().unwrap();
+        assert_eq!(header.message_type, MessageType::TlvData);
+        let payload = Bytes::copy_from_slice(&encoded[HEADER_SIZE..]);
+        assert_eq!(
+            decode_server_message(header.message_type, payload).unwrap(),
+            ServerMessage::TlvData { data }
+        );
+    }
+
     #[test]
     fn test_encode_decode_hello() {
         let msg = ClientMessage::Hello {
             version: 2,
             stream_class: StreamClass::Record,
+            capabilities: CAP_RAW_TLV,
         };
         let encoded = encode_client_message(&msg).unwrap();
 
@@ -1028,7 +1118,8 @@ mod tests {
             decoded,
             ClientMessage::Hello {
                 version: 1,
-                stream_class: StreamClass::View
+                stream_class: StreamClass::View,
+                capabilities: 0,
             }
         );
     }
@@ -1052,7 +1143,8 @@ mod tests {
                 decoded,
                 ClientMessage::Hello {
                     version: 2,
-                    stream_class: expected
+                    stream_class: expected,
+                    capabilities: 0,
                 }
             );
         }
@@ -1072,7 +1164,8 @@ mod tests {
             decoded,
             ClientMessage::Hello {
                 version: 2,
-                stream_class: StreamClass::View
+                stream_class: StreamClass::View,
+                capabilities: 0,
             }
         );
     }

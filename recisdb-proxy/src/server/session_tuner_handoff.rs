@@ -15,6 +15,7 @@ use crate::tuner::{EffectiveClaim, SharedTuner, TunerSubscription};
 /// should compute one [`EffectiveClaim`] at request ingress and call
 /// [`handoff_current_tuner_with_claim`] so the exact same claim used by the
 /// acquire policy becomes the incumbent subscription claim.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn handoff_current_tuner(
     session_id: u64,
     ts_receiver: &mut Option<TunerSubscription>,
@@ -24,6 +25,7 @@ pub(super) async fn handoff_current_tuner(
     claim_exclusive: bool,
     usage: TunerUsage,
     is_streaming: bool,
+    want_tlv: bool,
     log_prefix: &str,
 ) -> Option<Arc<SharedTuner>> {
     handoff_current_tuner_with_claim(
@@ -34,6 +36,7 @@ pub(super) async fn handoff_current_tuner(
         EffectiveClaim::new(claim_priority, claim_exclusive),
         usage,
         is_streaming,
+        want_tlv,
         log_prefix,
     )
     .await
@@ -49,6 +52,7 @@ pub(super) async fn handoff_current_tuner(
 /// Returns the previous tuner when it became subscriber-less and needs caller
 /// cleanup (idle close or capacity-aware stop). Same-tuner reuse never returns
 /// a cleanup target.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn handoff_current_tuner_with_claim(
     session_id: u64,
     ts_receiver: &mut Option<TunerSubscription>,
@@ -57,6 +61,7 @@ pub(super) async fn handoff_current_tuner_with_claim(
     claim: EffectiveClaim,
     usage: TunerUsage,
     is_streaming: bool,
+    want_tlv: bool,
     log_prefix: &str,
 ) -> Option<Arc<SharedTuner>> {
     let old_tuner = current_tuner.take();
@@ -72,8 +77,12 @@ pub(super) async fn handoff_current_tuner_with_claim(
                 // right-hand side of an assignment (the subscribe call)
                 // before dropping the place's previous value, so there is
                 // never a transient subscriber_count==0 on an active tuner.
-                let new_sub =
-                    next_tuner.subscribe_with_claim_class(claim.priority, claim.exclusive, usage);
+                let new_sub = next_tuner.subscribe_for_client(
+                    claim.priority,
+                    claim.exclusive,
+                    usage,
+                    want_tlv,
+                );
                 *ts_receiver = Some(new_sub);
             }
             *current_tuner = Some(next_tuner);
@@ -90,8 +99,12 @@ pub(super) async fn handoff_current_tuner_with_claim(
 
         let needs_cleanup = old.subscriber_count() == 0;
         if is_streaming {
-            *ts_receiver =
-                Some(next_tuner.subscribe_with_claim_class(claim.priority, claim.exclusive, usage));
+            *ts_receiver = Some(next_tuner.subscribe_for_client(
+                claim.priority,
+                claim.exclusive,
+                usage,
+                want_tlv,
+            ));
         }
         *current_tuner = Some(next_tuner);
 
@@ -103,7 +116,7 @@ pub(super) async fn handoff_current_tuner_with_claim(
 
     if is_streaming {
         *ts_receiver =
-            Some(next_tuner.subscribe_with_claim_class(claim.priority, claim.exclusive, usage));
+            Some(next_tuner.subscribe_for_client(claim.priority, claim.exclusive, usage, want_tlv));
     }
     *current_tuner = Some(next_tuner);
     None
@@ -134,6 +147,7 @@ mod tests {
             EffectiveClaim::new(42, true),
             TunerUsage::View,
             true,
+            false,
             "test:",
         )
         .await;
@@ -174,6 +188,7 @@ mod tests {
             claim,
             TunerUsage::View,
             true,
+            false,
             "claim-test:",
         )
         .await;
@@ -204,6 +219,7 @@ mod tests {
             false,
             TunerUsage::View,
             true,
+            false,
             "test:",
         )
         .await;
@@ -238,6 +254,7 @@ mod tests {
             false,
             TunerUsage::View,
             true,
+            false,
             "test:",
         )
         .await;

@@ -128,6 +128,90 @@ dantto4k は `BonDriver_dantto4k.dll` も同梱していて、これは内側の
 ダウンロード・展開・DB登録・プレビュー準備・サービス登録はウィザードのワーカースレッドで
 実行し、画面にはスピナーと直近ログを表示する。
 
+## B61 経路 (BonDriverProxyEx で復号済み TLV を受ける)
+
+BonDriverProxyEx の B61 (復号済み TLV) を上流に置き、recisdb-proxy はカードを一切使わずに TLV を変換する構成。未実機確認。
+
+- クライアント側 `BonDriver_Proxy.ini`: `B61=1`、`B25=0`
+- recisdb-proxy 側: `bon_drivers.stream_format='mmttlv'`、専用ポート
+- `recisdb-proxy.toml`:
+
+  ```toml
+  [mmttlv]
+  command_path = "dantto4k"
+  upstream_descrambled = true   # CAS 引数と --frontend-descrambled を出さない
+  ```
+
+- dantto4k は v1.0.3 以降を使う。
+- `B61_STRIP_HDR` は使わない。除去すると dantto4k や libaribtlv が MMTP を読めなくなる。
+- `upstream_descrambled = true` のとき `boncaslink_server` / `cas_proxy_server` / `smart_card_reader_name` は無視され、起動時に警告が出る。
+- 上流で復号されていない TLV をこの経路に流すと、警告なしで再生できない TS になる。B25=0 を必ず守る。
+
+## BonDriver プロトコルで生 TLV を受ける (EDCB、`RawTlv=1`)
+
+EDCB など BonDriver_NetworkProxy (このリポジトリのクライアント DLL) を使うクライアントも、4K を TS に変換せず生 MMT/TLV で受け取れる。EDCB は受けたバイト列を `CTlvAlign` で TLV と判定し、`.mmts` として録画する (stuayu 版 EDCB の `BonCtrl/BonCtrl.cpp` `RecvCallback`)。
+
+- クライアント DLL の INI の `[Server]` に `RawTlv = 1` を書く (環境変数 `BONDRIVER_PROXY_RAW_TLV`)。既定は 0。TS しか扱えない TVTest などでは書かない。
+- DLL は `Hello` の末尾の capability に `CAP_RAW_TLV` (bit0) を立てる。サーバーは、そのクライアントが **TLV を出す選局** (変換器付きのリーダー、`SharedTuner::delivers_tlv`) をしたときだけ、新しい電文 `TlvData` (0x0308) で生 TLV を送る。それ以外は従来どおり `TsData` の TS。
+  - 旧版のサーバーは `Hello` の末尾を読まないので TS を送る。旧版の DLL は capability を出さないので TS を受ける。どの組み合わせでも従来の TS の動作は変わらない。
+  - `Hello.version` は 2 のまま (旧版のサーバーは 3 以上を拒否するため)。
+- サーバーは TLV を 188 バイトにそろえない。`TlvPacketizer` で、セッションの開始・取りこぼし (Lagged)・選局の切り替えのたびに TLV の境界 (ヘッダが長さどおり 3 個続く位置) から始め、1 電文を完全な TLV パケットだけで作る。電文が丸ごと落ちても、受け側でパケットが途中で切れない。
+  - サービスフィルタ (`ServiceFilter=single`)、TS の品質集計、tsreplace は TLV には掛けない。RECORD の扱い (Lagged や送出キュー詰まりで切断) は TS と同じ。
+  - ダッシュボードの「形式」は `MMT/TLV` になる。
+- DLL はリングバッファを TLV モードにする。入りきらない電文は部分的に書かずに丸ごと捨て、その後と `PurgeStream` の後は TLV の境界が見つかるまで書き込みを保留する。TLV モードでは、消費側で古いデータを飛ばす処理 (near-live への復帰) をしない。`GetTsStream` は 188 の倍数に丸めない。
+- TLV を出すには、リーダーに変換器 (`[mmttlv] command_path`) が要る。EPG・ロゴ・チャンネル列挙は変換後の TS で行うため。
+- 他ノード経由 (分散ノードのリース) の選局では、BonDriver プロトコルでは TS のまま (未対応)。
+
+### ensei (PX-MLT5PE + BonDriverProxyEx) での 4K の上流設定
+
+2026-12-30 に ensei の現状を読み取って決めた構成。本番にはまだ入れていない (未実機確認)。
+
+- **BonDriverProxyEx (1192) は変更しない。** `B61=1`・`B61_STRIP=1`・`B25=1` のまま。B61/B25 はクライアントの要求ビットとサーバーの設定の両方が立ったときだけ掛かる (`BonDriverProxyEx.cpp` の `eDesireToUseB61`)。
+- **recisdb-proxy 用の ProxyEx クライアント DLL を 2 本にする。**
+  - 今の `BonDriver\BonDriver_NetworkProxy_1192` (`B25=1`、`B61=0`): 地デジ・BS・CS・CATV の TS 用。そのまま。
+  - 追加 `BonDriver\BonDriver_NetworkProxy_1192_4K` (同じ DLL の複製、INI は `B25=0`、`B61=1`、`ADDRESS=127.0.0.1`、`PORT=1192`、`BONDRIVER=PX-MLT`): 4K 用。`bon_drivers.stream_format='mmttlv'` で登録する。
+  - 1 本で B25 と B61 を両方立てると、TS の選局にも B61 が掛かるか、TLV に B25 が掛かる。ProxyEx の B25/B61 は同じチューナー・チャンネルで最初に TsReader を作ったクライアントの要求で決まるので、用途ごとに DLL を分ける。
+  - 配置済みの `BonDriver_NetworkProxy_1192.dll` は B61 の要求ビットに対応した版 (DLL 内に `B61` の設定名がある)。
+- **recisdb-proxy.toml に `[mmttlv]` を足す。** `command_path` は dantto4k v1.0.3 以降、`upstream_descrambled = true`。現在の ensei の toml には `[mmttlv]` がない。
+- **4K の選局先。** PX-MLT の ISDB-C 空間 (本番 ChSet `BonDriver_PX4-C.ChSet.txt`) の UHF 32〜35ch の `TS0` (`32Ch/TS0` など)。この BonDriver は TSMF の TLV ストリームを TLV に組み直して出す。
+- **注意: 2 本の DLL は同じ 5 チューナーを使う。** recisdb-proxy は別のドライバとして数えるので、両方の `max_instances` の合計が 5 を超えると、ProxyEx 側でチューナーが取れずに選局が失敗することがある。
+- EDCB 側は `RawTlv=1` の BonDriver_NetworkProxy で recisdb-proxy につなぐ。
+
+## Mirakurun 互換 API で生 TLV を取る (`format=tlv`)
+
+`GET /mirakurun/api/services/{id}/stream`、`GET /mirakurun/api/programs/{id}/stream`、`GET /mirakurun/api/channels/{type}/{channel}/stream` は、クエリ `format` で返す形式を選ぶ。
+
+| 指定 | 応答 |
+| --- | --- |
+| 省略・`format=ts`・未知の値 (`xyz` など) | MPEG-2 TS (`video/mp2t`)。従来と同じ |
+| `format=tlv` | 生の MMT/TLV (`application/octet-stream`) |
+
+- `format=tlv` の応答は **TLV 全体** で、サービス単位の抽出はしない。多重化内の全サービスを含む。TS の `services/{id}/stream` が行うサービス絞り込み (`TsServiceFilter`) は TLV には効かない。
+- 応答の先頭は TLV パケットの境界 (`0x7F`) にそろえる。境界は「`0x7F` + 有効なパケット型」が長さどおりの間隔で **3 個続く** 位置とする (2 個だとパケットの中身に偶然現れる並びで偽の境界を取りやすい)。この判定は TLV と分かっているストリームの頭出しにだけ使い、TS か TLV かの判別には使わない (それは選局時の変換器の有無で決まる)。
+- `format` のクエリが解釈できない (同じキーの重複など) ときは 400 にせず TS として扱う。
+- `programs/{id}/stream?format=tlv` は、TS のときと同じ EIT[p/f] の門 (`ProgramGate`) で開始と終了を決める。門は同じ受信の **変換後の TS** から読む (SI はすべて TS で扱うため)。変換器は TLV より少し遅れて TS を出すので、開始と終了は TLV に対して少し遅れる。録画は「present になった後から」始まり、末尾に次の番組が少し入ることがある。
+- 他ノード経由 (分散ノード) でも TLV を中継できる。仕組みと旧版ノードとの混在は `docs/DISTRIBUTED_TUNER_FABRIC.md` §4.2「Raw MMT/TLV leases」。
+  - `programs/{id}/stream?format=tlv` を他ノードから取るときは、同じノードに TS のリースをもう 1 本開いて門に使う。通常は同じチューナーに相乗りする (未実機確認)。
+- 次の場合は **406** (`Requested Stream Format Unavailable`) を返す。EPGStation はこれを受けて TS で録画し直す。
+  - 選ばれたローカルのチューナーが TLV を出さないとき (`tuner does not deliver MMT/TLV`)。確保したチューナーは通常の待機終了に回す。
+  - ローカルのチューナーが取れず、他ノードも TLV を出せなかったとき (旧版ノード、相手のチューナーが TS など)。他ノードが空いていない理由だけで断られたときは、TS と同じエラー (503 など) を返す。
+  - `programs/{id}/stream?format=tlv` で、他ノードの門用 TS リースが開けなかったとき。
+  - 406 になるのは、チャンネルの解決や選局より後。解決に失敗したときは、TS と同じエラー (404 / 503 など) を返す。
+- `/api/docs` では `format` を `enum: ["ts", "tlv"]` で宣言する (3 つのストリームすべて)。
+- 録画の失敗の扱い (LossPolicy):
+  - `services/{id}/stream` は `X-Mirakurun-Priority` が録画閾値以上のとき `Record` になり、**Fatal**。受信の取りこぼし (lag) があると、応答がエラーで終わる。録画ファイルを黙って壊さないため。
+  - `programs/{id}/stream` は常に `Record`。門が開いた後の TLV の取りこぼし、TLV の供給元の終了、門用 TS の供給元の終了は、応答をエラーで終える。門が開く前の TLV の取りこぼしと、門用 TS の取りこぼしは続行する (まだ何も送っていない / EIT[p/f] は数秒ごとに繰り返し届く)。
+  - `channels/{type}/{channel}/stream` は **Recover** 固定。lag 時は境界を取り直して続ける。
+  - 視聴 (`View`) は、どの経路も Recover。
+- 切断 (`POST /api/clients/{id}/disconnect`) は TS と同じく、ボディの終了として扱われる。
+- ダッシュボードの「接続中のクライアント」では、TLV のセッションのチャンネル欄に「TLV」の札が付き、「形式」列が `MMT/TLV` になる。`GET /api/clients` の各要素の `stream_format` は `"ts"` か `"tlv"`。
+
+### 運用上の制約
+
+- ProxyEx の B61 / B25 は、同じチューナー・チャンネルで最初に TsReader を作ったクライアントの要求で決まります。4K 用には B61=1・B25=0 の専用ポート (または専用の ProxyEx) を用意し、TVTest など B25 を要求するクライアントを混ぜないでください。
+- `B61_STRIP_HDR` は使わないでください。`B61_STRIP=1` (Null の除去) は使えます。
+- 復号の失敗は、EPGStation の `TlvDropCheckerModel` が `scrambledPacketCount` として数え、ドロップログと録画一覧に出します。recisdb-proxy 側では数えません (B61 の統計はクライアントに届かないため)。
+
 ## 障害診断ログ
 
 4Kリーダーは10秒ごとに `[MmtPipe] status` をINFO出力する。`input` はBonDriverから受け取ったMMT/TLV、`output` は変換器stdoutのTS、`queued` はstdin待ち行列のチャンク数とバイト数 (上限16 MiB に対する割合)、`dropped` は投入できず破棄したチャンク。`no_output_for` は読者の初回TS猶予に従い、猶予超過時に変換器のstdout停止としてERRORになる。stderrは未知行もWARNへ出し、復号失敗、プロセス終了、変換器停滞を区別できる。
@@ -928,6 +1012,36 @@ BS8K は1波 (256QAM 約 38 Mbps) に収まらないため、ケーブルでは3
 
 **ハードウェア試験:** `PX4_TEST_BOND_RECEIVER=px4daemon:any+qam=256@<ctrl socket> cargo test --lib hardware_bs8k -- --ignored`
 
+**2026-12-30 の修正 (実データで見つけた 2 件):**
+
+- **ポインター 184 の先頭パケット。** 前の TLV がパケットの終わりでちょうど終わると、そのパケットは「ポインター 184」の先頭パケットになる (次の TLV は次のパケットの先頭から始まる)。以前の合成器はこれを壊れたパケットとして捨て、前の TLV を丸ごと落としていた。TLV の連鎖は壊れないので、合成の統計にも出なかった。PX-MLT5PE で 30 秒受けた 3 波では、MMTP の欠落が HEVC 37 件 (20 万 8 千件中)、音声 11 件 (1,394 件中) あり、修正後はすべての PID で 0 件になった。
+  - 1 波から TLV を取り出す px4_drv の `tsmf.c` (`tsmf_extract_tlv`) と `ReceiverBase::StreamBuffer::TsmfExtractTlvPacket` も `start >= 188` で捨てている。4K でも同じ欠落が起きうる (未確認)。
+- **位相合わせの誤判定。** BS8K の TLV は NULL TLV でパケットの終わりまで詰めることが多く、「ポインター 0 の位置への到着」は位相がずれていても起きる。ずれた組み合わせが「良 1109・悪 64」の点を取って同期し、TLV が半分以上壊れて合わせ直す、を繰り返していた (21 秒で 3 回、出力が約 1 割欠けた)。ポインター 0 への到着は数えないようにした。
+
+### BS8K を BonDriver で合成する (`tsmfbond:`、Windows / BonDriverProxyEx 経由)
+
+px4daemon 以外の環境 (Windows の BonDriver、BonDriverProxyEx 経由) では、搬送波ごとに別の BonDriver を開き、recisdb-proxy が合成する。
+
+- **チューナーパス:** `tsmfbond:<空間>/<ch1>,<ch2>,<ch3>|<BonDriver 1>|<BonDriver 2>|<BonDriver 3>` を `bon_drivers.dll_path` に登録する。
+  - `<空間>/<chN>` は N 本目の BonDriver で選局する空間・チャンネルの番号。各チャンネルは **TSMF ヘッダーを含む全スロットをそのまま出すもの** でなければならない (TSMF の TS 選択や TLV への組み直しをすると合成できない)。並べる順は問わない (TSMF ヘッダーの `carrier_sequence` で並べ直す)。
+  - BonDriver は搬送波ごとに別のファイル (DLL の複製) にする。同じ DLL を 2 回読み込むと同じモジュールになり、インスタンスを共有する BonDriver があるため。
+  - このドライバは空間 0・チャンネル 0 (`BS8K`) だけを持つ。`stream_format` は自動で TLV 扱いになる (`bondriver::tune_delivers_tlv`)。スキャンも同じ経路で SDT を取る。
+- **合成:** `bondriver/bonded.rs` の `BondedSource` が各 BonDriver を読み、`tsmf_bond.rs` の合成器に受信時刻付きで渡す。選局時に各搬送波の TSMF ヘッダーを読み、群・搬送波数・順序がそろわなければ「Channel not available」で失敗する。
+- **片系が欠けたとき:** 合成は全搬送波がそろわないと出力しない。受信は続いているのに 10 秒間 TLV が出なければ、読み出しをエラーにしてリーダーを止める (ログに来ていない搬送波の番号が出る)。黙って空のまま録画を続けない。
+- **復号:** 合成した TLV は受信機側で復号されていない。B61 は TLV を入力にとるので、1 波ずつでは掛けられない (BonDriverProxyEx の B61 は使えない)。合成の後で次のどちらかで復号する。
+  - `[mmttlv] bond_descrambler_command` を設定したとき: 合成した TLV をこの外部プログラム (標準入力の TLV を復号して標準出力へ書くもの) に通してから、生 TLV のクライアント (`format=tlv`、`RawTlv=1` の EDCB) と変換器 (復号済みとして扱う) に渡す。B61Decoder.dll を使う例: `b61pipe.exe` (ソースは `/Volumes/KIOXIA/prog/tmp/bs8k-bond/ensei/b61pipe.cpp`、B61Decoder.dll と BonCasClient の winscard.dll を同じフォルダに置く)。
+  - 設定しないとき: 変換器に CAS 設定 (`boncaslink_server` など) を渡して復号させる (`upstream_descrambled` は無視する)。生 TLV は復号されていないので、生 TLV のクライアントには渡さない (`format=tlv` は 406、`RawTlv=1` の BonDriver は TS)。
+- **チューナーの数:** 1 選局で物理チューナーを搬送波の数 (3) だけ使う。recisdb-proxy は合成ドライバを 1 本のドライバとして数えるので、同じチューナーを使う他のドライバと合わせて物理チューナーの数を超えないよう、`max_instances` を決める (超えると選局が失敗する)。
+- **ensei での前提 (未実機確認):** 本番の BonDriver_PX-MLT (旧版) の ChSet は常に TSMF の TS 番号を持つため、全スロットを出せない。新しい px4_drv (TSMF の項目を書かない ChSet 行で全スロットを出す版、`C:\DTV\test-maccore` の DLL と DriverHost) と、569/575/581 MHz の行 (`b29	0	0	79	0	569000	0	256` など) が要る。DriverHost の `DiscardTsmfHeaderPackets` は使わない (ヘッダーを捨てると合成できない)。BonDriverProxyEx 経由にするなら、クライアント DLL は `B25=0`、`B61=0` にする。
+
+**実データでの確認 (2026-12-30、ensei の PX-MLT5PE、3 受信機で同時に 30 秒):**
+
+- 各波 145,731,584 バイト、ヘッダーの連続性の欠け・TEI・同期外れはいずれも 0。
+- 実際の受信時刻 (GetTsStream ごとの時刻) で再生して合成: 最初の TLV まで 210 ms、合わせ直し 0 回、壊れた TLV 0 件、出力 420,978,355 バイト。
+- MMTP の欠落: 全 PID で 0 (HEVC 7680x4320 は 208,872 件、音声 1,405 件)。
+- 合成の後で B61Decoder.dll で復号し、dantto4k (`--frontend-descrambled`) で TS にして ffmpeg で HEVC 7680x4320 を 411 フレーム (約 7 秒分)、AAC を 317 フレーム復号できた。
+- 以前の別の採取 (21 秒) でも、独立に書かれた Python の合成と出力が 1 バイトも違わなかった。
+
 空間 5 を追加したことで、空間の列挙が変わった。.ch2 / ChSet を使うクライアントは再生成が必要。
 
 ### J.83 Annex B (px4_drv の実験機能、未検証)
@@ -977,3 +1091,17 @@ cargo test -p recisdb-proxy hardware_catv_c22_streams_contiguous_tlv -- --ignore
 (既定 `px4daemon:any+tlv`) で受信機パスを変更できます。
 C13 テストは TS の同期と TEI、C22 テストは 0x7F 同期と長さフィールドを使い、
 読み取りチャンクを跨いでも連続した TLV パケット境界が保たれることを確認します。
+
+## BS8K (3 搬送波の合成)
+
+CATV の BS8K は、1 本の TLV ストリームを 3 つの搬送波に分割して送られます。recisdb-proxy は
+次の形式の `dll_path` を持つドライバを、合成した 1 本の `mmttlv` ドライバとして扱います。
+
+```
+tsmfbond:<space>/<ch1>,<ch2>,<ch3>|<DLL1>|<DLL2>|<DLL3>
+```
+
+- 各チャンネルは TSMF を分離しない指定のもの (stuayu/px4_drv の 5 列 ChSet で TS 番号 `15`)。
+- 各 DLL は `B25=0`・`B61=0` のクライアント DLL の複製。
+- 復号は合成後に行うため、`[mmttlv] bond_descrambler_command` に [`tools/b61pipe`](../tools/b61pipe/README.md) を指定。
+- 物理チューナーを 3 本使うため、`max_instances` は 1。

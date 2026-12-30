@@ -20,7 +20,7 @@
 //! use bytes::Bytes;
 //!
 //! // Encode a message
-//! let msg = ClientMessage::Hello { version: 1, stream_class: StreamClass::View };
+//! let msg = ClientMessage::Hello { version: 1, stream_class: StreamClass::View, capabilities: 0 };
 //! let encoded = encode_client_message(&msg).unwrap();
 //!
 //! // Decode the header
@@ -61,6 +61,7 @@
 pub mod broadcast_region;
 pub mod codec;
 pub mod error;
+pub mod tlv_align;
 pub mod types;
 
 pub use codec::{
@@ -84,6 +85,7 @@ pub use types::{
     MessageType,
     ServerMessage,
     StreamClass,
+    CAP_RAW_TLV,
     MAGIC,
     MAX_FRAME_SIZE,
     MAX_TS_CHUNK_SIZE,

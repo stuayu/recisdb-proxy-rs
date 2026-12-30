@@ -105,6 +105,13 @@ fn decode_query_param() -> Value {
     json!({ "name": "decode", "in": "query", "type": "integer", "required": false })
 }
 
+/// `format` query parameter on the stream endpoints: `ts` (default) or `tlv`
+/// (raw MMT/TLV). makeding/Mirakurun huggy/4.0 と同じ取り決め。EPGStation の
+/// クライアントは docs に宣言した名前だけを送る。未知の値は TS として扱う。
+fn format_query_param() -> Value {
+    json!({ "name": "format", "in": "query", "type": "string", "enum": ["ts", "tlv"], "required": false })
+}
+
 /// `X-Mirakurun-Priority`, sent by EPGStation on both stream endpoints
 /// (`docs/EPGSTATION_COMPAT.md` §5). Declaring it here is not load-bearing
 /// for EPGStation (it sends the header unconditionally, without consulting
@@ -149,7 +156,7 @@ fn build_docs() -> Value {
             "/services/{id}/stream": get_path(
                 "getServiceStream",
                 &["services", "stream"],
-                json!([id_path_param(), decode_query_param(), priority_header_param()]),
+                json!([id_path_param(), decode_query_param(), priority_header_param(), format_query_param()]),
             ),
             "/services/{id}/logo": get_path(
                 "getLogoImage",
@@ -161,7 +168,7 @@ fn build_docs() -> Value {
             "/programs/{id}/stream": get_path(
                 "getProgramStream",
                 &["programs", "stream"],
-                json!([id_path_param(), decode_query_param(), priority_header_param()]),
+                json!([id_path_param(), decode_query_param(), priority_header_param(), format_query_param()]),
             ),
             // `resource`/`type` are declared because real Mirakurun's own
             // handler accepts them (upstream `src/Mirakurun/api/events/
@@ -197,6 +204,7 @@ fn build_docs() -> Value {
                 json!([
                     { "name": "type", "in": "path", "type": "string", "required": true },
                     { "name": "channel", "in": "path", "type": "string", "required": true },
+                    format_query_param(),
                 ]),
             ),
         },

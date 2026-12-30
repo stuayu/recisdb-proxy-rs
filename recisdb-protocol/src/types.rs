@@ -10,6 +10,17 @@ use serde::{Deserialize, Serialize};
 /// `Hello.version` remains the negotiation point per docs/DESIGN.md §3.
 pub const PROTOCOL_VERSION: u16 = 2;
 
+/// `Hello.capabilities` / `HelloAck.capabilities` bit: the client accepts raw
+/// MMT/TLV (`TlvData`) for tunes whose upstream delivers TLV (BS4K/8K).
+///
+/// The capability byte is appended after `stream_class` without bumping
+/// [`PROTOCOL_VERSION`]: servers before this extension accept `version <= 2`
+/// and ignore trailing Hello bytes, and clients before it ignore trailing
+/// HelloAck bytes, so every old/new pairing keeps working. A server sends
+/// `TlvData` only to a client that set this bit; everyone else keeps getting
+/// TS (`TsData`), exactly as before.
+pub const CAP_RAW_TLV: u8 = 0x01;
+
 /// Magic bytes for frame header: "BNDP" (BonDriver Network Protocol).
 pub const MAGIC: [u8; 4] = *b"BNDP";
 
@@ -235,6 +246,10 @@ pub enum MessageType {
     StopStreamAck = 0x0303,
     /// TS data chunk (server to client).
     TsData = 0x0304,
+    /// Raw MMT/TLV chunk (server to client). Sent only to clients that set
+    /// [`CAP_RAW_TLV`] in `Hello`. Each frame carries whole TLV packets only,
+    /// so a dropped frame never splits a packet on the client side.
+    TlvData = 0x0308,
     /// Purge TS stream buffer.
     PurgeStream = 0x0306,
     /// Purge TS stream response.
@@ -295,6 +310,7 @@ impl TryFrom<u16> for MessageType {
             0x0302 => Ok(MessageType::StopStream),
             0x0303 => Ok(MessageType::StopStreamAck),
             0x0304 => Ok(MessageType::TsData),
+            0x0308 => Ok(MessageType::TlvData),
             0x0306 => Ok(MessageType::PurgeStream),
             0x0307 => Ok(MessageType::PurgeStreamAck),
             0x0400 => Ok(MessageType::SetLnbPower),
@@ -339,6 +355,8 @@ pub enum ClientMessage {
     Hello {
         version: u16,
         stream_class: StreamClass,
+        /// Capability bits ([`CAP_RAW_TLV`]). Absent (0) from older clients.
+        capabilities: u8,
     },
     /// Ping for keep-alive.
     Ping,
@@ -402,7 +420,13 @@ pub enum ClientMessage {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ServerMessage {
     /// Server hello response.
-    HelloAck { version: u16, success: bool },
+    HelloAck {
+        version: u16,
+        success: bool,
+        /// Capabilities the server accepted from `Hello` (subset of what the
+        /// client asked for). Absent (0) from older servers.
+        capabilities: u8,
+    },
     /// Pong response to ping.
     Pong,
     /// Open tuner response.
@@ -429,6 +453,8 @@ pub enum ServerMessage {
     StopStreamAck { success: bool },
     /// TS data chunk.
     TsData { data: Vec<u8> },
+    /// Raw MMT/TLV chunk (whole TLV packets).
+    TlvData { data: Vec<u8> },
     /// Purge stream response.
     PurgeStreamAck { success: bool },
     /// Set LNB power response.
@@ -497,6 +523,7 @@ impl ServerMessage {
             ServerMessage::StartStreamAck { .. } => MessageType::StartStreamAck,
             ServerMessage::StopStreamAck { .. } => MessageType::StopStreamAck,
             ServerMessage::TsData { .. } => MessageType::TsData,
+            ServerMessage::TlvData { .. } => MessageType::TlvData,
             ServerMessage::PurgeStreamAck { .. } => MessageType::PurgeStreamAck,
             ServerMessage::SetLnbPowerAck { .. } => MessageType::SetLnbPowerAck,
             ServerMessage::SelectLogicalChannelAck { .. } => MessageType::SelectLogicalChannelAck,
@@ -761,6 +788,7 @@ mod tests {
             MessageType::HelloAck,
             MessageType::OpenTuner,
             MessageType::TsData,
+            MessageType::TlvData,
             MessageType::Error,
         ];
 

@@ -2275,6 +2275,18 @@ textarea:focus-visible,
   margin-top: 6px;
 }
 
+/* 生 MMT/TLV を配信しているセッション (クライアント一覧のチャンネル欄)。 */
+.badge-tlv {
+  margin-left: 6px;
+  border-color: #2563eb;
+  color: #2563eb;
+}
+
+.app.dark .badge-tlv {
+  border-color: #7aa7ff;
+  color: #7aa7ff;
+}
+
 .app.dark .badge-scanning {
   border-color: #f0b429;
   color: #f0b429;

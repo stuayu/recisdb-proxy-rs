@@ -84,15 +84,15 @@ recisdb-proxy は、Windows/Linux 上の TV チューナー (BonDriver / キャ�
 
 | 系 | Client → Server | Server → Client | 備考 |
 |---|---|---|---|
-| ハンドシェイク | `Hello{version}` / `Ping` | `HelloAck` / `Pong` | **認証なし (既知の課題 → REVIEW S3)** |
+| ハンドシェイク | `Hello{version,stream_class,capabilities}` / `Ping` | `HelloAck{version,success,capabilities}` / `Pong` | **認証なし (既知の課題 → REVIEW S3)**。`capabilities` の bit0 (`CAP_RAW_TLV`) は生 TLV を受けられる印 |
 | チューナー | `OpenTuner{path}` / `OpenTunerWithGroup{group}` / `CloseTuner` | `OpenTunerAck{bondriver_version}` 他 | グループ指定時はサーバーがドライバー自動選択 |
 | 選局 | `SetChannel{ch,priority,exclusive}` (v1) / `SetChannelSpace{space,ch,priority,exclusive}` (v2) / `SetChannelSpaceInGroup{...}` / `SelectLogicalChannel{nid,tsid,sid?}` | 各 Ack | priority=0 は DB 既定を使用。要求側 exclusive は同順位 tie-breaker、既存 live exclusive claim はロック |
 | 列挙 | `EnumTuningSpace` / `EnumChannelName` / `GetChannelList{filter}` | 各 Ack | 列挙は DB の仮想空間 (SpaceGenerator) を返す |
-| ストリーム | `StartStream` / `StopStream` / `PurgeStream` / `SetServiceFilter{single_service}` | `TsData{data}` ほか | TsData のみ高頻度。サービスフィルタで単一 SID 配信 |
+| ストリーム | `StartStream` / `StopStream` / `PurgeStream` / `SetServiceFilter{single_service}` | `TsData{data}` / `TlvData{data}` ほか | TsData / TlvData のみ高頻度。サービスフィルタで単一 SID 配信 (TS のみ)。`TlvData` (0x0308) は `CAP_RAW_TLV` を出したクライアントに、TLV を出す選局のときだけ送る。1 フレームは完全な TLV パケットだけで構成する |
 | その他 | `GetSignalLevel` / `SetLnbPower` | 各 Ack / `Error{code,msg}` | |
 
 **互換性ポリシー**: `MessageType` の値は追加のみ・変更禁止。ペイロード拡張は新バリアント追加で行い、
-`Hello.version` でネゴシエーションする (現在 v1)。
+`Hello.version` でネゴシエーションする (現在 v2)。末尾へのフィールド追加は、旧版が読み残しを無視することを確かめたうえで行う (`Hello` の `capabilities` と `HelloAck` の `capabilities` はこの方法で足した。旧サーバーは `version <= 2` しか受け付けないため、版は上げていない)。
 
 ---
 
@@ -669,6 +669,10 @@ src/
 - **同期化の要**: TVTest からの呼び出しはすべて同期。RPC は `send_request_with_timeout()` で
   必ずタイムアウトを持つ (UI フリーズ防止)。`WaitTsStream` は `buffer.wait_data()` (Condvar)。
 - **ファストパス**: `TsData` はメッセージデコードを迂回してリングバッファへ直行。読みバッファ 256KB。
+- **生 TLV (`RawTlv=1`)**: `TlvData` も同様に直行するが、`write_tlv` は部分書き込みをしない (入らなければ塊ごと捨てる)。
+  捨てた後と `PurgeStream` の後は、TLV ヘッダが長さどおり 3 個続く位置 (`recisdb_protocol::tlv_align`) まで書き込みを保留する。
+  TLV モードでは消費側の resync (古いデータを飛ばす) をしない (パケット長が一定でないため、飛ばすとパケット途中に落ちる)。
+  `GetTsStream` は TLV のとき 188 の倍数に丸めない。
 - **リングバッファの TS 境界**: 消費側の resync (満杯時に古いデータを捨てて near-live へ復帰) と
   `PurgeStream` は、どちらも **188 バイト境界と SPSC 契約を壊さない**こと。
   - resync のスキップ量は 188 の倍数に切り下げる。サーバのフレーム長は 188 の倍数とは限らないため、

@@ -33,7 +33,7 @@ use super::lease::{RemoteLeaseId, RemoteLeaseManager};
 use super::serve::{LocalMuxServer, ProgramUpsertWire, RemoteEpgMetadataReply, ServeError};
 use super::store::{NodeStore, StoredNode};
 use super::types::{
-    LogicalMuxId, NodeEndpoint, NodeId, ReceptionRouteAdvertisement, RequestContext,
+    LogicalMuxId, NodeEndpoint, NodeId, ReceptionRouteAdvertisement, RequestContext, StreamPayload,
 };
 use crate::scheduler::epg_dwell::EpgDwellConfig;
 use crate::server::listener::DatabaseHandle;
@@ -60,6 +60,11 @@ pub struct NodeCapabilities {
     pub supports_replay: bool,
     pub supports_record_no_drop: bool,
     pub max_frame_payload: usize,
+    /// Can relay raw MMT/TLV leases (`OpenLeaseRequest::payload = "tlv"`).
+    /// Informational: the lease reply is what a consumer trusts. Older nodes
+    /// omit it, which reads as `false`.
+    #[serde(default)]
+    pub supports_tlv: bool,
 }
 
 impl Default for NodeCapabilities {
@@ -72,6 +77,7 @@ impl Default for NodeCapabilities {
             supports_replay: true,
             supports_record_no_drop: true,
             max_frame_payload: super::frame::MAX_NODE_TS_PAYLOAD,
+            supports_tlv: true,
         }
     }
 }
@@ -126,6 +132,10 @@ pub struct OpenLeaseRequest {
     /// from `context.remaining_ms`; a hop never restarts a full timeout.
     #[serde(default)]
     pub spent_ms: u64,
+    /// Raw MMT/TLV instead of TS. Omitted for TS so a TS request is
+    /// byte-identical to what older nodes send; older suppliers ignore it.
+    #[serde(default, skip_serializing_if = "StreamPayload::is_ts")]
+    pub payload: StreamPayload,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -152,6 +162,10 @@ pub struct OpenLeaseReply {
     /// The context as this node saw it after `enter_node`, so the caller can
     /// see the remaining budget and hop count actually charged.
     pub context: RequestContext,
+    /// What the lease actually carries. Older suppliers omit it (= TS), which
+    /// is how a consumer that asked for TLV detects a peer that cannot relay it.
+    #[serde(default, skip_serializing_if = "StreamPayload::is_ts")]
+    pub payload: StreamPayload,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -847,6 +861,7 @@ async fn open_lease(
             payload.sid,
             payload.spent_ms,
             peer.clone(),
+            payload.payload,
         )
         .await
     {
@@ -859,6 +874,7 @@ async fn open_lease(
             ttl_ms: state.leases.policy().ttl(lease.stream_class).as_millis() as u64,
             first_data_grace_ms: Some(lease.startup_grace_ms()),
             context,
+            payload: payload.payload,
         })
         .into_response(),
         // Loop/hop/deadline problems are the caller's request being wrong,
@@ -874,6 +890,10 @@ async fn open_lease(
         Err(e @ ServeError::Unavailable(_)) => {
             log::info!("[node] lease request from {peer} could not be served: {e}");
             (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response()
+        }
+        Err(e @ ServeError::FormatUnavailable(_)) => {
+            log::info!("[node] lease request from {peer} could not be served: {e}");
+            (StatusCode::NOT_ACCEPTABLE, e.to_string()).into_response()
         }
         Err(e @ ServeError::Database(_)) => {
             log::error!("[node] lease request from {peer} failed: {e}");

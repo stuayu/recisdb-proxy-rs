@@ -151,10 +151,24 @@ pub struct MmtTlvSection {
     /// unplayable TS with no warning.
     #[serde(default)]
     pub frontend_descrambled: bool,
+    /// The TLV is already descrambled upstream (e.g. BonDriverProxyEx with
+    /// B61=1, B25=0). Passes no CAS options and no `--frontend-descrambled`
+    /// to the converter (dantto4k v1.0.3 以降向け). Keep this off for a raw
+    /// tuner BonDriver.
+    #[serde(default)]
+    pub upstream_descrambled: bool,
     /// Extra arguments appended verbatim (`--disableADTSConversion`,
     /// `--customWinscardDLL <path>`, …).
     #[serde(default)]
     pub extra_args: Vec<String>,
+    /// Descrambler for combined multi-carrier TLV (`tsmfbond:` drivers): a
+    /// program that reads scrambled TLV on stdin and writes descrambled TLV
+    /// on stdout (e.g. a B61Decoder wrapper). Without it, bonded tunes are
+    /// descrambled by the converter (CAS settings above) and raw TLV is not
+    /// offered to `format=tlv` / `RawTlv=1` clients.
+    pub bond_descrambler_command: Option<String>,
+    #[serde(default)]
+    pub bond_descrambler_args: Vec<String>,
 }
 
 /// B25 smart-card transport settings. BonCasLink address and network reader

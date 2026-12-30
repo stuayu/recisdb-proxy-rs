@@ -1,6 +1,8 @@
 //! Framing used only between recisdb-proxy nodes.
 //!
-//! The payload remains 188-byte-aligned MPEG-TS, but every chunk carries a
+//! The payload is 188-byte-aligned MPEG-TS unless the frame carries
+//! [`FrameFlags::TLV`], in which case it is a run of whole raw MMT/TLV packets
+//! (any length). Every chunk carries a
 //! generation and monotonic sequence number.  This lets a downstream node
 //! distinguish path reconnects from source changes and request lossless
 //! replay for RECORD sessions.
@@ -22,6 +24,10 @@ impl FrameFlags {
     /// Zero-payload startup progress frame. Older peers accept the existing
     /// frame version and harmlessly forward an empty payload.
     pub const STARTING: u8 = 1 << 3;
+    /// The payload is raw MMT/TLV (whole TLV packets), not 188-byte TS.
+    /// Only sent on leases opened with `payload: "tlv"`, which an older
+    /// consumer never asks for, so older decoders never see this bit.
+    pub const TLV: u8 = 1 << 4;
 
     pub const fn new(bits: u8) -> Self {
         Self(bits)
@@ -63,7 +69,7 @@ pub enum FrameError {
 
 impl NodeTsFrame {
     pub fn encode(&self) -> Result<Bytes, FrameError> {
-        validate_payload(&self.payload)?;
+        validate_payload(&self.payload, self.flags.contains(FrameFlags::TLV))?;
         let mut out = BytesMut::with_capacity(NODE_TS_HEADER_LEN + self.payload.len());
         out.put_slice(&NODE_TS_MAGIC);
         out.put_u8(NODE_TS_VERSION);
@@ -162,7 +168,7 @@ fn parse_header(input: &[u8]) -> Result<Header, FrameError> {
     if payload_len > MAX_NODE_TS_PAYLOAD {
         return Err(FrameError::PayloadTooLarge(payload_len));
     }
-    if payload_len % 188 != 0 {
+    if !flags.contains(FrameFlags::TLV) && payload_len % 188 != 0 {
         return Err(FrameError::UnalignedPayload(payload_len));
     }
 
@@ -175,11 +181,11 @@ fn parse_header(input: &[u8]) -> Result<Header, FrameError> {
     })
 }
 
-fn validate_payload(payload: &[u8]) -> Result<(), FrameError> {
+fn validate_payload(payload: &[u8], tlv: bool) -> Result<(), FrameError> {
     if payload.len() > MAX_NODE_TS_PAYLOAD {
         return Err(FrameError::PayloadTooLarge(payload.len()));
     }
-    if payload.len() % 188 != 0 {
+    if !tlv && payload.len() % 188 != 0 {
         return Err(FrameError::UnalignedPayload(payload.len()));
     }
     Ok(())
@@ -300,5 +306,39 @@ mod tests {
         assert_eq!(consumed, encoded.len());
         assert!(decoded.flags.contains(FrameFlags::STARTING));
         assert!(decoded.payload.is_empty());
+    }
+
+    #[test]
+    fn tlv_frames_carry_unaligned_payloads() {
+        let frame = NodeTsFrame {
+            generation: 1,
+            sequence: 9,
+            source_monotonic_ms: 3,
+            flags: FrameFlags::new(FrameFlags::TLV),
+            payload: Bytes::from_static(&[0x7F, 0x02, 0x00, 0x01, 0xAA]),
+        };
+        let encoded = frame.encode().unwrap();
+        let mut buffer = BytesMut::from(&encoded[..]);
+        let decoded = NodeTsFrame::decode_from(&mut buffer).unwrap().unwrap();
+        assert_eq!(decoded, frame);
+        assert!(decoded.flags.contains(FrameFlags::TLV));
+    }
+
+    #[test]
+    fn an_unaligned_payload_without_the_tlv_flag_is_still_rejected_on_decode() {
+        let frame = NodeTsFrame {
+            generation: 1,
+            sequence: 1,
+            source_monotonic_ms: 0,
+            flags: FrameFlags::new(FrameFlags::TLV),
+            payload: Bytes::from_static(&[0x7F, 0xFF, 0x00, 0x00, 0x00]),
+        };
+        let mut encoded = BytesMut::from(&frame.encode().unwrap()[..]);
+        // Clear the flag byte: a TS decoder must keep refusing the payload.
+        encoded[5] = 0;
+        assert_eq!(
+            NodeTsFrame::decode_from(&mut encoded).unwrap_err(),
+            FrameError::UnalignedPayload(5)
+        );
     }
 }

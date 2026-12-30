@@ -51,6 +51,17 @@ pub struct HttpStreamSessionInfo {
     /// clients (`GET /programs/{id}/stream`) are `Record`; live viewing is
     /// `View`.
     pub stream_class: StreamClass,
+    /// Body container: `"ts"` (MPEG-TS) or `"tlv"` (raw MMT/TLV,
+    /// `?format=tlv`). Shown on the dashboard's client list.
+    pub stream_format: &'static str,
+}
+
+impl HttpStreamSessionInfo {
+    /// Mark the stream as carrying another container than TS.
+    pub fn with_stream_format(mut self, stream_format: &'static str) -> Self {
+        self.stream_format = stream_format;
+        self
+    }
 }
 
 /// Byte/packet counters for one HTTP stream.
@@ -207,6 +218,7 @@ impl HttpStreamSession {
             .await;
         registry.update_channel_ids(id, info.nid, info.sid).await;
         registry.update_stream_class(id, session.stream_class).await;
+        registry.update_stream_format(id, info.stream_format).await;
         registry
             .update_startup_policy(id, info.startup_grace_ms, info.startup_slow)
             .await;
@@ -370,6 +382,7 @@ mod tests {
             startup_grace_ms: 0,
             startup_slow: false,
             stream_class: StreamClass::View,
+            stream_format: "ts",
         }
     }
 

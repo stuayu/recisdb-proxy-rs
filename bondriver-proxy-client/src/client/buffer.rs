@@ -1,7 +1,9 @@
 //! Lock-free ring buffer for TS data.
 
 use std::ptr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use recisdb_protocol::tlv_align::TlvAligner;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -52,6 +54,14 @@ pub struct TsRingBuffer {
     /// Last time an overflow warning was emitted.  The drop counter remains
     /// exact; this only limits repeated diagnostics during sustained overflow.
     drop_log_at: Mutex<Option<Instant>>,
+    /// The buffered stream is raw MMT/TLV (`TlvData`) rather than TS. Set by
+    /// the producer from the frame type it last wrote; read by the consumer
+    /// to decide whether 188-byte rounding and the drop-oldest skip apply.
+    tlv: AtomicBool,
+    /// Producer-side TLV boundary tracker. It passes data through while in
+    /// sync and, after anything was lost (overflow, purge), holds bytes back
+    /// until a 3-header chain marks a real packet boundary.
+    tlv_aligner: Mutex<TlvAligner>,
 }
 
 #[allow(dead_code)]
@@ -68,7 +78,78 @@ impl TsRingBuffer {
             data_available: Condvar::new(),
             data_mutex: Mutex::new(()),
             drop_log_at: Mutex::new(None),
+            tlv: AtomicBool::new(false),
+            tlv_aligner: Mutex::new(TlvAligner::new()),
         }
+    }
+
+    /// Whether the buffered stream is raw MMT/TLV.
+    pub fn is_tlv(&self) -> bool {
+        self.tlv.load(Ordering::Acquire)
+    }
+
+    /// Smallest amount worth handing to the host: one TS packet for TS, any
+    /// byte for TLV (TLV packets are not 188 bytes and must not be held back
+    /// waiting for a 188-byte multiple).
+    pub fn ready_threshold(&self) -> usize {
+        if self.is_tlv() {
+            1
+        } else {
+            TS_PACKET_SIZE
+        }
+    }
+
+    /// Bytes the consumer may hand out now: everything for TLV, whole TS
+    /// packets for TS.
+    pub fn readable_len(&self, max_len: usize) -> usize {
+        let n = self.available().min(max_len);
+        if self.is_tlv() {
+            n
+        } else {
+            (n / TS_PACKET_SIZE) * TS_PACKET_SIZE
+        }
+    }
+
+    /// `WaitTsStream`/`GetReadyCount` value: packets for TS, 188-byte units
+    /// rounded up for TLV so a short tail is not reported as "nothing".
+    pub fn ready_units(&self) -> usize {
+        let n = self.available();
+        if self.is_tlv() {
+            n.div_ceil(TS_PACKET_SIZE)
+        } else {
+            n / TS_PACKET_SIZE
+        }
+    }
+
+    fn lock_aligner(&self) -> std::sync::MutexGuard<'_, TlvAligner> {
+        self.tlv_aligner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Write a raw MMT/TLV chunk (`TlvData`).
+    ///
+    /// Unlike [`Self::write`] there is no partial write: a chunk that does
+    /// not fit is dropped whole and the aligner is reset, so the stream
+    /// resumes on the next TLV boundary instead of splicing half a packet onto
+    /// the next one. Returns the bytes written to the ring (0 while the
+    /// aligner is still looking for a boundary).
+    pub fn write_tlv(&self, data: &[u8]) -> usize {
+        let mut aligner = self.lock_aligner();
+        if !self.tlv.swap(true, Ordering::AcqRel) {
+            // TS → TLV: whatever the aligner held belongs to no stream.
+            aligner.reset();
+        }
+        let aligned = aligner.push(data);
+        if aligned.is_empty() {
+            return 0;
+        }
+        if aligned.len() > self.free_space() {
+            self.dropped_bytes
+                .fetch_add(aligned.len(), Ordering::Relaxed);
+            aligner.reset();
+            return 0;
+        }
+        drop(aligner);
+        self.write_bytes(&aligned)
     }
 
     /// Get the number of bytes available for reading.
@@ -141,6 +222,14 @@ impl TsRingBuffer {
     /// writes arriving packet-aligned, and the demuxer resyncs on 0x47 in any
     /// case.)
     pub fn write(&self, data: &[u8]) -> usize {
+        if self.tlv.swap(false, Ordering::AcqRel) {
+            // TLV → TS: drop any partial TLV state.
+            self.lock_aligner().reset();
+        }
+        self.write_bytes(data)
+    }
+
+    fn write_bytes(&self, data: &[u8]) -> usize {
         let write = self.write_pos.load(Ordering::Acquire);
         let read = self.read_pos.load(Ordering::Acquire);
 
@@ -224,7 +313,7 @@ impl TsRingBuffer {
         }
 
         // Fast path: data already waiting.
-        if self.available() >= TS_PACKET_SIZE {
+        if self.available() >= self.ready_threshold() {
             return true;
         }
 
@@ -236,7 +325,7 @@ impl TsRingBuffer {
                 return false;
             }
 
-            if self.available() >= TS_PACKET_SIZE {
+            if self.available() >= self.ready_threshold() {
                 return true;
             }
 
@@ -276,6 +365,12 @@ impl TsRingBuffer {
     fn resync_if_overflowing(&self) {
         // Not full enough for the producer to be dropping → nothing to do.
         if self.free_space() >= TS_PACKET_SIZE {
+            return;
+        }
+        // TLV has no fixed packet size, so a skip would land mid-packet.
+        // The producer already drops whole chunks and resyncs on a boundary
+        // when the ring is full; latency is bounded by the ring instead.
+        if self.is_tlv() {
             return;
         }
         let write = self.write_pos.load(Ordering::Acquire);
@@ -395,6 +490,8 @@ impl TsRingBuffer {
         let write = self.write_pos.load(Ordering::Acquire);
         self.read_pos.store(write, Ordering::Release);
         self.dropped_bytes.store(0, Ordering::Relaxed);
+        // The next TLV after a purge belongs to a new tune: find a boundary.
+        self.lock_aligner().reset();
         match self.drop_log_at.lock() {
             Ok(mut last) => *last = None,
             Err(poisoned) => *poisoned.into_inner() = None,
@@ -735,5 +832,87 @@ mod tests {
         assert!(!buffer.should_log_drop());
         buffer.clear();
         assert!(buffer.should_log_drop());
+    }
+
+    fn tlv_packet(len: usize, fill: u8) -> Vec<u8> {
+        let mut p = vec![0x7f, 0x03, (len >> 8) as u8, len as u8];
+        p.extend(std::iter::repeat_n(fill, len));
+        p
+    }
+
+    fn drain(buffer: &TsRingBuffer) -> Vec<u8> {
+        let mut out = vec![0u8; buffer.available()];
+        let (n, _) = buffer.read_into(&mut out);
+        buffer.consume(n);
+        out.truncate(n);
+        out
+    }
+
+    /// TLV is handed out byte-exact: no 188 rounding, no leading garbage.
+    #[test]
+    fn tlv_passes_through_without_188_rounding() {
+        let buffer = TsRingBuffer::new();
+        let mut stream = vec![0x12, 0x34, 0x7f]; // garbage before the boundary
+        let mut packets = Vec::new();
+        for (i, len) in [100usize, 7, 300, 1].iter().enumerate() {
+            packets.extend(tlv_packet(*len, i as u8));
+        }
+        stream.extend(&packets);
+        buffer.write_tlv(&stream);
+        assert!(buffer.is_tlv());
+        assert_eq!(buffer.ready_threshold(), 1);
+        assert_eq!(buffer.readable_len(usize::MAX), buffer.available());
+        assert_eq!(drain(&buffer), packets);
+    }
+
+    /// A chunk that does not fit is dropped whole; the stream then resumes on
+    /// the next TLV boundary, never on the middle of a packet.
+    #[test]
+    fn tlv_overflow_drops_whole_chunks_and_resyncs_on_a_boundary() {
+        let buffer = TsRingBuffer::new();
+        let big = tlv_packet(60_000, 0xaa);
+        // Fill the ring with whole packets until the next one does not fit.
+        let mut written = 0;
+        while buffer.free_space() >= big.len() {
+            written += buffer.write_tlv(&big);
+        }
+        assert!(written > 0);
+        let dropped_before = buffer.dropped_bytes();
+        assert_eq!(buffer.write_tlv(&big), 0, "does not fit: dropped whole");
+        assert_eq!(buffer.dropped_bytes(), dropped_before + big.len());
+        let queued = buffer.available();
+        assert_eq!(queued % big.len(), 0, "only whole packets are queued");
+        // The consumer catches up; the drop-oldest skip must not cut TLV.
+        let _ = buffer.read(1);
+        assert_eq!(buffer.available(), queued);
+        drain(&buffer);
+        // After the loss the producer waits for a 3-header chain.
+        let small: Vec<u8> = (0..3).flat_map(|i| tlv_packet(10, i)).collect();
+        assert_eq!(
+            buffer.write_tlv(&small[..14]),
+            0,
+            "one header is not yet a boundary"
+        );
+        buffer.write_tlv(&small[14..]);
+        assert_eq!(drain(&buffer), small);
+    }
+
+    /// TS after TLV goes back to 188-byte rules (and TLV after TS forgets any
+    /// half-seen TLV state).
+    #[test]
+    fn switching_between_ts_and_tlv_follows_the_frame_type() {
+        let buffer = TsRingBuffer::new();
+        buffer.write(&[0x47; TS_PACKET_SIZE * 2]);
+        assert!(!buffer.is_tlv());
+        assert_eq!(buffer.ready_units(), 2);
+        drain(&buffer);
+        let packets: Vec<u8> = (0..3).flat_map(|i| tlv_packet(5, i)).collect();
+        buffer.write_tlv(&packets);
+        assert!(buffer.is_tlv());
+        assert_eq!(buffer.ready_units(), 1, "27 bytes round up to one unit");
+        drain(&buffer);
+        buffer.write(&[0x47; TS_PACKET_SIZE + 10]);
+        assert!(!buffer.is_tlv());
+        assert_eq!(buffer.readable_len(usize::MAX), TS_PACKET_SIZE);
     }
 }
