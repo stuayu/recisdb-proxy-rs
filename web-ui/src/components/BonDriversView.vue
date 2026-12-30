@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { shortDriverPath } from '../driverName'
-import { onMounted, reactive, ref } from 'vue'
+import { onMounted, ref } from 'vue'
 import { api, unwrapArray, type JsonRecord } from '../api'
 import { useColumnVisibility, type ColumnDef } from '../columns'
 import ColumnPicker from './ColumnPicker.vue'
-import PhysicalTunerEpgSettings from './PhysicalTunerEpgSettings.vue'
+import BonDriverEditor from './BonDriverEditor.vue'
+import { isBondPath } from '../composables/bondPath'
 const rankingColumns: ColumnDef[] = [
   { key: 'driver', label: 'BonDriver' },
   { key: 'quality_score', label: '品質スコア' },
@@ -17,53 +18,34 @@ const {
   setColumn: rankingSetColumn,
   resetColumns: rankingResetColumns,
 } = useColumnVisibility('columns:bondriver-ranking', () => rankingColumns)
-const listColumns: ColumnDef[] = [
-  { key: 'name', label: '名前' },
-  { key: 'group', label: 'グループ' },
-  { key: 'max_instances', label: '最大数' },
-  { key: 'stream_format', label: '形式' },
-  { key: 'state', label: '状態' },
-]
-const {
-  visibleKeys: listVisibleKeys,
-  isVisible: listIsVisible,
-  setColumn: listSetColumn,
-  resetColumns: listResetColumns,
-} = useColumnVisibility('columns:bondriver-list', () => listColumns)
 const rows = ref<JsonRecord[]>([])
 const ranking = ref<JsonRecord[]>([])
 const error = ref('')
-const formOpen = ref(false)
-const editing = ref<number | null>(null)
-const form = reactive({
-  dll_path: '',
-  driver_name: '',
-  group_name: '',
-  max_instances: 1,
-  stream_format: 'ts',
-  disable_b25: false,
-  auto_scan_enabled: false,
-  scan_interval_hours: 24,
-  scan_priority: 0,
-  passive_scan_enabled: false,
-})
+/** 開いている行。'new' と 'new-bond' は未登録の行。 */
+const open = ref<number | 'new' | 'new-bond' | null>(null)
+
 async function load() {
   try {
-    const [drivers, rankingResult, tunerResult] = await Promise.all([
+    const [drivers, rankingResult, tunerResult, clientResult] = await Promise.all([
       api<unknown>('/bondrivers'),
       api<unknown>('/bondrivers/ranking'),
       api<unknown>('/tuners'),
+      api<unknown>('/clients'),
     ])
-    const tunerRows = unwrapArray(tunerResult, ['tuners'])
     const runtimeByPath = new Map<string, JsonRecord>(
-      tunerRows.map((row) => [
-        String(row.dll_path ?? ''),
-        row,
-      ]),
+      unwrapArray(tunerResult, ['tuners']).map((row) => [String(row.dll_path ?? ''), row]),
     )
+    const users = new Map<string, number>()
+    for (const client of unwrapArray(clientResult, ['clients'])) {
+      const path = String(client.tuner_path ?? '')
+      users.set(path, (users.get(path) ?? 0) + 1)
+    }
     rows.value = unwrapArray(drivers, ['bondrivers']).map((row) => ({
       ...row,
       ...(runtimeByPath.get(String(row.dll_path ?? '')) ?? {}),
+      // 実行時の情報で上書きされないよう、登録内容の id を保つ。
+      id: row.id,
+      users: users.get(String(row.dll_path ?? '')) ?? 0,
     }))
     ranking.value = unwrapArray(rankingResult, ['items', 'ranking', 'data'])
     error.value = ''
@@ -71,55 +53,38 @@ async function load() {
     error.value = e instanceof Error ? e.message : String(e)
   }
 }
-function reset() {
-  editing.value = null
-  Object.assign(form, {
-    dll_path: '',
-    driver_name: '',
-    group_name: '',
-    max_instances: 1,
-    stream_format: 'ts',
-    disable_b25: false,
-    auto_scan_enabled: false,
-    scan_interval_hours: 24,
-    scan_priority: 0,
-    passive_scan_enabled: false,
-  })
+function toggle(id: unknown) {
+  open.value = open.value === Number(id) ? null : Number(id)
 }
-function openNew() {
-  reset()
-  formOpen.value = true
-}
-function closeForm() {
-  reset()
-  formOpen.value = false
-}
-function edit(row: JsonRecord) {
-  formOpen.value = true
-  editing.value = Number(row.id)
-  for (const key of Object.keys(form))
-    if (row[key] != null) (form as Record<string, unknown>)[key] = row[key]
-}
-async function save() {
-  try {
-    await api(editing.value ? `/bondriver/${editing.value}` : '/bondriver', {
-      method: 'POST',
-      body: JSON.stringify(form),
-    })
-    closeForm()
-    await load()
-  } catch (e) {
-    error.value = e instanceof Error ? e.message : String(e)
-  }
-}
-async function remove(id: unknown) {
-  if (!confirm('BonDriverを削除しますか？')) return
-  await api(`/bondriver/${id}`, { method: 'DELETE' })
+async function done() {
+  open.value = null
   await load()
 }
-async function scan(id: unknown) {
-  await api(`/bondriver/${id}/scan`, { method: 'POST' })
-  alert('スキャンを予約しました')
+function title(row: JsonRecord): string {
+  return shortDriverPath(String(row.driver_name || row.dll_path || '—'))
+}
+function kind(row: JsonRecord): string {
+  if (isBondPath(String(row.dll_path ?? ''))) return '8K 合成'
+  return row.stream_format === 'mmttlv' ? '4K' : 'TS'
+}
+function stopping(row: JsonRecord): number {
+  return Number(row.stopping_readers ?? (row.state === 'Stopping' ? 1 : 0))
+}
+/** 利用できない・占有されている理由は必ず出す。 */
+function statuses(row: JsonRecord): { text: string; tone: string }[] {
+  const list: { text: string; tone: string }[] = []
+  if (row.startup_state === 'starting')
+    list.push({ text: `開始中（${Number(row.startup_elapsed_seconds ?? 0)}秒）`, tone: 'badge-scanning' })
+  if (stopping(row) > 0) list.push({ text: `停止待ち（${stopping(row)}件）`, tone: 'badge-breaker-open' })
+  if (row.is_scanning) list.push({ text: 'スキャン中', tone: 'badge-scanning' })
+  if (row.breaker_state === 'open')
+    list.push({
+      text: `オープン失敗中${row.breaker_retry_in_secs ? `（あと${row.breaker_retry_in_secs}秒）` : ''}`,
+      tone: 'badge-breaker-open',
+    })
+  else if (row.breaker_state === 'half_open') list.push({ text: '復旧確認中', tone: 'badge-degraded' })
+  else if (row.breaker_state === 'degraded') list.push({ text: '動作が遅い', tone: 'badge-degraded' })
+  return list
 }
 function rankedDriver(item: JsonRecord): JsonRecord {
   const value = item.driver
@@ -134,11 +99,45 @@ onMounted(load)
         <h2>BonDriver</h2>
         <p>チューナードライバーの登録・編集・スキャン</p>
       </div>
-      <button class="button secondary" @click="openNew">新規登録</button>
+      <div class="actions">
+        <button class="button" @click="open = 'new'">＋ 追加</button>
+        <button class="button secondary" @click="open = 'new-bond'">＋ BS8K合成</button>
+      </div>
     </div>
     <p v-if="error" class="notice error" v-text="error" />
-    <section class="quality-panel">
-      <h3>品質ランキング</h3>
+    <ul class="driver-list">
+      <li v-if="open === 'new' || open === 'new-bond'" class="driver-item open">
+        <div class="driver-line">
+          <div class="driver-name"><strong>{{ open === 'new' ? '新しい BonDriver' : '新しい BS8K 合成' }}</strong></div>
+          <button class="button small secondary driver-toggle" @click="open = null">閉じる</button>
+        </div>
+        <BonDriverEditor :key="open" :driver="null" :bonded="open === 'new-bond'" @saved="done" />
+      </li>
+      <li v-for="row in rows" :key="String(row.id)" class="driver-item" :class="{ open: open === Number(row.id) }">
+        <div class="driver-line">
+          <div class="driver-name">
+            <strong>{{ title(row) }}</strong>
+            <small :title="String(row.dll_path ?? '')">{{ shortDriverPath(String(row.dll_path ?? '')) }}</small>
+          </div>
+          <span class="badge driver-kind">{{ kind(row) }}</span>
+          <span class="driver-count">同時 {{ row.max_instances ?? 1 }}</span>
+          <div class="driver-state">
+            <span v-for="status in statuses(row)" :key="status.text" class="badge" :class="status.tone">{{ status.text }}</span>
+            <span v-if="Number(row.users) > 0" class="driver-busy">使用中 {{ row.users }}</span>
+            <span v-else-if="!statuses(row).length" class="driver-idle">● 待機中</span>
+          </div>
+          <button
+            class="button small secondary driver-toggle"
+            :aria-expanded="open === Number(row.id)"
+            @click="toggle(row.id)"
+          >{{ open === Number(row.id) ? '閉じる' : '編集' }}</button>
+        </div>
+        <BonDriverEditor v-if="open === Number(row.id)" :driver="row" :bonded="false" @saved="done" @deleted="done" />
+      </li>
+    </ul>
+    <p v-if="!rows.length && !error" class="empty-state">BonDriver はまだ登録されていません</p>
+    <details class="quality-panel">
+      <summary>品質ランキング</summary>
       <ColumnPicker
         :columns="rankingColumns"
         :visible-keys="rankingVisibleKeys"
@@ -184,145 +183,6 @@ onMounted(load)
         </table>
         <p v-else class="empty-state">品質データはまだありません</p>
       </div>
-    </section>
-    <div :class="{ split: formOpen }">
-      <div class="table-region">
-        <ColumnPicker
-          :columns="listColumns"
-          :visible-keys="listVisibleKeys"
-          @set="listSetColumn"
-          @reset="listResetColumns"
-        />
-        <table class="data-table compact">
-          <thead>
-            <tr>
-              <th v-if="listIsVisible('name')">名前</th>
-              <th v-if="listIsVisible('group')">グループ</th>
-              <th v-if="listIsVisible('max_instances')">最大数</th>
-              <th v-if="listIsVisible('stream_format')">形式</th>
-              <th v-if="listIsVisible('state')">状態</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="row in rows" :key="String(row.id)">
-              <td
-                v-if="listIsVisible('name')"
-                data-label="名前"
-                :title="String(row.dll_path ?? '')"
-                v-text="shortDriverPath(String(row.driver_name ?? row.dll_path ?? '—'))"
-              />
-              <td
-                v-if="listIsVisible('group')"
-                data-label="グループ"
-                v-text="String(row.group_name ?? '—')"
-              />
-              <td
-                v-if="listIsVisible('max_instances')"
-                data-label="最大数"
-                v-text="String(row.max_instances ?? 1)"
-              />
-              <td v-if="listIsVisible('stream_format')" data-label="形式">
-                <span v-if="row.stream_format === 'mmttlv'" class="badge">MMT/TLV</span>
-                <span v-else>TS</span>
-                <span v-if="row.disable_b25" class="badge muted">B25無効</span>
-              </td>
-              <!-- スキャンは視聴と同じくチューナー枠を1つ占有する。
-                   占有されている理由が分からないと、視聴できない原因を
-                   利用者が追えないため状態として出す。 -->
-              <td v-if="listIsVisible('state')" data-label="状態">
-                <span v-if="row.startup_state === 'starting'" class="badge badge-scanning">
-                  開始中（{{ Number(row.startup_elapsed_seconds ?? 0) }}秒）
-                </span>
-                <span
-                  v-if="Number(row.stopping_readers ?? (row.state === 'Stopping' ? 1 : 0)) > 0"
-                  class="badge badge-breaker-open"
-                  title="BonDriverの停止処理が終わるまで、この受信機は利用できません"
-                >
-                  停止待ち（{{ Number(row.stopping_readers ?? 1) }}件）
-                </span>
-                <span v-if="row.is_scanning" class="badge badge-scanning">スキャン中</span>
-                <!-- 「開けない」と「遅い」は別の障害。どちらも視聴できない
-                     理由になり得るので、いつ再試行されるかまで出す。 -->
-                <span
-                  v-if="row.breaker_state === 'open'"
-                  class="badge badge-breaker-open"
-                  :title="`連続したオープン失敗のため一時的に使用を停止しています`"
-                >オープン失敗中<template v-if="row.breaker_retry_in_secs">（あと{{ row.breaker_retry_in_secs }}秒）</template></span>
-                <span
-                  v-else-if="row.breaker_state === 'half_open'"
-                  class="badge badge-degraded"
-                  title="復旧したか確かめるため、1件だけ試しています"
-                >復旧確認中</span>
-                <span
-                  v-else-if="row.breaker_state === 'degraded'"
-                  class="badge badge-degraded"
-                  title="オープンには成功しますが、毎回時間がかかりすぎています"
-                >動作が遅い</span>
-                <span
-                  v-if="row.startup_state !== 'starting' && Number(row.stopping_readers ?? (row.state === 'Stopping' ? 1 : 0)) <= 0 && !row.is_scanning && (!row.breaker_state || row.breaker_state === 'healthy')"
-                >—</span>
-              </td>
-              <td data-label="操作">
-                <div class="actions">
-                  <button class="button small secondary" @click="edit(row)">編集</button
-                  ><button class="button small secondary" @click="scan(row.id)">スキャン</button
-                  ><button class="button small danger" @click="remove(row.id)">削除</button>
-                </div>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-      <form v-if="formOpen" class="panel" @submit.prevent="save">
-        <h3 v-text="editing ? 'BonDriver編集' : 'BonDriver登録'" />
-        <label class="field"><span>DLLパス</span><input v-model="form.dll_path" required /></label
-        ><label class="field"><span>表示名</span><input v-model="form.driver_name" /></label
-        ><label class="field"><span>グループ名</span><input v-model="form.group_name" /></label
-        ><label class="field"
-          ><span>最大インスタンス</span
-          ><input v-model.number="form.max_instances" type="number" min="1" /></label
-        ><label class="field"
-          ><span>ストリーム形式</span
-          ><select v-model="form.stream_format">
-            <option value="ts">MPEG-2 TS（通常）</option>
-            <option value="mmttlv">MMT/TLV（4K・8K）</option>
-          </select></label
-        >
-        <p class="hint">
-          MMT/TLV を選ぶと、TLV に対応したクライアントにはそのまま配信し、TS を求めるクライアントと
-          プレビューには映像と音声を TS に詰め直して配ります（再符号化はしません）。
-        </p>
-        <label class="check"
-          ><input
-            v-model="form.disable_b25"
-            type="checkbox"
-          />B25（スクランブル解除）を使わない</label
-        >
-        <p class="hint">
-          既に復号済みのソース向け。MMT/TLV と 4K のチャンネルは指定がなくても
-          自動で無効になります。
-        </p>
-        <label class="check"
-          ><input v-model="form.auto_scan_enabled" type="checkbox" />自動スキャン</label
-        ><label class="field"
-          ><span>スキャン間隔（時間）</span
-          ><input
-            v-model.number="form.scan_interval_hours"
-            type="number"
-            min="1"
-            max="720" /></label
-        ><label class="field"
-          ><span>スキャン優先度</span
-          ><input v-model.number="form.scan_priority" type="number" min="0" max="100" /></label
-        ><label class="check"
-          ><input v-model="form.passive_scan_enabled" type="checkbox" />パッシブスキャン</label
-        ><div class="actions">
-          <button class="button" type="submit">保存</button>
-          <button class="button secondary" type="button" @click="closeForm">閉じる</button>
-        </div>
-      </form>
-    </div>
-    <PhysicalTunerEpgSettings v-if="editing" :tuner-id="editing" :tuner-name="String(form.driver_name || form.dll_path)" />
+    </details>
   </section>
 </template>

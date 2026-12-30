@@ -531,10 +531,16 @@ static int decoder_handle_gl( arib_decoder_t *decoder, int c )
     {
         handle = *decoder->handle_gl_single;
     }
-    decoder->handle_gl_single = NULL;
+    const int single = decoder->handle_gl_single != NULL;
+    const int result = handle( decoder, c - 0x21 );
 
+    /* A single shift (SS2/SS3) invokes one *character*. For a two-byte set
+     * keep it until the second byte has been consumed, or that byte goes to
+     * the locking set and every kanji after it is shifted by one byte. */
+    if( !single || decoder->kanji_ku < 0 )
+        decoder->handle_gl_single = NULL;
 
-    return handle( decoder, c - 0x21 );
+    return result;
 }
 
 static int decoder_handle_gr( arib_decoder_t *decoder, int c )

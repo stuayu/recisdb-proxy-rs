@@ -255,7 +255,7 @@ for (const vp of [
     if (m.cellCount > 1200) failures.push(`${tag}: セル数が多すぎる ${m.cellCount}`)
     if (!m.nowLine) failures.push(`${tag}: 現在時刻ラインなし`)
     if (m.onAir === 0) failures.push(`${tag}: 放送中セルなし`)
-    if (m.bandTabs !== 4) failures.push(`${tag}: バンドタブ ${m.bandTabs}`)
+    if (m.bandTabs !== 5) failures.push(`${tag}: バンドタブ ${m.bandTabs}`)
     if (m.toolbarNowButton !== 1) failures.push(`${tag}: ツールバーの「現在時刻へ」ボタン ${m.toolbarNowButton}`)
     // 局数 (狭幅は 9 局を出さない) + 時間幅 + サブCH の切替ボタン
     const wantDensity = (vp.width <= 700 ? 5 : 6) + 1

@@ -15,6 +15,8 @@ import { broadcastDateInput } from '../composables/useGuideDate'
 import { calculateGuideProgramWindow } from '../composables/useGuideProgramWindow'
 import { guideChannelNumber, guideServiceGroupKey, isPlaceholderProgramName, isRealGuideService, mainGuideServices, matchesGuideRegion } from '../composables/useGuideServices'
 import PreviewPlayer from './PreviewPlayer.vue'
+import AribText from './AribText.vue'
+import { aribPlainText } from '../composables/aribText'
 
 const GRID_START_HOUR = 6
 const GRID_HOURS = 24
@@ -73,7 +75,7 @@ const GENRE_COLORS: Record<number, string> = {
   6: 'brown', 7: 'yellow', 8: 'blue', 9: 'ochre', 10: 'teal', 11: 'white',
   14: 'white', 15: 'white',
 }
-type BandCategory = '地上' | 'BS' | 'CS' | 'その他'
+type BandCategory = '地上' | 'BS' | 'CS' | 'BS4K' | 'その他'
 type Service = {
   key: string
   nid: number
@@ -125,10 +127,13 @@ const BAND_ORDER: Record<BandCategory, number> = {
   地上: 0,
   BS: 1,
   CS: 2,
-  その他: 3,
+  BS4K: 3,
+  その他: 4,
 }
 
 function bandCategory(value: unknown, nid: number): BandCategory {
+  // 高度BS (BS4K・BS8K)。band_type より先に NID で決める。
+  if (nid === 0x000b || nid === 0x000c) return 'BS4K'
   if (value !== null && value !== undefined && Number.isFinite(Number(value))) {
     if (Number(value) === 0 || Number(value) === 5) return '地上'
     if (Number(value) === 1 || Number(value) === 3) return 'BS'
@@ -326,7 +331,7 @@ const gridBounds = computed(() => {
   return { since, until: since + TOTAL_MINUTES * 60 }
 })
 const isToday = computed(() => selectedDate.value === broadcastDateInput(now.value, GRID_START_HOUR))
-const BAND_TABS = ['地上', 'BS', 'CS', 'すべて'] as const
+const BAND_TABS = ['地上', 'BS', 'CS', 'BS4K', 'すべて'] as const
 const WEEKDAYS = ['日', '月', '火', '水', '木', '金', '土']
 
 const dateLabel = computed(() => {
@@ -1452,7 +1457,7 @@ onUnmounted(() => {
                 'guide-cell-onair': isOnAir(item.program),
                 'guide-cell-selected': selected?.programId === item.program.key,
               }"
-              :aria-label="item.program.name || '番組名なし'"
+              :aria-label="aribPlainText(item.program.name) || '番組名なし'"
               :aria-current="isOnAir(item.program) ? 'true' : undefined"
               :style="item.style"
               @mouseenter="onProgramEnter($event, entry.index, item.program)"
@@ -1464,14 +1469,12 @@ onUnmounted(() => {
                 <span class="guide-cell-head">
                   <span class="guide-cell-time" v-text="fmtMinute(item.program.start_at)" /><strong
                     v-if="item.program.name"
-                    v-text="item.program.name"
-                  /><span v-else class="guide-untitled">番組名なし</span>
+                  ><AribText :text="item.program.name" /></strong><span v-else class="guide-untitled">番組名なし</span>
                 </span>
                 <span
                 v-if="item.program.description"
                 class="guide-cell-description"
-                v-text="item.program.description"
-              /></div>
+              ><AribText :text="item.program.description" /></span></div>
             </button>
           </div>
         </div>
@@ -1489,15 +1492,15 @@ onUnmounted(() => {
         @mouseleave="schedulePopupHide"
       >
         <span class="guide-detail-pane-kicker">番組情報</span>
-        <h2 v-text="popupProgram.name || '番組情報'" />
+        <h2><AribText :text="popupProgram.name || '番組情報'" /></h2>
         <p class="guide-detail-time">
           <span v-text="fmtTime(popupProgram.start_at)" />〜<span v-text="fmtTime(popupProgram.start_at + popupProgram.duration_secs)" />
         </p>
         <p class="guide-detail-genre">ジャンル: <span class="genre-badge" v-text="genreLabel(popupProgram.genre)" /></p>
         <div class="guide-detail-pane-copy">
           <p v-if="!popupProgram.loaded" class="muted">説明を読み込み中…</p>
-          <p v-if="popupProgram.description" class="preserve-lines" v-text="popupProgram.description" />
-          <p v-if="popupProgram.extended" class="preserve-lines guide-detail-extended" v-text="popupProgram.extended" />
+          <p v-if="popupProgram.description" class="preserve-lines"><AribText :text="popupProgram.description" /></p>
+          <p v-if="popupProgram.extended" class="preserve-lines guide-detail-extended"><AribText :text="popupProgram.extended" /></p>
           <p v-if="popupProgram.loaded && !popupProgram.description && !popupProgram.extended" class="muted">説明なし</p>
         </div>
         <div class="guide-actionbar">
@@ -1514,7 +1517,7 @@ onUnmounted(() => {
         aria-modal="true"
         aria-labelledby="guide-detail-title"
       >
-        <h2 id="guide-detail-title" v-text="detail.name || '番組情報'" />
+        <h2 id="guide-detail-title"><AribText :text="detail.name || '番組情報'" /></h2>
         <p class="guide-detail-time">
           <span v-text="fmtTime(detail.start_at)" />〜<span
             v-text="fmtTime(detail.start_at + detail.duration_secs)"
@@ -1528,12 +1531,10 @@ onUnmounted(() => {
             v-text="genreLabel(detail.genre)"
           />
         </p>
-        <p v-if="detail.description" class="preserve-lines" v-text="detail.description" />
+        <p v-if="detail.description" class="preserve-lines"><AribText :text="detail.description" /></p>
         <p
           v-if="detail.extended"
-          class="preserve-lines guide-detail-extended"
-          v-text="detail.extended"
-        />
+          class="preserve-lines guide-detail-extended"><AribText :text="detail.extended" /></p>
         <div class="actions">
           <button class="button" @click="openPreview(detail)">▶ プレビュー</button
           ><button class="button secondary" @click="closeDetail">閉じる</button>
@@ -1552,7 +1553,7 @@ onUnmounted(() => {
             <h2 id="guide-preview-player-title">ブラウザプレビュー</h2>
             <p
               class="muted"
-              v-text="`${previewProgram.name || '番組名なし'}（SID ${previewProgram.sid}）`"
+              v-text="`${aribPlainText(previewProgram.name) || '番組名なし'}（SID ${previewProgram.sid}）`"
             />
           </div>
           <button class="button secondary" @click="closePreview">閉じる</button>

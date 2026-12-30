@@ -22,11 +22,7 @@ const props = defineProps<{ sessionId: string | number }>()
 const data = ref<JsonRecord>({})
 const quality = ref<JsonRecord>({})
 const error = ref('')
-const container = ref<HTMLElement | null>(null)
-const chartWidth = ref(320)
-const chartHeight = computed(() => (chartWidth.value < 360 ? 84 : 110))
 let timer = 0
-let observer: ResizeObserver | null = null
 
 async function load() {
   try {
@@ -67,22 +63,15 @@ watch(() => props.sessionId, start)
 
 onMounted(() => {
   start()
-  if ('ResizeObserver' in window && container.value) {
-    observer = new ResizeObserver(([entry]) => {
-      chartWidth.value = Math.max(100, Math.floor(entry.contentRect.width))
-    })
-    observer.observe(container.value)
-  }
 })
 
 onUnmounted(() => {
   window.clearInterval(timer)
-  observer?.disconnect()
 })
 </script>
 
 <template>
-  <section ref="container" class="metrics-panel">
+  <section class="metrics-panel">
     <div class="view-heading">
       <div>
         <h3>リアルタイムメトリクス</h3>
@@ -97,8 +86,7 @@ onUnmounted(() => {
           :source="data.bitrate"
           unit="Mbps"
           label="ビットレート推移"
-          :width="chartWidth"
-          :height="chartHeight"
+          :height="130"
         />
       </article>
       <article>
@@ -107,8 +95,7 @@ onUnmounted(() => {
           :source="data.signal_level"
           unit="dB"
           label="信号レベル推移"
-          :width="chartWidth"
-          :height="chartHeight"
+          :height="130"
         />
       </article>
       <article>
@@ -117,8 +104,7 @@ onUnmounted(() => {
           :source="data.packet_loss"
           unit="packets"
           label="パケット損失推移"
-          :width="chartWidth"
-          :height="chartHeight"
+          :height="130"
         />
       </article>
     </div>

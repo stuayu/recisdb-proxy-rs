@@ -1,11 +1,11 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { formatMetric, metricRange } from '../composables/metricFormat'
 
 const props = defineProps<{
   source: unknown
   unit: string
   label: string
-  width: number
   height: number
 }>()
 
@@ -26,17 +26,33 @@ function rawValues(source: unknown): { value: number; ts: number | null }[] {
 
 const padding = 6
 
+/** 枠の実寸で描く。固定幅の viewBox だと中央に小さく縮んで表示される。 */
+const svg = ref<SVGSVGElement | null>(null)
+const width = ref(320)
+let observer: ResizeObserver | null = null
+onMounted(() => {
+  if (!('ResizeObserver' in window) || !svg.value) return
+  observer = new ResizeObserver(([entry]) => {
+    width.value = Math.max(100, Math.floor(entry.contentRect.width))
+  })
+  observer.observe(svg.value)
+})
+onUnmounted(() => observer?.disconnect())
+
+const range = computed<[number, number]>(() => {
+  const values = rawValues(props.source).map((item) => item.value)
+  return values.length ? metricRange(values, props.unit) : [0, 1]
+})
+
 const samples = computed<Sample[]>(() => {
   const items = rawValues(props.source)
   if (!items.length) return []
-  const width = Math.max(100, props.width)
   const height = props.height
-  const min = Math.min(...items.map((item) => item.value))
-  const max = Math.max(...items.map((item) => item.value))
-  const range = max - min || 1
+  const [min, max] = range.value
+  const span = max - min || 1
   return items.map((item, index) => {
-    const x = padding + (index / Math.max(1, items.length - 1)) * (width - padding * 2)
-    const y = height - padding - ((item.value - min) / range) * (height - padding * 2)
+    const x = padding + (index / Math.max(1, items.length - 1)) * (width.value - padding * 2)
+    const y = height - padding - ((item.value - min) / span) * (height - padding * 2)
     return { x, y, value: item.value, ts: item.ts }
   })
 })
@@ -44,9 +60,8 @@ const samples = computed<Sample[]>(() => {
 const points = computed(() =>
   samples.value.map((sample) => `${sample.x.toFixed(1)},${sample.y.toFixed(1)}`).join(' '),
 )
-const viewBox = computed(() => `0 0 ${Math.max(100, props.width)} ${props.height}`)
+const viewBox = computed(() => `0 0 ${width.value} ${props.height}`)
 
-const svg = ref<SVGSVGElement | null>(null)
 const hoverIndex = ref<number | null>(null)
 const hovered = computed(() =>
   hoverIndex.value == null ? null : (samples.value[hoverIndex.value] ?? null),
@@ -56,8 +71,7 @@ function nearestIndex(clientX: number): number | null {
   if (!svg.value || !samples.value.length) return null
   const rect = svg.value.getBoundingClientRect()
   if (!rect.width) return null
-  const viewWidth = Math.max(100, props.width)
-  const localX = ((clientX - rect.left) / rect.width) * viewWidth
+  const localX = ((clientX - rect.left) / rect.width) * width.value
   let closest = 0
   let closestDist = Infinity
   samples.value.forEach((sample, index) => {
@@ -90,23 +104,23 @@ function formatTime(ts: number | null): string {
 const hoverLabel = computed(() => {
   const sample = hovered.value
   if (!sample) return ''
-  const value = Number.isInteger(sample.value) ? String(sample.value) : sample.value.toFixed(2)
+  const value = formatMetric(sample.value, props.unit)
   const time = formatTime(sample.ts)
-  return time ? `${time}  ${value} ${props.unit}` : `${value} ${props.unit}`
+  return time ? `${time}  ${value}` : value
 })
-
-// Flip the tooltip box so it never spills past the chart edges.
-const tooltipAnchor = computed(() =>
-  (hovered.value?.x ?? 0) > Math.max(100, props.width) / 2 ? 'end' : 'start',
-)
-const tooltipY = computed(() => {
-  const y = hovered.value?.y ?? 0
-  return y > 24 ? y - 10 : y + 22
+/** 端でははみ出さないよう、左右の寄せ方を変える。 */
+const tooltipStyle = computed(() => {
+  const x = hovered.value?.x ?? 0
+  return x > width.value / 2
+    ? { right: `${width.value - x + 6}px` }
+    : { left: `${x + 6}px` }
 })
-const tooltipBoxWidth = computed(() => Math.max(64, hoverLabel.value.length * 6.2 + 14))
 </script>
 
 <template>
+  <div class="metric-chart">
+  <div class="metric-scale"><span>{{ samples.length ? formatMetric(range[1], unit) : 'データなし' }}</span></div>
+  <div class="metric-plot">
   <svg
     ref="svg"
     :viewBox="viewBox"
@@ -121,28 +135,17 @@ const tooltipBoxWidth = computed(() => Math.max(64, hoverLabel.value.length * 6.
     @touchcancel="onLeave"
   >
     <polyline :points="points" />
+    <line class="axis-line" x1="0" :x2="width" :y1="height - padding" :y2="height - padding" />
+    <line class="axis-line" x1="0" :x2="width" :y1="padding" :y2="padding" />
     <g v-if="hovered">
       <line :x1="hovered.x" :x2="hovered.x" y1="0" :y2="height" class="hover-line" />
-      <g :transform="`translate(${hovered.x}, ${tooltipY})`">
-        <rect
-          :x="tooltipAnchor === 'end' ? -tooltipBoxWidth : 0"
-          y="-13"
-          :width="tooltipBoxWidth"
-          height="17"
-          rx="3"
-          class="hover-box"
-        />
-        <text
-          :x="tooltipAnchor === 'end' ? -6 : 6"
-          y="-1"
-          :text-anchor="tooltipAnchor"
-          class="hover-text"
-          v-text="hoverLabel"
-        />
-      </g>
-      <circle :cx="hovered.x" :cy="hovered.y" r="3.5" class="hover-dot" />
+      <circle :cx="hovered.x" :cy="hovered.y" r="4" class="hover-dot" />
     </g>
   </svg>
+  <div v-if="hovered" class="metric-tooltip" :style="tooltipStyle" v-text="hoverLabel" />
+  </div>
+  <div class="metric-scale"><span>{{ samples.length ? formatMetric(range[0], unit) : '' }}</span></div>
+  </div>
 </template>
 
 <style scoped>
@@ -177,16 +180,42 @@ const tooltipBoxWidth = computed(() => Math.max(64, hoverLabel.value.length * 6.
   vector-effect: non-scaling-stroke;
 }
 
-.hover-box {
-  fill: var(--surface);
+.metric-chart {
+  margin-top: 8px;
+}
+
+.metric-plot {
+  position: relative;
+}
+
+.metric-plot .sparkline {
+  margin-top: 0;
+}
+
+.metric-scale {
+  min-height: 1.3em;
+  color: var(--muted);
+  font-size: 0.8rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.axis-line {
   stroke: var(--border);
   stroke-width: 1;
   vector-effect: non-scaling-stroke;
 }
 
-.hover-text {
-  fill: var(--text);
-  font-size: 9px;
+.metric-tooltip {
+  position: absolute;
+  top: 8px;
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 0.9rem;
   font-weight: 600;
+  white-space: pre;
+  pointer-events: none;
 }
 </style>

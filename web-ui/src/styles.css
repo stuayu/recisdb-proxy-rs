@@ -2626,3 +2626,86 @@ fieldset:has(> .epg-preset-table-region) {
     gap: 6px;
   }
 }
+
+/* ARIB の追加記号 (新・再・字・4K など)。文字の字形に頼らず小さな札で描く。 */
+.arib-badge {
+  display: inline-block;
+  margin: 0 1px;
+  padding: 0 0.25em;
+  border: 1px solid currentcolor;
+  border-radius: 3px;
+  font-size: 0.82em;
+  font-weight: 700;
+  line-height: 1.25;
+  vertical-align: 0.05em;
+  white-space: nowrap;
+}
+
+/* BonDriver: 一覧の行をその場で開いて編集する。 */
+.driver-list { display: grid; gap: 8px; margin: 0 0 12px; padding: 0; list-style: none; }
+.driver-item { border: 1px solid var(--border); border-radius: 10px; background: var(--surface); }
+.driver-item.open { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.driver-line { display: grid; grid-template-columns: minmax(0, 1fr) 90px 80px 170px auto; gap: 12px; align-items: center; padding: 10px 14px; }
+.driver-name { min-width: 0; grid-column: 1; }
+.driver-name strong, .driver-name small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.driver-name small { color: var(--muted); }
+.driver-kind { justify-self: start; }
+.driver-state { display: flex; flex-wrap: wrap; gap: 4px; }
+.driver-busy { color: var(--accent); font-weight: 700; }
+.driver-idle { color: var(--success); }
+.driver-toggle { grid-column: -2; }
+.driver-editor { display: grid; gap: 10px; padding: 12px 14px 14px; border-top: 1px solid var(--border); }
+.driver-editor form { display: grid; gap: 10px; }
+.driver-editor .field { min-width: 0; margin: 0; }
+.driver-editor input:not([type='checkbox']), .driver-editor textarea { width: 100%; box-sizing: border-box; }
+.driver-editor textarea {
+  resize: none; overflow: hidden; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--surface); color: var(--text); font: inherit; line-height: 1.45; overflow-wrap: anywhere;
+}
+.driver-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; }
+.driver-section > summary { cursor: pointer; font-weight: 700; padding: 8px 0; }
+.driver-section > summary span { margin-left: 10px; font-weight: 400; }
+.driver-section[open] > :not(summary) { margin-bottom: 8px; }
+.driver-carrier { display: grid; grid-template-columns: 90px 110px minmax(0, 1fr); gap: 10px; align-items: end; }
+.driver-carrier strong { padding-bottom: 10px; }
+.driver-space { max-width: 160px; }
+.driver-format { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; font-weight: 700; }
+.driver-segment { display: inline-flex; overflow: hidden; border: 1px solid var(--border); border-radius: 8px; }
+.driver-segment button { min-height: 40px; padding: 0 18px; border: 0; background: var(--surface); color: var(--text); font: inherit; cursor: pointer; }
+.driver-segment button[aria-pressed='true'] { background: var(--accent); color: #fff; }
+.driver-buttons { display: flex; justify-content: space-between; gap: 8px; border-top: 1px solid var(--border); padding-top: 12px; }
+.quality-panel > summary { cursor: pointer; font-weight: 700; }
+
+@media (max-width: 700px) {
+  .driver-line { grid-template-columns: minmax(0, 1fr) auto; gap: 4px 10px; padding: 10px 12px; }
+  .driver-kind, .driver-state { grid-column: 1; }
+  .driver-count { display: none; }
+  .driver-toggle { grid-column: 2; grid-row: 1; }
+  .view-heading:has(+ .driver-list) p, .view-heading:has(~ .driver-list) p { display: none; }
+  .driver-carrier { grid-template-columns: minmax(0, 1fr) auto; gap: 4px 10px; }
+  .driver-carrier strong { align-self: center; padding: 0; }
+  .driver-carrier .driver-carrier-channel { display: flex; align-items: center; gap: 8px; }
+  .driver-carrier .driver-carrier-channel input { width: 72px; }
+  .driver-carrier-path { grid-column: 1 / -1; }
+}
+
+/* スマホのヘッダーは 1 段の細い帯にする。版数と副題は出さない。
+   接続中は丸だけ (文字は読み上げに残す)。異常時は文字も出す。 */
+@media (max-width: 700px) {
+  .topbar { min-height: 44px; padding: 2px 10px; }
+  .topbar > div:first-child { display: flex; flex-wrap: wrap; align-items: center; gap: 0 8px; }
+  .topbar h1 { font-size: 0.98rem; }
+  .topbar .app-version { display: none; }
+  .topbar p.connection-status { margin: 0 !important; }
+  .connection-status.connected .connection-text {
+    position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap;
+  }
+  .topbar .icon-button { width: 38px; min-width: 38px; height: 38px; min-height: 38px; }
+  .layout { min-height: calc(100vh - 51px); }
+}
+
+/* システム負荷のグラフは 2 列にして大きく見せる。 */
+@media (min-width: 701px) {
+  .system-metrics-panel .metric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+.metric-grid article { min-width: 0; }

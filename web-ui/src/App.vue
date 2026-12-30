@@ -364,17 +364,19 @@ onUnmounted(() => {
           />
         </h1>
         <p>TVプロキシサーバー 管理コンソール</p>
-        <p
-          class="connection-status"
-          :class="connection"
-          v-text="
-            connection === 'connected'
-              ? '● サーバー接続中'
-              : connection === 'error'
-                ? '● 接続を確認できません'
-                : '● 接続確認中'
-          "
-        />
+        <p class="connection-status" :class="connection" role="status">
+          <span aria-hidden="true">●</span>
+          <span
+            class="connection-text"
+            v-text="
+              connection === 'connected'
+                ? ' サーバー接続中'
+                : connection === 'error'
+                  ? ' 接続を確認できません'
+                  : ' 接続確認中'
+            "
+          />
+        </p>
       </div>
       <div v-if="visibleStableUpdate || visiblePrereleaseUpdate" class="update-notices">
         <div v-if="visibleStableUpdate" class="update-notice">
