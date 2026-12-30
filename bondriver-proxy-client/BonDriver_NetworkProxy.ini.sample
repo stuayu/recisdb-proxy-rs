@@ -13,6 +13,7 @@
 ;   BONDRIVER_PROXY_CA_CERT    → TLSCACert
 ;   BONDRIVER_PROXY_SERVICE_FILTER → ServiceFilter
 ;   BONDRIVER_PROXY_STREAM_CLASS → StreamClass
+;   BONDRIVER_PROXY_RAW_TLV    → RawTlv
 ;   BONDRIVER_LOG_LEVEL        → LogLevel
 
 ; =====================================================
@@ -85,6 +86,16 @@ ServiceFilter = all
 ;   preview (2) — ブラウザプレビュー等。視聴同様に許容するが再同期を行う。
 ; 数値 (0/1/2) でも指定可能です。
 StreamClass = view
+
+; =====================================================
+; 生 MMT/TLV (BS4K/8K)
+; =====================================================
+; 1 にすると、4K の選局で TS に変換せず生の MMT/TLV を受け取ります (既定: 0)。
+; EDCB の .mmts 録画 (TLV をそのまま扱う版) 向けです。TS しか扱えない
+; TVTest などでは 0 のままにしてください。
+; サーバーが対応していないとき、または TLV を出さない選局では TS のままです。
+; 環境変数: BONDRIVER_PROXY_RAW_TLV
+; RawTlv = 0
 
 ; =====================================================
 ; TLS設定 (tls フィーチャーが有効な場合のみ)

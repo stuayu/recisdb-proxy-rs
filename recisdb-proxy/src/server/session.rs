@@ -10,10 +10,11 @@ use tokio::io::AsyncReadExt;
 use tokio::net::tcp::OwnedReadHalf;
 use tokio::sync::{broadcast, mpsc};
 
+use recisdb_protocol::tlv_align::TlvPacketizer;
 use recisdb_protocol::{
     broadcast_region::classify_nid, decode_client_message, decode_header, encode_server_message,
-    BandType, ClientChannelInfo, ClientMessage, ErrorCode, ServerMessage, StreamClass, HEADER_SIZE,
-    PROTOCOL_VERSION,
+    BandType, ClientChannelInfo, ClientMessage, ErrorCode, MessageType, ServerMessage, StreamClass,
+    CAP_RAW_TLV, HEADER_SIZE, MAX_TS_CHUNK_SIZE, PROTOCOL_VERSION,
 };
 
 use crate::database::ChannelRecord;
@@ -267,6 +268,18 @@ pub struct Session {
     ts_quality_analyzer: TsPacketAnalyzer,
     /// Carry buffer for outgoing TS alignment (188-byte boundary).
     ts_send_carry: Vec<u8>,
+    /// Capability bits from `Hello` ([`CAP_RAW_TLV`]).
+    client_capabilities: u8,
+    /// Cuts the raw MMT/TLV of a TLV subscription into whole-packet
+    /// `TlvData` frames (so a dropped frame never splits a packet).
+    tlv_packetizer: TlvPacketizer,
+    /// Whether the last chunk sent was TLV, to re-label the session on the
+    /// dashboard only when the container changes.
+    sending_tlv: bool,
+    /// Claim ID of the subscription `tlv_packetizer`'s state belongs to. A new
+    /// subscription (channel switch, restore) restarts on a fresh boundary
+    /// instead of completing the old stream's partial packet with new bytes.
+    tlv_packetizer_claim: Option<u64>,
     /// Carry buffer for TS packet alignment (188-byte boundary).
     ts_quality_carry: Vec<u8>,
     /// Accumulated TS quality counters.
@@ -400,6 +413,10 @@ impl Session {
             shutdown_rx,
             ts_quality_analyzer: TsPacketAnalyzer::new(),
             ts_send_carry: Vec::with_capacity(188 * 8),
+            client_capabilities: 0,
+            tlv_packetizer: TlvPacketizer::new(),
+            sending_tlv: false,
+            tlv_packetizer_claim: None,
             ts_quality_carry: Vec::with_capacity(188 * 8),
             packets_dropped: 0,
             packets_scrambled: 0,
@@ -627,6 +644,13 @@ impl Session {
         self.tsreplace_passthrough_on_error = cfg.passthrough_on_error;
 
         if !cfg.enabled {
+            return Ok(());
+        }
+
+        // A raw MMT/TLV subscription goes to the client as is: the encoder
+        // chain only understands TS, and parking the TS branch behind it
+        // would starve the TLV stream.
+        if self.receiving_tlv() {
             return Ok(());
         }
 
@@ -858,10 +882,11 @@ impl Session {
         self.current_tuner = Some(old_tuner.clone());
         // If we were (or are still) streaming, re-subscribe so TS data flows again.
         if self.state == SessionState::Streaming && self.ts_receiver.is_none() {
-            self.ts_receiver = Some(old_tuner.subscribe_with_claim_class(
+            self.ts_receiver = Some(old_tuner.subscribe_for_client(
                 self.tuner_claim_priority,
                 self.tuner_claim_exclusive,
                 crate::tuner::shared::TunerUsage::from(self.stream_class),
+                self.wants_raw_tlv(),
             ));
             if let Some(sub) = self.ts_receiver.as_ref() {
                 self.session_registry
@@ -1276,6 +1301,11 @@ impl Session {
                         }
                     } => {
                         match ts_result {
+                            Some(Ok(data)) if self.receiving_tlv() => {
+                                if self.send_tlv_data(data).await? {
+                                    break;
+                                }
+                            }
                             Some(Ok(data)) => {
                                 if self.send_ts_data(data).await? {
                                     break;
@@ -1299,6 +1329,9 @@ impl Session {
                                 // Track it separately rather than folding it into
                                 // `packets_dropped` (see STREAMING_DESIGN.md §3.1).
                                 self.loss_broadcast_lag_chunks += count;
+                                // TLV: the partial packet before the gap must not be
+                                // glued to the bytes after it; resync on a boundary.
+                                self.tlv_packetizer.reset();
                                 // Recovery: clear the TS carry buffers so we don't
                                 // send partial/stale packets after the gap.  The
                                 // next received chunk will start a fresh alignment.
@@ -1500,8 +1533,10 @@ impl Session {
             ClientMessage::Hello {
                 version,
                 stream_class,
+                capabilities,
             } => {
-                self.handle_hello(version, stream_class).await?;
+                self.handle_hello(version, stream_class, capabilities)
+                    .await?;
             }
             ClientMessage::Ping => {
                 self.send_message(ServerMessage::Pong).await?;
@@ -1593,16 +1628,24 @@ impl Session {
         &mut self,
         version: u16,
         stream_class: StreamClass,
+        capabilities: u8,
     ) -> std::io::Result<()> {
         info!(
-            "[Session {}] Client hello, version {}, stream_class {:?}",
-            self.id, version, stream_class
+            "[Session {}] Client hello, version {}, stream_class {:?}, capabilities {:#04x}",
+            self.id, version, stream_class, capabilities
         );
 
         let success = version >= 1 && version <= PROTOCOL_VERSION;
+        // Only capabilities this server implements are accepted (and echoed).
+        let accepted = if success {
+            capabilities & CAP_RAW_TLV
+        } else {
+            0
+        };
         if success {
             self.state = SessionState::Ready;
             self.stream_class = stream_class;
+            self.client_capabilities = accepted;
             self.session_registry
                 .update_stream_class(self.id, self.stream_class)
                 .await;
@@ -1611,6 +1654,7 @@ impl Session {
         self.send_message(ServerMessage::HelloAck {
             version: PROTOCOL_VERSION,
             success,
+            capabilities: accepted,
         })
         .await
     }
@@ -1947,6 +1991,7 @@ impl Session {
             self.tuner_claim_exclusive,
             crate::tuner::shared::TunerUsage::from(self.stream_class),
             self.state == SessionState::Streaming,
+            self.client_capabilities & CAP_RAW_TLV != 0,
             "SetChannel:",
         )
         .await;
@@ -2500,6 +2545,7 @@ impl Session {
             self.tuner_claim_exclusive,
             crate::tuner::shared::TunerUsage::from(self.stream_class),
             self.state == SessionState::Streaming,
+            self.client_capabilities & CAP_RAW_TLV != 0,
             "SetChannelSpace:",
         )
         .await;
@@ -2667,10 +2713,11 @@ impl Session {
             self.tuner_pool.cancel_idle_close(&tuner.key).await;
 
             // Subscribe to the local tuner's broadcast channel.
-            let rx = tuner.subscribe_with_claim_class(
+            let rx = tuner.subscribe_for_client(
                 self.tuner_claim_priority,
                 self.tuner_claim_exclusive,
                 crate::tuner::shared::TunerUsage::from(self.stream_class),
+                self.wants_raw_tlv(),
             );
             self.ts_receiver = Some(rx);
             self.stream_source = Some(SessionStreamSource::Local);
@@ -3051,6 +3098,7 @@ impl Session {
             self.tuner_claim_exclusive,
             crate::tuner::shared::TunerUsage::from(self.stream_class),
             self.state == SessionState::Streaming,
+            self.client_capabilities & CAP_RAW_TLV != 0,
             "SelectLogicalChannel:",
         )
         .await;
@@ -3169,6 +3217,59 @@ impl Session {
         .await
     }
 
+    /// The client accepts raw MMT/TLV (`Hello.capabilities`).
+    fn wants_raw_tlv(&self) -> bool {
+        self.client_capabilities & CAP_RAW_TLV != 0
+    }
+
+    /// The local subscription delivers raw MMT/TLV (decided per tune by
+    /// [`SharedTuner::subscribe_for_client`]).
+    fn receiving_tlv(&self) -> bool {
+        self.ts_receiver
+            .as_ref()
+            .is_some_and(|subscription| subscription.is_tlv())
+    }
+
+    /// Send a raw MMT/TLV chunk as whole-packet `TlvData` frames.
+    ///
+    /// None of the TS stages apply: no 188-byte alignment (it is what used to
+    /// corrupt TLV), no service filter, no TS quality analysis, no tsreplace.
+    /// The packetizer starts each session (and each recovery after a lag) on
+    /// a TLV boundary found by a 3-header chain, and every frame ends on a
+    /// packet boundary. Backpressure and prefill are the same as TS.
+    async fn send_tlv_data(&mut self, data: Bytes) -> std::io::Result<bool> {
+        if !self.sending_tlv {
+            self.sending_tlv = true;
+            self.session_registry
+                .update_stream_format(self.id, "tlv")
+                .await;
+        }
+        let claim = self.ts_receiver.as_ref().and_then(|sub| sub.claim_id());
+        if claim != self.tlv_packetizer_claim {
+            self.tlv_packetizer.reset();
+            self.tlv_packetizer_claim = claim;
+        }
+        self.tlv_packetizer.push(&data);
+        while let Some(frame) = self.tlv_packetizer.take(MAX_TS_CHUNK_SIZE) {
+            if self.tlv_packetizer.take_resynced() {
+                warn!(
+                    "[Session {}] TLV lost packet sync; resynced on the next boundary",
+                    self.id
+                );
+            }
+            self.ts_msgs_sent += 1;
+            self.ts_bytes_sent += frame.len() as u64;
+            self.bytes_since_last += frame.len() as u64;
+            if self
+                .send_stream_frame(Bytes::from(frame), MessageType::TlvData)
+                .await?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Send TS data to the client.
     ///
     /// Returns `Ok(true)` if the caller must disconnect the session (RECORD
@@ -3176,6 +3277,12 @@ impl Session {
     /// select loop is expected to `break` in that case so `cleanup()` still
     /// runs and the reason is recorded in `session_history`.
     async fn send_ts_data(&mut self, data: Bytes) -> std::io::Result<bool> {
+        if self.sending_tlv {
+            self.sending_tlv = false;
+            self.session_registry
+                .update_stream_format(self.id, "ts")
+                .await;
+        }
         // ---- 1) Align outgoing TS to 188-byte packets ----
         //
         // Fast path (P3 §2.2-9): a chunk that is already 188-aligned, starts
@@ -3441,14 +3548,24 @@ impl Session {
     /// Returns `Ok(true)` when the caller should disconnect the session
     /// (RECORD overflow timeout).
     async fn send_ts_data_raw(&mut self, data: Bytes) -> std::io::Result<bool> {
+        self.send_stream_frame(data, MessageType::TsData).await
+    }
+
+    /// Frame `data` as `message_type` (`TsData` / `TlvData`) and push it
+    /// through prefill and the class-specific backpressure policy.
+    async fn send_stream_frame(
+        &mut self,
+        data: Bytes,
+        message_type: MessageType,
+    ) -> std::io::Result<bool> {
         use bytes::BufMut;
-        use recisdb_protocol::{MessageType, MAGIC};
+        use recisdb_protocol::MAGIC;
 
         let payload_len = data.len() as u32;
         let mut frame = BytesMut::with_capacity(10 + data.len());
         frame.put_slice(&MAGIC);
         frame.put_u32_le(payload_len);
-        frame.put_u16_le(MessageType::TsData.into());
+        frame.put_u16_le(message_type.into());
         frame.put_slice(&data);
 
         let frame = frame.freeze();

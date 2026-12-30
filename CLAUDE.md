@@ -110,6 +110,7 @@ cargo build --release                 # 配布用。debugと挙動が変わり�
 
 ### ストリーミング
 - TS配信は tokio broadcast channel(容量4096)。`RecvError::Lagged` は必ず明示的に処理する。
+- BNDP で生TLVを送るのは、`Hello.capabilities` に `CAP_RAW_TLV` を出したクライアントが TLV を出す選局をしたときだけ(`TlvData` 電文、1電文=完全なTLVパケット)。TS の電文やクライアントの188境界の処理をTLVに流用しない(`docs/FOURK_SETUP.md`)。
 - リーダーの読み取りループは「読む・B25デコード・配る」のみ。SI解析(ロゴ/EPG)など
   チャンク毎の処理を追加しない(`spawn_si_collector` のように broadcast の購読側でやる)。
 - `SharedTuner::set_state` は `watch::Sender::send` ではなく `send_replace` を使う。

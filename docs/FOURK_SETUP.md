@@ -147,6 +147,36 @@ BonDriverProxyEx の B61 (復号済み TLV) を上流に置き、recisdb-proxy �
 - `upstream_descrambled = true` のとき `boncaslink_server` / `cas_proxy_server` / `smart_card_reader_name` は無視され、起動時に警告が出る。
 - 上流で復号されていない TLV をこの経路に流すと、警告なしで再生できない TS になる。B25=0 を必ず守る。
 
+## BonDriver プロトコルで生 TLV を受ける (EDCB、`RawTlv=1`)
+
+EDCB など BonDriver_NetworkProxy (このリポジトリのクライアント DLL) を使うクライアントも、4K を TS に変換せず生 MMT/TLV で受け取れる。EDCB は受けたバイト列を `CTlvAlign` で TLV と判定し、`.mmts` として録画する (stuayu 版 EDCB の `BonCtrl/BonCtrl.cpp` `RecvCallback`)。
+
+- クライアント DLL の INI の `[Server]` に `RawTlv = 1` を書く (環境変数 `BONDRIVER_PROXY_RAW_TLV`)。既定は 0。TS しか扱えない TVTest などでは書かない。
+- DLL は `Hello` の末尾の capability に `CAP_RAW_TLV` (bit0) を立てる。サーバーは、そのクライアントが **TLV を出す選局** (変換器付きのリーダー、`SharedTuner::delivers_tlv`) をしたときだけ、新しい電文 `TlvData` (0x0308) で生 TLV を送る。それ以外は従来どおり `TsData` の TS。
+  - 旧版のサーバーは `Hello` の末尾を読まないので TS を送る。旧版の DLL は capability を出さないので TS を受ける。どの組み合わせでも従来の TS の動作は変わらない。
+  - `Hello.version` は 2 のまま (旧版のサーバーは 3 以上を拒否するため)。
+- サーバーは TLV を 188 バイトにそろえない。`TlvPacketizer` で、セッションの開始・取りこぼし (Lagged)・選局の切り替えのたびに TLV の境界 (ヘッダが長さどおり 3 個続く位置) から始め、1 電文を完全な TLV パケットだけで作る。電文が丸ごと落ちても、受け側でパケットが途中で切れない。
+  - サービスフィルタ (`ServiceFilter=single`)、TS の品質集計、tsreplace は TLV には掛けない。RECORD の扱い (Lagged や送出キュー詰まりで切断) は TS と同じ。
+  - ダッシュボードの「形式」は `MMT/TLV` になる。
+- DLL はリングバッファを TLV モードにする。入りきらない電文は部分的に書かずに丸ごと捨て、その後と `PurgeStream` の後は TLV の境界が見つかるまで書き込みを保留する。TLV モードでは、消費側で古いデータを飛ばす処理 (near-live への復帰) をしない。`GetTsStream` は 188 の倍数に丸めない。
+- TLV を出すには、リーダーに変換器 (`[mmttlv] command_path`) が要る。EPG・ロゴ・チャンネル列挙は変換後の TS で行うため。
+- 他ノード経由 (分散ノードのリース) の選局では、BonDriver プロトコルでは TS のまま (未対応)。
+
+### ensei (PX-MLT5PE + BonDriverProxyEx) での 4K の上流設定
+
+2026-12-30 に ensei の現状を読み取って決めた構成。本番にはまだ入れていない (未実機確認)。
+
+- **BonDriverProxyEx (1192) は変更しない。** `B61=1`・`B61_STRIP=1`・`B25=1` のまま。B61/B25 はクライアントの要求ビットとサーバーの設定の両方が立ったときだけ掛かる (`BonDriverProxyEx.cpp` の `eDesireToUseB61`)。
+- **recisdb-proxy 用の ProxyEx クライアント DLL を 2 本にする。**
+  - 今の `BonDriver\BonDriver_NetworkProxy_1192` (`B25=1`、`B61=0`): 地デジ・BS・CS・CATV の TS 用。そのまま。
+  - 追加 `BonDriver\BonDriver_NetworkProxy_1192_4K` (同じ DLL の複製、INI は `B25=0`、`B61=1`、`ADDRESS=127.0.0.1`、`PORT=1192`、`BONDRIVER=PX-MLT`): 4K 用。`bon_drivers.stream_format='mmttlv'` で登録する。
+  - 1 本で B25 と B61 を両方立てると、TS の選局にも B61 が掛かるか、TLV に B25 が掛かる。ProxyEx の B25/B61 は同じチューナー・チャンネルで最初に TsReader を作ったクライアントの要求で決まるので、用途ごとに DLL を分ける。
+  - 配置済みの `BonDriver_NetworkProxy_1192.dll` は B61 の要求ビットに対応した版 (DLL 内に `B61` の設定名がある)。
+- **recisdb-proxy.toml に `[mmttlv]` を足す。** `command_path` は dantto4k v1.0.3 以降、`upstream_descrambled = true`。現在の ensei の toml には `[mmttlv]` がない。
+- **4K の選局先。** PX-MLT の ISDB-C 空間 (本番 ChSet `BonDriver_PX4-C.ChSet.txt`) の UHF 32〜35ch の `TS0` (`32Ch/TS0` など)。この BonDriver は TSMF の TLV ストリームを TLV に組み直して出す。
+- **注意: 2 本の DLL は同じ 5 チューナーを使う。** recisdb-proxy は別のドライバとして数えるので、両方の `max_instances` の合計が 5 を超えると、ProxyEx 側でチューナーが取れずに選局が失敗することがある。
+- EDCB 側は `RawTlv=1` の BonDriver_NetworkProxy で recisdb-proxy につなぐ。
+
 ## Mirakurun 互換 API で生 TLV を取る (`format=tlv`)
 
 `GET /mirakurun/api/services/{id}/stream`、`GET /mirakurun/api/programs/{id}/stream`、`GET /mirakurun/api/channels/{type}/{channel}/stream` は、クエリ `format` で返す形式を選ぶ。

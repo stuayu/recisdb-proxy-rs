@@ -389,14 +389,14 @@ pub unsafe extern "system" fn wait_ts_stream(this: *mut c_void, timeout_ms: DWOR
 
     // timeout==0 は「待たずに即返す」扱い（ポーリング）
     if timeout_ms == 0 {
-        let ready = buffer.available() / TS_PACKET_SIZE;
+        let ready = buffer.ready_units();
         return ready.min(DWORD::MAX as usize) as DWORD;
     }
 
     // Block until data arrives or timeout — no spin loop, no sleep().
     let timeout = Duration::from_millis(timeout_ms as u64);
     if buffer.wait_data_with_cancel(timeout, || connection.should_cancel_wait()) {
-        let ready = buffer.available() / TS_PACKET_SIZE;
+        let ready = buffer.ready_units();
         ready.min(DWORD::MAX as usize) as DWORD
     } else {
         0 // timeout
@@ -416,7 +416,7 @@ pub unsafe extern "system" fn get_ready_count(this: *mut c_void) -> DWORD {
     };
 
     let buffer = connection.buffer();
-    let ready = buffer.available() / TS_PACKET_SIZE;
+    let ready = buffer.ready_units();
     ready.min(DWORD::MAX as usize) as DWORD
 }
 
@@ -525,9 +525,8 @@ pub unsafe extern "system" fn get_ts_stream(
         return TRUE;
     }
 
-    // avail も 188 単位で丸めて読む（余りは次回へ）
-    let mut to_read = cap.min(avail);
-    to_read = (to_read / TS_PACKET_SIZE) * TS_PACKET_SIZE;
+    // TS は 188 単位で丸めて読む（余りは次回へ）。TLV は丸めない。
+    let to_read = buffer.readable_len(cap);
 
     if to_read == 0 {
         *size = 0;
@@ -643,7 +642,7 @@ pub unsafe extern "system" fn get_ts_stream_ptr(
     }
 
     // ===== データが無い場合でも TRUE を返し remain を返す（TVTestが待ち時間を決める） =====
-    if avail < TS_PACKET_SIZE {
+    if avail < buffer.ready_threshold() {
         *dst = std::ptr::null_mut();
         *size = 0;
         *remain = (avail.min(u32::MAX as usize)) as DWORD;
@@ -659,9 +658,8 @@ pub unsafe extern "system" fn get_ts_stream_ptr(
         return TRUE;
     }
 
-    // ===== 読み出しサイズ決定（188境界に揃える） =====
-    let mut to_read = avail.min(max_len);
-    to_read = (to_read / TS_PACKET_SIZE) * TS_PACKET_SIZE;
+    // ===== 読み出しサイズ決定（TS は188境界に揃える。TLV は揃えない） =====
+    let to_read = buffer.readable_len(max_len);
 
     if to_read == 0 {
         *dst = std::ptr::null_mut();

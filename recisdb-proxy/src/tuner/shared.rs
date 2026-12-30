@@ -869,7 +869,25 @@ impl SharedTuner {
         exclusive: bool,
         usage: TunerUsage,
     ) -> TunerSubscription {
-        self.subscribe_inner(priority, exclusive, usage, self.tx.subscribe())
+        self.subscribe_inner(priority, exclusive, usage, self.tx.subscribe(), false)
+    }
+
+    /// Subscribe for a BNDP client: raw MMT/TLV when the client accepts it
+    /// (`want_tlv`, from `Hello.capabilities`) and this reader delivers TLV,
+    /// TS otherwise. The returned subscription says which one it is
+    /// ([`TunerSubscription::is_tlv`]).
+    pub fn subscribe_for_client(
+        self: &Arc<Self>,
+        priority: i32,
+        exclusive: bool,
+        usage: TunerUsage,
+        want_tlv: bool,
+    ) -> TunerSubscription {
+        if want_tlv && self.delivers_tlv() {
+            self.subscribe_tlv_with_claim_class(priority, exclusive, usage)
+        } else {
+            self.subscribe_with_claim_class(priority, exclusive, usage)
+        }
     }
 
     /// Subscribe to raw MMT/TLV data while registering the same tuner claim
@@ -880,7 +898,7 @@ impl SharedTuner {
         exclusive: bool,
         usage: TunerUsage,
     ) -> TunerSubscription {
-        self.subscribe_inner(priority, exclusive, usage, self.tlv_tx.subscribe())
+        self.subscribe_inner(priority, exclusive, usage, self.tlv_tx.subscribe(), true)
     }
 
     fn subscribe_inner(
@@ -889,6 +907,7 @@ impl SharedTuner {
         exclusive: bool,
         usage: TunerUsage,
         rx: broadcast::Receiver<Bytes>,
+        is_tlv: bool,
     ) -> TunerSubscription {
         let id = self.next_claim_id.fetch_add(1, Ordering::Relaxed);
         self.claims.lock().unwrap().insert(
@@ -910,6 +929,7 @@ impl SharedTuner {
             tuner: Arc::clone(self),
             rx,
             claim_id: Some(id),
+            is_tlv,
         }
     }
 
@@ -2678,6 +2698,8 @@ pub struct TunerSubscription {
     tuner: Arc<SharedTuner>,
     rx: broadcast::Receiver<Bytes>,
     claim_id: Option<u64>,
+    /// The receiver carries raw MMT/TLV (`tlv_tx`) instead of TS.
+    is_tlv: bool,
 }
 
 impl TunerSubscription {
@@ -2699,6 +2721,11 @@ impl TunerSubscription {
     /// immediate dashboard control updates.
     pub fn claim_id(&self) -> Option<u64> {
         self.claim_id
+    }
+
+    /// Whether this subscription receives raw MMT/TLV rather than TS.
+    pub fn is_tlv(&self) -> bool {
+        self.is_tlv
     }
 }
 
@@ -3112,6 +3139,27 @@ mod tests {
             "pending slices must be drained without a WaitTsStream call between them"
         );
         shared.stop_reader().await;
+    }
+
+    /// BNDP sessions get TLV only when both sides agree: the client accepts
+    /// it (`Hello.capabilities`) and the reader has a TLV source. Everything
+    /// else stays TS, which is what an old client or a TS tuner expects.
+    #[test]
+    fn subscribe_for_client_picks_tlv_only_when_both_sides_agree() {
+        let tuner = SharedTuner::new(ChannelKey::simple("/dev/client-tlv", 1), 1);
+        let ts_only = tuner.subscribe_for_client(1, false, TunerUsage::View, true);
+        assert!(!ts_only.is_tlv(), "a TS reader must not hand out TLV");
+
+        *tuner.mmt_status.lock().unwrap() =
+            Some(Arc::new(crate::tuner::mmt_pipe::ConverterStatus::default()));
+        let old_client = tuner.subscribe_for_client(1, false, TunerUsage::View, false);
+        assert!(
+            !old_client.is_tlv(),
+            "a client without CAP_RAW_TLV keeps TS"
+        );
+        let tlv = tuner.subscribe_for_client(1, false, TunerUsage::Record, true);
+        assert!(tlv.is_tlv());
+        assert_eq!(tuner.subscriber_count(), 3);
     }
 
     #[tokio::test]
