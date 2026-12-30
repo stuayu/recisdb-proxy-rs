@@ -674,6 +674,8 @@ pub struct SharedEncoder {
     last_output_at: std::sync::Mutex<Instant>,
     /// Set while the feeder is blocked writing to the chain's stdin.
     writing_since: std::sync::Mutex<Option<Instant>>,
+    /// Set once the source reader has stopped and stdin is being closed.
+    input_closed_at: std::sync::Mutex<Option<Instant>>,
     read_timeout: Duration,
     tasks: tokio::sync::Mutex<Option<EncoderTasks>>,
     /// Semaphore permit occupying one of `max_concurrent_encoders` slots.
@@ -748,6 +750,7 @@ impl SharedEncoder {
             last_input_at: std::sync::Mutex::new(now),
             last_output_at: std::sync::Mutex::new(now),
             writing_since: std::sync::Mutex::new(None),
+            input_closed_at: std::sync::Mutex::new(None),
             read_timeout,
             tasks: tokio::sync::Mutex::new(None),
             _permit: permit,
@@ -779,7 +782,7 @@ impl SharedEncoder {
     ) {
         let mut last_lag_warning = None;
         loop {
-            match tuner_rx.recv().await {
+            match tuner_rx.recv_until_stopped().await {
                 Ok(data) => {
                     *shared.last_input_at.lock().unwrap() = Instant::now();
                     *shared.writing_since.lock().unwrap() = Some(Instant::now());
@@ -814,9 +817,11 @@ impl SharedEncoder {
                 }
                 Err(broadcast::error::RecvError::Closed) => {
                     debug!(
-                        "[SharedEncoder {:?}] source tuner broadcast closed",
+                        "[SharedEncoder {:?}] source tuner reader stopped",
                         shared.key.channel_key
                     );
+                    // Returning drops stdin; the chain then sees EOF.
+                    *shared.input_closed_at.lock().unwrap() = Some(Instant::now());
                     break;
                 }
             }
@@ -864,6 +869,19 @@ impl SharedEncoder {
             let last_input = *shared.last_input_at.lock().unwrap();
             let last_output = *shared.last_output_at.lock().unwrap();
             let now = Instant::now();
+            // A chain that ignores EOF would otherwise hold its output open
+            // for good: without input, the stall check below never fires.
+            let input_closed_at = *shared.input_closed_at.lock().unwrap();
+            if input_closed_at.is_some_and(|closed| {
+                now.duration_since(closed.max(last_output)) >= shared.read_timeout
+            }) {
+                warn!(
+                    "[SharedEncoder {:?}] chain did not exit after its input was closed",
+                    shared.key.channel_key
+                );
+                shared.finish("source closed").await;
+                break;
+            }
             // Only treat this as a stall if input is (recently) flowing but
             // output has not kept up — an idle channel with no input at all
             // is not the encoder's fault.
@@ -1981,6 +1999,44 @@ mod tests {
             matches!(closed, Ok(Err(broadcast::error::RecvError::Closed))),
             "expected the watchdog to stop the chain, got {closed:?}"
         );
+    }
+
+    /// Stopping the source reader must end the chain and close its output,
+    /// both for a chain that exits on EOF and for one that ignores it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stopped_source_reader_ends_the_encoder() {
+        use crate::tuner::shared::ReaderState;
+
+        let ignores_eof = EncoderRuntimeConfig {
+            command_path: "sleep".to_string(),
+            arguments: "30".to_string(),
+            read_timeout_ms: 200,
+            preprocessor_path: String::new(),
+            preprocessor_arguments: String::new(),
+        };
+        for cfg in [cat_config(), ignores_eof] {
+            let pool = EncoderPool::new(2);
+            let tuner = test_tuner(1);
+            tuner.set_state(ReaderState::Starting);
+            tuner.set_state(ReaderState::Running);
+            let key = EncodeKey::new(tuner.key.clone(), vec![], 1);
+            let command = cfg.command_path.clone();
+            let encoder = pool
+                .get_or_create(key, Arc::clone(&tuner), cfg)
+                .await
+                .expect("get_or_create should succeed");
+            let mut out_rx = encoder.subscribe();
+
+            tuner.set_state(ReaderState::Stopped);
+
+            let closed = tokio::time::timeout(Duration::from_secs(5), out_rx.recv()).await;
+            assert!(
+                matches!(closed, Ok(Err(broadcast::error::RecvError::Closed))),
+                "{command}: output must close, got {closed:?}"
+            );
+            assert!(!encoder.is_running(), "{command}");
+        }
     }
 
     #[cfg(unix)]

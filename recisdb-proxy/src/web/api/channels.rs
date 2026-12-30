@@ -992,7 +992,13 @@ pub async fn create_channel(
     let id = db.insert_channel(payload.bon_driver_id, &info)?;
     let priority = payload.priority.unwrap_or(0);
     let is_enabled = payload.is_enabled.unwrap_or(true);
-    let _ = db.update_channel_fields(id, None, Some(priority), Some(is_enabled));
+    if let Err(e) = db.update_channel_fields(id, None, Some(priority), Some(is_enabled)) {
+        log::warn!(
+            "create_channel: update_channel_fields failed for id={}: {}",
+            id,
+            e
+        );
+    }
     Ok(Json(json!({
         "success": true,
         "id": id,

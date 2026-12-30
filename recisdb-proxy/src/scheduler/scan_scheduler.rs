@@ -366,7 +366,11 @@ impl ScanScheduler {
                 Err(e) if timed_out => {
                     error!("ScanScheduler: {} ({})", e, driver.dll_path);
                     let db = database.lock().await;
-                    let _ = db.insert_scan_history(driver.id, 0, false, Some(&e.to_string()));
+                    if let Err(err) =
+                        db.insert_scan_history(driver.id, 0, false, Some(&e.to_string()))
+                    {
+                        warn!("ScanScheduler: Failed to record scan history: {}", err);
+                    }
                     // Partial results are already merged. Re-running at once
                     // would only hit the same limit again and keep the tuner
                     // busy forever, so the one-shot request is consumed.
@@ -376,14 +380,20 @@ impl ScanScheduler {
                             chrono::Utc::now().timestamp() + (d.scan_interval_hours as i64 * 3600)
                         })
                     });
-                    let _ = db.update_next_scan(driver.id, next_scan);
+                    if let Err(err) = db.update_next_scan(driver.id, next_scan) {
+                        warn!("ScanScheduler: Failed to update next scan time: {}", err);
+                    }
                 }
                 Err(e) => {
                     error!("ScanScheduler: Scan failed for {}: {}", driver.dll_path, e);
 
                     // Record failure in scan history
                     let db = database.lock().await;
-                    let _ = db.insert_scan_history(driver.id, 0, false, Some(&e.to_string()));
+                    if let Err(err) =
+                        db.insert_scan_history(driver.id, 0, false, Some(&e.to_string()))
+                    {
+                        warn!("ScanScheduler: Failed to record scan history: {}", err);
+                    }
                     // Still due otherwise, and retried on every tick.
                     let retry_at = chrono::Utc::now().timestamp() + FAILED_SCAN_RETRY_SECS;
                     if let Err(e) = db.postpone_scan(driver.id, retry_at) {
@@ -1634,11 +1644,21 @@ async fn perform_scan(
             }
             Err(e) => {
                 error!("perform_scan: Failed to merge results: {}", e);
+                return Err(format!("failed to merge scan results: {e}").into());
             }
         }
 
         // Record successful scan in history
-        let _ = db.insert_scan_history(driver_id, total as i32, true, None);
+        if let Err(e) = db.insert_scan_history(driver_id, total as i32, true, None) {
+            warn!("perform_scan: Failed to record scan history: {}", e);
+        }
+    } else if timed_out_budget.is_none() {
+        // A scan that found nothing is not an error for retry purposes, but
+        // it must be visible in the scan history.
+        let db = database.lock().await;
+        if let Err(e) = db.insert_scan_history(driver_id, 0, false, Some("no channels found")) {
+            warn!("perform_scan: Failed to record scan history: {}", e);
+        }
     }
 
     if let Some(budget) = timed_out_budget {

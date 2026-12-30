@@ -168,6 +168,17 @@ budget_bytes = bitrate_bps / 8 × ts_queue_ms / 1000
 から再開すると、プレイヤーのデコードエラーが最小化する (特に PREVIEW/mpegts.js)。
 現状は carry クリアのみなので、RAP 検出による再同期を PREVIEW に追加する。
 
+### 3.4 リーダー停止の伝達
+
+ローカルチューナーの broadcast は `SharedTuner` が送信側を持ち続けるので、リーダーが止まっても
+それだけでは閉じない。HTTP 配信・ノード間リース・リモート EPG metadata・共有エンコーダは
+`recv_until_stopped()` で購読し、リーダーが Stopping/Stopped になった時点で (送出済みの分を
+受け取ったあと) `Closed` を受け取る。同じエントリでリーダーが再起動しても、以前の購読は
+新しいデータを受け取らず `Closed` になる (欠損をつながないため)。起動前・起動中の購読は閉じない。
+RECORD の HTTP はこのとき `record_source_closed` で失敗する。共有エンコーダは stdin を閉じ、
+`read_timeout` の間出力も終了も無いチェーンは強制終了する。
+BNDP セッションは従来どおり `subscribe_state()` を監視する。
+
 ---
 
 ## 4. 固定秒数バッファ (プリフィル + ジッタバッファ)

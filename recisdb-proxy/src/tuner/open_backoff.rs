@@ -266,6 +266,15 @@ impl OpenFailureBackoff {
         }
     }
 
+    /// The admitted open was abandoned before it could say anything about the
+    /// driver (the reader was stopped during startup). Free the half-open trial
+    /// so the next request can make it, without counting a success or failure.
+    pub(crate) fn abandon_trial(&self, tuner_path: &str) {
+        if let Some(entry) = self.lock_state().get_mut(tuner_path) {
+            entry.trial_started = None;
+        }
+    }
+
     /// Record one more open failure and return what the caller should do
     /// about it.
     pub(crate) fn record_failure(&self, tuner_path: &str) -> FailureReport {
@@ -671,5 +680,19 @@ mod tests {
         let r = backoff.record_failure_at(other, t0);
         assert_eq!(r.consecutive, 1);
         assert!(r.should_log);
+    }
+
+    #[test]
+    fn an_abandoned_trial_can_be_taken_again_at_once() {
+        let backoff = OpenFailureBackoff::new();
+        let now = Instant::now();
+        for _ in 0..FAILURE_THRESHOLD {
+            backoff.record_failure_at("a", now);
+        }
+        let later = now + MAX_COOLDOWN;
+        assert_eq!(backoff.try_admit_at("a", later), Admission::Trial);
+        backoff.abandon_trial("a");
+        assert_eq!(backoff.try_admit_at("a", later), Admission::Trial);
+        assert_eq!(backoff.consecutive_failures("a"), FAILURE_THRESHOLD);
     }
 }

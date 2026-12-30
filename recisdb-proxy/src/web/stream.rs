@@ -105,7 +105,7 @@ pub(crate) enum BodyReceiver {
 impl BodyReceiver {
     pub(crate) async fn recv(&mut self) -> Result<Bytes, broadcast::error::RecvError> {
         match self {
-            BodyReceiver::Tuner(sub) => sub.recv().await,
+            BodyReceiver::Tuner(sub) => sub.recv_until_stopped().await,
             BodyReceiver::Encoder(rx) => rx.recv().await,
             BodyReceiver::Remote(rx) => rx.recv().await,
         }
@@ -2038,6 +2038,40 @@ mod tests {
             let _ = tx.send(packet.clone());
         }
         (tx, rx)
+    }
+
+    #[tokio::test]
+    async fn http_bodies_end_when_the_reader_stops() {
+        use crate::tuner::shared::ReaderState;
+        use futures::StreamExt;
+
+        let tuner =
+            crate::tuner::SharedTuner::new(crate::tuner::ChannelKey::simple("/dev/test", 1), 2);
+        tuner.set_state(ReaderState::Starting);
+        tuner.set_state(ReaderState::Running);
+        let raw = broadcast_to_body_stream(BodyReceiver::Tuner(tuner.subscribe()), test_cleanup());
+        let record = service_filtered_body_stream(
+            BodyReceiver::Tuner(tuner.subscribe()),
+            test_cleanup(),
+            1024,
+            LossPolicy::Fatal,
+        );
+        tuner.set_state(ReaderState::Stopped);
+
+        let collected = tokio::time::timeout(Duration::from_millis(500), async {
+            (
+                raw.collect::<Vec<_>>().await,
+                record.collect::<Vec<_>>().await,
+            )
+        })
+        .await
+        .expect("both bodies must end once the reader has stopped");
+        assert!(collected.0.is_empty());
+        assert_eq!(collected.1.len(), 1);
+        assert_eq!(
+            collected.1[0].as_ref().unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
     }
 
     fn test_cleanup() -> StreamCleanup {

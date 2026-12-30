@@ -501,7 +501,7 @@ impl LocalMuxServer {
                     .saturating_duration_since(tokio::time::Instant::now())
                     .min(Duration::from_secs(2))
             };
-            match tokio::time::timeout(remaining, subscription.recv()).await {
+            match tokio::time::timeout(remaining, subscription.recv_until_stopped()).await {
                 Ok(Ok(chunk)) => collector.process_ts_chunk(&chunk),
                 Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
                 Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
@@ -635,8 +635,11 @@ impl LeasePump {
                 break "released";
             }
 
-            let received =
-                tokio::time::timeout(Duration::from_secs(1), self.subscription.recv()).await;
+            let received = tokio::time::timeout(
+                Duration::from_secs(1),
+                self.subscription.recv_until_stopped(),
+            )
+            .await;
 
             let data = match received {
                 // Timeout is not an error: it is the periodic chance to

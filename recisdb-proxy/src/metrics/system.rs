@@ -143,7 +143,7 @@ impl GpuProbe for WindowsGpuProbe {
 async fn command_output(command: &str, args: &[&str]) -> Option<String> {
     let output = tokio::time::timeout(
         GPU_COMMAND_TIMEOUT,
-        Command::new(command).args(args).output(),
+        Command::new(command).args(args).kill_on_drop(true).output(),
     )
     .await
     .ok()?

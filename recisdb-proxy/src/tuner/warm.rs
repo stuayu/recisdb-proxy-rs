@@ -8,7 +8,7 @@ use tokio::sync::oneshot;
 
 use crate::bondriver::OpenedTuner;
 use crate::tuner::pool::SlotPermit;
-use crate::tuner::shared::{ReaderStartupConfig, SharedTuner};
+use crate::tuner::shared::{ReaderStartupConfig, ReaderState, ReadyResult, SharedTuner};
 
 pub enum WarmCommand {
     Start {
@@ -17,7 +17,7 @@ pub enum WarmCommand {
         space: u32,
         channel: u32,
         startup_config: ReaderStartupConfig,
-        ready_tx: oneshot::Sender<Result<(), String>>,
+        ready_tx: oneshot::Sender<ReadyResult>,
     },
     Shutdown,
 }
@@ -195,6 +195,8 @@ impl WarmTunerHandle {
     ///   mid-`SetChannel` and will release the slot itself once it discovers
     ///   the dropped receiver (the same §2.1-1 mechanism the cold path
     ///   relies on). Not retryable here.
+    /// - **`ErrorKind::Interrupted`** — `stop_reader()` cut the startup short.
+    ///   Not a driver failure; not retryable.
     /// - **anything else** — the reader already ran
     ///   `run_bondriver_reader_with_tuner`, which releases the permit on
     ///   every one of its own failure paths.
@@ -221,15 +223,18 @@ impl WarmTunerHandle {
             return Err(std::io::Error::new(std::io::ErrorKind::NotConnected, err));
         }
 
-        // Mirrors `SharedTuner::start_reader`'s synchronous `Starting`
-        // transition (docs/TUNER_PIPELINE_REDESIGN.md §4 P1): the `shared`
-        // entry passed in here came from `TunerPool::get_or_create`, which
-        // already marks freshly-created entries `Starting`, so this is
-        // idempotent defensive coverage for any future caller that reuses an
-        // `Idle`/`Stopped` `SharedTuner` with a warm handle.
-        shared.set_state(crate::tuner::shared::ReaderState::Starting);
+        // `start_reader` already put `shared` into `Starting`. Do not write it
+        // again here: a `stop_reader()` that arrived while we were waiting for
+        // the warm open would be erased and the reader resurrected. The permit
+        // is left for the caller to release once the warm driver is closed.
+        if matches!(shared.state(), ReaderState::Stopping | ReaderState::Stopped) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "reader was stopped during startup",
+            ));
+        }
 
-        let (start_tx, start_rx) = oneshot::channel::<Result<(), String>>();
+        let (start_tx, start_rx) = oneshot::channel::<ReadyResult>();
         let cmd = WarmCommand::Start {
             shared: Arc::clone(&shared),
             tuner_path,
@@ -262,7 +267,7 @@ impl WarmTunerHandle {
             // The reader already ran `run_bondriver_reader_with_tuner`,
             // which releases the permit on every one of its own failure
             // paths before sending this `Err` — nothing further to do here.
-            Ok(Ok(Err(err))) => Err(std::io::Error::new(std::io::ErrorKind::Other, err)),
+            Ok(Ok(Err((kind, err)))) => Err(std::io::Error::new(kind, err)),
             Ok(Err(_)) => {
                 // `start_tx` was dropped without sending — the warm thread
                 // ended without going through `run_bondriver_reader_with_tuner`'s
@@ -287,6 +292,46 @@ impl WarmTunerHandle {
         }
     }
 
+    /// A warm handle whose already-open driver is `source`, so a test can
+    /// drive `acquire` through a whole reader start without a DLL.
+    #[cfg(test)]
+    pub(crate) fn spawn_fake(
+        path: String,
+        source: crate::tuner::ts_source::FakeTsSource,
+        permit: SlotPermit,
+    ) -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<WarmCommand>();
+        let join_handle = tokio::task::spawn_blocking(move || {
+            if let Ok(WarmCommand::Start {
+                shared,
+                tuner_path,
+                space,
+                channel,
+                startup_config,
+                ready_tx,
+            }) = cmd_rx.recv()
+            {
+                SharedTuner::run_bondriver_reader_with_tuner(
+                    shared,
+                    source,
+                    tuner_path,
+                    space,
+                    channel,
+                    startup_config,
+                    ready_tx,
+                );
+            }
+        });
+        Self {
+            path,
+            cmd_tx,
+            ready_rx: None,
+            ready_result: Some(Ok(())),
+            join_handle: Some(join_handle),
+            permit: Some(permit),
+        }
+    }
+
     pub async fn shutdown(mut self) {
         let _ = self.cmd_tx.send(WarmCommand::Shutdown);
         if let Some(handle) = self.join_handle.take() {
@@ -299,7 +344,6 @@ impl WarmTunerHandle {
 mod tests {
     use super::*;
     use crate::tuner::channel_key::ChannelKey;
-    use crate::tuner::shared::ReaderState;
     use crate::tuner::TunerPool;
 
     fn startup_config() -> ReaderStartupConfig {
@@ -370,5 +414,38 @@ mod tests {
         );
 
         warm.shutdown().await;
+    }
+
+    /// A stop that lands while the warm open is still being awaited must stay
+    /// a stop: no command is sent and the state is not put back to `Starting`.
+    #[tokio::test]
+    async fn activate_does_not_resurrect_a_reader_stopped_before_dispatch() {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<WarmCommand>();
+        let mut warm = WarmTunerHandle {
+            path: "fake://warm".to_string(),
+            cmd_tx,
+            ready_rx: None,
+            ready_result: Some(Ok(())),
+            join_handle: None,
+            permit: None,
+        };
+        let shared = SharedTuner::new(ChannelKey::simple("fake://warm", 1), 2);
+        shared.set_state(ReaderState::Stopping);
+
+        let err = warm
+            .activate(
+                Arc::clone(&shared),
+                "fake://warm".to_string(),
+                0,
+                1,
+                startup_config(),
+                std::time::Duration::from_millis(100),
+            )
+            .await
+            .expect_err("a stopped startup must not succeed");
+
+        assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+        assert_eq!(shared.state(), ReaderState::Stopping);
+        assert!(cmd_rx.try_recv().is_err(), "no Start command may be sent");
     }
 }
