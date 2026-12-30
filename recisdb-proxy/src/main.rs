@@ -668,6 +668,18 @@ async fn run_server(
             frontend_descrambled: file_config.mmttlv.frontend_descrambled,
             upstream_descrambled: file_config.mmttlv.upstream_descrambled,
             extra_args: file_config.mmttlv.extra_args.clone(),
+            tlv_descrambler: file_config
+                .mmttlv
+                .bond_descrambler_command
+                .clone()
+                .filter(|c| !c.trim().is_empty())
+                .map(
+                    |command_path| recisdb_proxy::tuner::mmt_pipe::TlvFilterCommand {
+                        command_path,
+                        args: file_config.mmttlv.bond_descrambler_args.clone(),
+                    },
+                ),
+            withhold_raw_tlv: false,
         };
         if cfg.mmt_converter.upstream_descrambled {
             let cas: Vec<String> = [

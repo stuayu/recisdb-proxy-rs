@@ -1012,6 +1012,36 @@ BS8K は1波 (256QAM 約 38 Mbps) に収まらないため、ケーブルでは3
 
 **ハードウェア試験:** `PX4_TEST_BOND_RECEIVER=px4daemon:any+qam=256@<ctrl socket> cargo test --lib hardware_bs8k -- --ignored`
 
+**2026-12-30 の修正 (実データで見つけた 2 件):**
+
+- **ポインター 184 の先頭パケット。** 前の TLV がパケットの終わりでちょうど終わると、そのパケットは「ポインター 184」の先頭パケットになる (次の TLV は次のパケットの先頭から始まる)。以前の合成器はこれを壊れたパケットとして捨て、前の TLV を丸ごと落としていた。TLV の連鎖は壊れないので、合成の統計にも出なかった。PX-MLT5PE で 30 秒受けた 3 波では、MMTP の欠落が HEVC 37 件 (20 万 8 千件中)、音声 11 件 (1,394 件中) あり、修正後はすべての PID で 0 件になった。
+  - 1 波から TLV を取り出す px4_drv の `tsmf.c` (`tsmf_extract_tlv`) と `ReceiverBase::StreamBuffer::TsmfExtractTlvPacket` も `start >= 188` で捨てている。4K でも同じ欠落が起きうる (未確認)。
+- **位相合わせの誤判定。** BS8K の TLV は NULL TLV でパケットの終わりまで詰めることが多く、「ポインター 0 の位置への到着」は位相がずれていても起きる。ずれた組み合わせが「良 1109・悪 64」の点を取って同期し、TLV が半分以上壊れて合わせ直す、を繰り返していた (21 秒で 3 回、出力が約 1 割欠けた)。ポインター 0 への到着は数えないようにした。
+
+### BS8K を BonDriver で合成する (`tsmfbond:`、Windows / BonDriverProxyEx 経由)
+
+px4daemon 以外の環境 (Windows の BonDriver、BonDriverProxyEx 経由) では、搬送波ごとに別の BonDriver を開き、recisdb-proxy が合成する。
+
+- **チューナーパス:** `tsmfbond:<空間>/<ch1>,<ch2>,<ch3>|<BonDriver 1>|<BonDriver 2>|<BonDriver 3>` を `bon_drivers.dll_path` に登録する。
+  - `<空間>/<chN>` は N 本目の BonDriver で選局する空間・チャンネルの番号。各チャンネルは **TSMF ヘッダーを含む全スロットをそのまま出すもの** でなければならない (TSMF の TS 選択や TLV への組み直しをすると合成できない)。並べる順は問わない (TSMF ヘッダーの `carrier_sequence` で並べ直す)。
+  - BonDriver は搬送波ごとに別のファイル (DLL の複製) にする。同じ DLL を 2 回読み込むと同じモジュールになり、インスタンスを共有する BonDriver があるため。
+  - このドライバは空間 0・チャンネル 0 (`BS8K`) だけを持つ。`stream_format` は自動で TLV 扱いになる (`bondriver::tune_delivers_tlv`)。スキャンも同じ経路で SDT を取る。
+- **合成:** `bondriver/bonded.rs` の `BondedSource` が各 BonDriver を読み、`tsmf_bond.rs` の合成器に受信時刻付きで渡す。選局時に各搬送波の TSMF ヘッダーを読み、群・搬送波数・順序がそろわなければ「Channel not available」で失敗する。
+- **片系が欠けたとき:** 合成は全搬送波がそろわないと出力しない。受信は続いているのに 10 秒間 TLV が出なければ、読み出しをエラーにしてリーダーを止める (ログに来ていない搬送波の番号が出る)。黙って空のまま録画を続けない。
+- **復号:** 合成した TLV は受信機側で復号されていない。B61 は TLV を入力にとるので、1 波ずつでは掛けられない (BonDriverProxyEx の B61 は使えない)。合成の後で次のどちらかで復号する。
+  - `[mmttlv] bond_descrambler_command` を設定したとき: 合成した TLV をこの外部プログラム (標準入力の TLV を復号して標準出力へ書くもの) に通してから、生 TLV のクライアント (`format=tlv`、`RawTlv=1` の EDCB) と変換器 (復号済みとして扱う) に渡す。B61Decoder.dll を使う例: `b61pipe.exe` (ソースは `/Volumes/KIOXIA/prog/tmp/bs8k-bond/ensei/b61pipe.cpp`、B61Decoder.dll と BonCasClient の winscard.dll を同じフォルダに置く)。
+  - 設定しないとき: 変換器に CAS 設定 (`boncaslink_server` など) を渡して復号させる (`upstream_descrambled` は無視する)。生 TLV は復号されていないので、生 TLV のクライアントには渡さない (`format=tlv` は 406、`RawTlv=1` の BonDriver は TS)。
+- **チューナーの数:** 1 選局で物理チューナーを搬送波の数 (3) だけ使う。recisdb-proxy は合成ドライバを 1 本のドライバとして数えるので、同じチューナーを使う他のドライバと合わせて物理チューナーの数を超えないよう、`max_instances` を決める (超えると選局が失敗する)。
+- **ensei での前提 (未実機確認):** 本番の BonDriver_PX-MLT (旧版) の ChSet は常に TSMF の TS 番号を持つため、全スロットを出せない。新しい px4_drv (TSMF の項目を書かない ChSet 行で全スロットを出す版、`C:\DTV\test-maccore` の DLL と DriverHost) と、569/575/581 MHz の行 (`b29	0	0	79	0	569000	0	256` など) が要る。DriverHost の `DiscardTsmfHeaderPackets` は使わない (ヘッダーを捨てると合成できない)。BonDriverProxyEx 経由にするなら、クライアント DLL は `B25=0`、`B61=0` にする。
+
+**実データでの確認 (2026-12-30、ensei の PX-MLT5PE、3 受信機で同時に 30 秒):**
+
+- 各波 145,731,584 バイト、ヘッダーの連続性の欠け・TEI・同期外れはいずれも 0。
+- 実際の受信時刻 (GetTsStream ごとの時刻) で再生して合成: 最初の TLV まで 210 ms、合わせ直し 0 回、壊れた TLV 0 件、出力 420,978,355 バイト。
+- MMTP の欠落: 全 PID で 0 (HEVC 7680x4320 は 208,872 件、音声 1,405 件)。
+- 合成の後で B61Decoder.dll で復号し、dantto4k (`--frontend-descrambled`) で TS にして ffmpeg で HEVC 7680x4320 を 411 フレーム (約 7 秒分)、AAC を 317 フレーム復号できた。
+- 以前の別の採取 (21 秒) でも、独立に書かれた Python の合成と出力が 1 バイトも違わなかった。
+
 空間 5 を追加したことで、空間の列挙が変わった。.ch2 / ChSet を使うクライアントは再生成が必要。
 
 ### J.83 Annex B (px4_drv の実験機能、未検証)

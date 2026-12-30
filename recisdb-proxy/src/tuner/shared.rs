@@ -12,7 +12,7 @@ use bytes::Bytes;
 use log::{debug, error, info, warn};
 use tokio::sync::{broadcast, watch};
 
-use crate::bondriver::BonDriverTuner;
+use crate::bondriver::OpenedTuner;
 use crate::tuner::channel_key::ChannelKey;
 use crate::tuner::epg_collector::EpgCollector;
 use crate::tuner::epg_progress::EpgProgress;
@@ -497,6 +497,9 @@ pub struct SharedTuner {
     tx: broadcast::Sender<Bytes>,
     /// Broadcast sender for raw MMT/TLV chunks before conversion to TS.
     tlv_tx: broadcast::Sender<Bytes>,
+    /// This run's raw TLV is still scrambled (bonded multi-carrier without a
+    /// descrambler): it is converted, but not offered to raw-TLV clients.
+    raw_tlv_withheld: AtomicBool,
     epg_progress: Arc<EpgProgress>,
     /// Channel change notification sender.
     channel_change_tx: broadcast::Sender<()>,
@@ -586,6 +589,7 @@ impl SharedTuner {
             key,
             tx,
             tlv_tx,
+            raw_tlv_withheld: AtomicBool::new(false),
             epg_progress: {
                 let progress = EpgProgress::new();
                 crate::tuner::epg_coverage_flusher::register_progress(&progress);
@@ -935,10 +939,12 @@ impl SharedTuner {
 
     /// Whether this reader is configured to deliver MMT/TLV.
     pub fn delivers_tlv(&self) -> bool {
-        self.mmt_status
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some()
+        !self.raw_tlv_withheld.load(Ordering::Relaxed)
+            && self
+                .mmt_status
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
     }
 
     /// Subscribe to the TS data stream WITHOUT incrementing the subscriber
@@ -1557,6 +1563,44 @@ impl SharedTuner {
             }
         };
 
+        // Bonded multi-carrier TLV: optional descrambler in front of the
+        // converter, and whether raw TLV may be offered at all.
+        let raw_tlv_withheld = startup_config
+            .mmt_converter
+            .as_ref()
+            .is_some_and(|cfg| cfg.withhold_raw_tlv);
+        shared
+            .raw_tlv_withheld
+            .store(raw_tlv_withheld, Ordering::Relaxed);
+        let mut descrambler = match startup_config
+            .mmt_converter
+            .as_ref()
+            .and_then(|cfg| cfg.tlv_descrambler.as_ref())
+        {
+            Some(filter) => match crate::tuner::mmt_pipe::MmtPipe::spawn_filter(
+                filter,
+                Duration::from_millis(startup_config.first_data_grace_ms),
+            ) {
+                Ok(pipe) => {
+                    info!(
+                        "[SharedTuner] TLV descrambler started for {:?}: {}",
+                        shared.key, filter.command_path
+                    );
+                    Some(pipe)
+                }
+                Err(e) => {
+                    error!(
+                        "[SharedTuner] Failed to start TLV descrambler for {:?}: {}",
+                        shared.key, e
+                    );
+                    let _ = ready_tx.send(Err(format!("TLV descrambler failed to start: {}", e)));
+                    close_then_release(&shared, tuner);
+                    return;
+                }
+            },
+            None => None,
+        };
+
         let mut b25 = if startup_config.b25_enabled {
             match b25_handle {
                 Some(handle) => match handle.join() {
@@ -1911,12 +1955,40 @@ impl SharedTuner {
                     // 4K: what the driver handed over is MMT/TLV, not TS.
                     // Convert first; everything below (B25, the analyzer, the
                     // broadcast) only ever sees the converted TS.
-                    if mmt.is_some() && shared.tlv_tx.receiver_count() > 0 {
-                        let _ = shared.tlv_tx.send(Bytes::copy_from_slice(&buf[..n]));
+                    // Bonded multi-carrier TLV is still scrambled: descramble
+                    // it first (when a descrambler is configured) so both the
+                    // raw-TLV subscribers and the converter get clear TLV.
+                    let descrambled;
+                    let tlv: &[u8] = match descrambler.as_mut() {
+                        Some(filter) => match filter.push(&buf[..n]) {
+                            Ok(out) => {
+                                descrambled = out;
+                                &descrambled
+                            }
+                            Err(e) => {
+                                error!(
+                                    "[SharedTuner] TLV descrambler failed for {:?}: {}",
+                                    shared.key, e
+                                );
+                                break;
+                            }
+                        },
+                        None => &buf[..n],
+                    };
+                    if mmt.is_some()
+                        && !raw_tlv_withheld
+                        && !tlv.is_empty()
+                        && shared.tlv_tx.receiver_count() > 0
+                    {
+                        let _ = shared.tlv_tx.send(Bytes::copy_from_slice(tlv));
+                    }
+                    if descrambler.is_some() && tlv.is_empty() {
+                        // The descrambler is still filling (first ECM).
+                        continue;
                     }
                     let converted;
                     let raw: &[u8] = match mmt.as_mut() {
-                        Some(pipe) => match pipe.push(&buf[..n]) {
+                        Some(pipe) => match pipe.push(tlv) {
                             Ok(ts) => {
                                 if ts.is_empty() {
                                     // Normal at start-up and whenever the
@@ -1936,7 +2008,7 @@ impl SharedTuner {
                                 break;
                             }
                         },
-                        None => &buf[..n],
+                        None => tlv,
                     };
 
                     // 起動時失敗や後発のカード準備完了から復帰できるよう、
@@ -2476,7 +2548,7 @@ impl SharedTuner {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 // Open BonDriver
                 info!("[SharedTuner] Opening BonDriver: {}", tuner_path);
-                let tuner = match BonDriverTuner::new(&tuner_path) {
+                let tuner = match OpenedTuner::open(&tuner_path) {
                     Ok(t) => {
                         info!(
                             "[SharedTuner] BonDriver created successfully for {}",

@@ -27,7 +27,7 @@ use log::{debug, error, info, warn};
 use tokio::sync::Mutex;
 use tokio::time::{sleep, Instant};
 
-use crate::bondriver::BonDriverTuner;
+use crate::bondriver::OpenedTuner;
 use crate::database::BonDriverRecord;
 use crate::server::listener::DatabaseHandle;
 use crate::tuner::TunerPool;
@@ -602,7 +602,7 @@ fn enumerate_spaces_and_channels_blocking(
         "enumerate_spaces_and_channels: Loading BonDriver {}",
         dll_path
     );
-    let tuner = BonDriverTuner::new(dll_path)?;
+    let tuner = OpenedTuner::open(dll_path)?;
     info!(
         "enumerate_spaces_and_channels: BonDriver loaded, version {}",
         tuner.version()
@@ -686,7 +686,7 @@ fn scan_space_blocking(
     deadline: std::time::Instant,
 ) -> Result<Vec<ScanChannelResult>, Box<dyn std::error::Error + Send + Sync>> {
     info!("scan_space_blocking: Loading BonDriver {}", dll_path);
-    let tuner = BonDriverTuner::new(dll_path)?;
+    let tuner = OpenedTuner::open(dll_path)?;
     info!(
         "scan_space_blocking: BonDriver loaded, version {}",
         tuner.version()
@@ -1076,7 +1076,7 @@ fn looks_like_ts(data: &[u8]) -> bool {
 
 /// Analyze TS stream to extract TSID, NID, and service information.
 fn analyze_ts_stream(
-    tuner: &BonDriverTuner,
+    tuner: &OpenedTuner,
     ts_read_timeout_ms: u64,
     mmt_converter: Option<&crate::tuner::mmt_pipe::MmtConverterConfig>,
 ) -> Result<TsAnalysis, Box<dyn std::error::Error + Send + Sync>> {
@@ -1599,13 +1599,15 @@ async fn perform_scan(
                     space, space_name
                 );
             }
+            let space_converter =
+                crate::bondriver::bonded::converter_config_for(&dll, &mmt_converter_config);
             match scan_space_blocking(
                 &dll,
                 space,
                 &channels,
                 signal_lock_wait_ms,
                 ts_read_timeout_ms,
-                space_is_tlv.then_some(&mmt_converter_config),
+                space_is_tlv.then_some(&space_converter),
                 deadline,
             ) {
                 Ok(r) => results.extend(r),

@@ -237,6 +237,14 @@ preprocessor_path = "C:\\DTV\\KonomiTV\\server\\thirdparty\\tsreadex\\tsreadex.e
 #
 # その他の引数をそのまま渡します
 # extra_args = ["--disableADTSConversion"]
+#
+# BS8K を BonDriver で合成するドライバ (tsmfbond:) の復号器。
+# 標準入力のスクランブルされた TLV を復号して標準出力へ書くプログラムを指定します
+# (例: B61Decoder.dll を使う b61pipe.exe)。指定すると、合成した TLV を復号してから
+# 生 TLV のクライアントと変換器に渡します。指定しないときは変換器が上の CAS 設定で
+# 復号し、生 TLV (format=tlv / RawTlv=1) は渡しません。詳細は docs/FOURK_SETUP.md。
+# bond_descrambler_command = "C:\\DTV\\b61pipe\\b61pipe.exe"
+# bond_descrambler_args = []
 
 # B25 (地デジ/BS/CS) のカードリーダー共有。
 # BonCasLink の仮想リーダーがリーダー一覧の先頭に追加されます。

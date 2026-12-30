@@ -161,6 +161,14 @@ pub struct MmtTlvSection {
     /// `--customWinscardDLL <path>`, …).
     #[serde(default)]
     pub extra_args: Vec<String>,
+    /// Descrambler for combined multi-carrier TLV (`tsmfbond:` drivers): a
+    /// program that reads scrambled TLV on stdin and writes descrambled TLV
+    /// on stdout (e.g. a B61Decoder wrapper). Without it, bonded tunes are
+    /// descrambled by the converter (CAS settings above) and raw TLV is not
+    /// offered to `format=tlv` / `RawTlv=1` clients.
+    pub bond_descrambler_command: Option<String>,
+    #[serde(default)]
+    pub bond_descrambler_args: Vec<String>,
 }
 
 /// B25 smart-card transport settings. BonCasLink address and network reader

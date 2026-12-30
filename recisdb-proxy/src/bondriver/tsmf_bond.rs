@@ -244,7 +244,19 @@ impl TlvAssembler {
         }
         if p[1] & 0x40 != 0 {
             let start = 4 + p[3] as usize;
-            if start >= PACKET {
+            if start == PACKET {
+                // ポインター 184: このパケットの終わりで TLV が終わり、次の TLV は次の
+                // パケットの先頭から始まる。捨てると、前の TLV が丸ごと抜ける
+                // (BS8K の実データで MMTP パケットが約 4,000 個に 1 個欠けた原因)。
+                if self.active {
+                    self.cur.extend_from_slice(&p[4..]);
+                    self.emit(out);
+                }
+                self.cur.clear();
+                self.active = true;
+                return;
+            }
+            if start > PACKET {
                 self.reset();
                 return;
             }
@@ -282,45 +294,55 @@ impl TlvAssembler {
 }
 
 /// スロット列を合成したときに TLV の長さと次の先頭位置が合う件数と合わない件数。
+///
+/// 合ったとみなすのは、TLV の連鎖が後ろのパケットの先頭位置に、ポインターが 0 でない
+/// (パケットの途中の) 位置で着いたときだけ。BS8K の TLV は NULL TLV でパケットの終わりまで
+/// 詰めることが多く、ポインター 0 の位置へは位相が違っても着いてしまう (実データで、
+/// ずれた組み合わせが良 1109・悪 64 の点を取った)。途中の位置へ偶然に着く確率は 1/184 程度。
 fn score_links(packets: &[&[u8]]) -> (usize, usize) {
     let mut buf = Vec::with_capacity(packets.len() * 185);
-    let mut starts = Vec::new();
+    // (TLV の先頭位置, ポインターが 0 でないか)
+    let mut starts: Vec<(usize, bool)> = Vec::new();
     for p in packets {
         if pid(p) != DIVIDED_TLV_PID {
             buf.extend_from_slice(&[0; 185]);
             continue;
         }
         if p[1] & 0x40 != 0 {
-            starts.push(buf.len() + p[3] as usize);
+            starts.push((buf.len() + p[3] as usize, p[3] != 0));
             buf.extend_from_slice(&p[4..]);
         } else {
             buf.extend_from_slice(&p[3..]);
         }
     }
     let (mut good, mut bad) = (0, 0);
-    let Some(&last) = starts.last() else {
+    let Some(&(last, _)) = starts.last() else {
         return (0, 0);
     };
-    for &s in &starts[..starts.len() - 1] {
+    for &(s, _) in &starts[..starts.len() - 1] {
         let mut q = s;
-        let mut linked = false;
+        let mut result = None;
         for _ in 0..64 {
             if q + 4 > buf.len() || buf[q] != 0x7f {
+                result = Some(false);
                 break;
             }
             q += 4 + ((buf[q + 2] as usize) << 8 | buf[q + 3] as usize);
-            if q > s && starts.binary_search(&q).is_ok() {
-                linked = true;
-                break;
+            if q > s {
+                if let Ok(i) = starts.binary_search_by_key(&q, |&(pos, _)| pos) {
+                    // ポインター 0 への到着は位相の証拠にならないので数えない。
+                    result = starts[i].1.then_some(true);
+                    break;
+                }
             }
             if q >= last {
                 break;
             }
         }
-        if linked {
-            good += 1;
-        } else {
-            bad += 1;
+        match result {
+            Some(true) => good += 1,
+            Some(false) => bad += 1,
+            None => {}
         }
     }
     (good, bad)
@@ -822,5 +844,65 @@ mod tests {
         }
         let h = find_header(&data).unwrap();
         assert_eq!((h.group_id, h.carrier_sequence), (8, 2));
+    }
+
+    fn pkt(pusi: Option<u8>, payload: &[u8]) -> [u8; PACKET] {
+        let mut p = [0u8; PACKET];
+        p[0] = 0x47;
+        p[2] = 0x2d;
+        let body = match pusi {
+            Some(ptr) => {
+                p[1] = 0x40;
+                p[3] = ptr;
+                &mut p[4..]
+            }
+            None => &mut p[3..],
+        };
+        body[..payload.len()].copy_from_slice(payload);
+        p
+    }
+
+    fn tlv(len: usize, fill: u8) -> Vec<u8> {
+        let mut t = vec![0x7f, 0x03, (len >> 8) as u8, len as u8];
+        t.extend(std::iter::repeat_n(fill, len));
+        t
+    }
+
+    /// 実データで見つかった形: 前の TLV がパケットの終わりでちょうど終わると、
+    /// そのパケットはポインター 184 の先頭パケットになる。これを捨てると TLV が
+    /// 丸ごと抜け、しかも連鎖は壊れないので気づけない。
+    #[test]
+    fn pointer_184_ends_the_previous_tlv_instead_of_dropping_it() {
+        // A は 184 + 184 = 368 バイト (ヘッダー込み) で、2 パケット目の終わりで終わる。
+        let a = tlv(364, 0xaa);
+        let b = tlv(100, 0xbb);
+        let c = tlv(76, 0xcc); // B (104) + C (80) = 184 でパケットを埋める
+        let mut bc = b.clone();
+        bc.extend(&c);
+        let packets = [
+            pkt(Some(0), &a[..184]),
+            pkt(Some(184), &a[184..]),
+            pkt(Some(0), &bc),
+            pkt(Some(0), &tlv(10, 0xdd)),
+        ];
+        let mut asm = TlvAssembler::default();
+        let mut out = Vec::new();
+        for p in &packets {
+            asm.feed(p, &mut out);
+        }
+        let mut want = a.clone();
+        want.extend(&bc);
+        assert_eq!(out, want, "A must survive the pointer-184 packet");
+        assert_eq!(asm.bad, 0);
+    }
+
+    /// ポインター 0 への到着は、位相が違っても起きる (各パケットを NULL TLV で
+    /// 埋め切る区間)。これを良い連結として数えると、ずれた位相で同期してしまう。
+    #[test]
+    fn landing_on_a_pointer_zero_start_is_not_evidence() {
+        let packets: Vec<[u8; PACKET]> =
+            (0..60).map(|i| pkt(Some(0), &tlv(180, i as u8))).collect();
+        let refs: Vec<&[u8]> = packets.iter().map(|p| &p[..]).collect();
+        assert_eq!(score_links(&refs), (0, 0));
     }
 }

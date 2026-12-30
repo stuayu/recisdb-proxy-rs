@@ -103,6 +103,20 @@ pub struct MmtConverterConfig {
     /// Extra arguments appended verbatim, for options this struct does not
     /// model yet (`--disableADTSConversion`, `--customWinscardDLL`, …).
     pub extra_args: Vec<String>,
+    /// TLV → TLV descrambler run in front of the converter (stdin → stdout).
+    /// Kept only for bonded multi-carrier tunes; see
+    /// `bondriver::bonded::converter_config_for`.
+    pub tlv_descrambler: Option<TlvFilterCommand>,
+    /// The raw TLV this tune produces is still scrambled: convert it, but do
+    /// not hand it to raw-TLV clients (`SharedTuner::delivers_tlv`).
+    pub withhold_raw_tlv: bool,
+}
+
+/// An external stdin → stdout filter command.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TlvFilterCommand {
+    pub command_path: String,
+    pub args: Vec<String>,
 }
 
 /// Build the converter's argument list: `-` `-` for stdin → stdout.
@@ -353,6 +367,29 @@ impl MmtPipe {
         Self::spawn_with_no_output_timeout(
             &config.command_path,
             &build_args(config),
+            if first_data_grace.is_zero() {
+                NO_OUTPUT_ERROR_AFTER
+            } else {
+                first_data_grace
+            },
+        )
+    }
+
+    /// Spawn an arbitrary stdin → stdout filter (the bonded-TLV descrambler)
+    /// with the same plumbing, backlog bound and no-output watchdog.
+    pub fn spawn_filter(
+        filter: &TlvFilterCommand,
+        first_data_grace: Duration,
+    ) -> std::io::Result<Self> {
+        if filter.command_path.trim().is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "TLV descrambler path is empty ([mmttlv] bond_descrambler_command)",
+            ));
+        }
+        Self::spawn_with_no_output_timeout(
+            &filter.command_path,
+            &filter.args,
             if first_data_grace.is_zero() {
                 NO_OUTPUT_ERROR_AFTER
             } else {
@@ -946,6 +983,30 @@ mod tests {
             message.contains("exit status: 3") || message.contains("exit code: 3"),
             "the exit status is the useful half: {message}"
         );
+    }
+
+    /// The bonded-TLV descrambler is any stdin → stdout filter; it gets its
+    /// arguments verbatim (none of the converter's `-` `-` / `--no-progress`).
+    #[cfg(unix)]
+    #[test]
+    fn spawn_filter_passes_bytes_through_a_plain_filter() {
+        let filter = TlvFilterCommand {
+            command_path: "/bin/cat".into(),
+            args: vec![],
+        };
+        let mut pipe = MmtPipe::spawn_filter(&filter, Duration::ZERO).expect("spawn cat");
+        let payload: Vec<u8> = (0..4096u32).map(|i| i as u8).collect();
+        let mut out = pipe.push(&payload).expect("push");
+        for _ in 0..50 {
+            if out.len() >= payload.len() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            out.extend(pipe.push(&[]).expect("drain"));
+        }
+        assert_eq!(out, payload);
+        let empty = TlvFilterCommand::default();
+        assert!(MmtPipe::spawn_filter(&empty, Duration::ZERO).is_err());
     }
 
     /// The byte counters are what separate "never consumed anything" from

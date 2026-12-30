@@ -11,6 +11,8 @@
   - TLV はサービス単位に絞らず、多重化全体を返す。
 - **ノード間の TLV 中継。** 分散ノードの他拠点のチューナーからも `format=tlv` で受けられる。リース要求と応答に `payload` (`ts` / `tlv`) を足し、TS のときは従来とまったく同じ電文を送る。旧版のノードと混在しても TS の動作は変わらず、旧版のノードに TLV を頼んだときだけ 406 になる。詳細: `docs/DISTRIBUTED_TUNER_FABRIC.md` §4.2「Raw MMT/TLV leases」。
 - **BonDriver プロトコルでの生 TLV (EDCB の `.mmts` 録画)。** クライアント DLL の INI に `RawTlv=1` を書くと、4K の選局で TS に変換せず生 MMT/TLV を受け取る。`Hello` の末尾に capability (`CAP_RAW_TLV`) を足し、サーバーはそれを出したクライアントにだけ新しい `TlvData` 電文を送る。旧版のクライアント・サーバーとの組み合わせ、`RawTlv` を書かないクライアント、TS の選局は従来どおり TS。TLV は 188 バイトにそろえず、1 電文を完全な TLV パケットだけで作り、欠落の後は TLV の境界 (ヘッダが 3 個続く位置) から再開する。詳細: `docs/FOURK_SETUP.md`「BonDriver プロトコルで生 TLV を受ける」。
+- **BS8K の合成を BonDriver でも (`tsmfbond:`)。** 搬送波ごとに別の BonDriver (BonDriverProxyEx 経由を含む) を開き、recisdb-proxy が 3 波を 1 本の TLV に合成する。チューナーパスは `tsmfbond:<空間>/<ch1>,<ch2>,<ch3>|<BonDriver 1>|<BonDriver 2>|<BonDriver 3>`。合成した TLV は `[mmttlv] bond_descrambler_command` (B61 の復号器) で復号してから配るか、なければ変換器の CAS で復号する (この場合は生 TLV を配らない)。搬送波が欠けて 10 秒合成できなければリーダーを止める。詳細: `docs/FOURK_SETUP.md`「BS8K を BonDriver で合成する」。
+- **BS8K 合成の不具合修正 (px4daemon の空間 5 にも効く)。** ポインター 184 の先頭パケットを捨てていたため、MMTP パケットが数千個に 1 個抜けていた (音声は約 0.8%)。位相合わせで NULL 詰めの区間にだまされ、ずれた位相で同期することがあった。
 - **`[mmttlv] upstream_descrambled`。** BonDriverProxyEx の B61 などで上流が復号済みの TLV を渡すとき、変換器 (dantto4k v1.0.3 以降) に CAS 関連の引数を渡さない。詳細: `docs/FOURK_SETUP.md`「B61 経路」。
 - **ダッシュボードの表示。** 「接続中のクライアント」で、TLV を受けているセッションのチャンネル欄に「TLV」の札を付け、「形式」列 (`TS` / `MMT/TLV`) を足した。`GET /api/clients` に `stream_format` を足した。
 
