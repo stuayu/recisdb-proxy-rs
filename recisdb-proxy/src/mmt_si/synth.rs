@@ -90,7 +90,7 @@ pub struct SiSynthesizer {
 }
 
 impl SiSynthesizer {
-    pub fn sdr_video(&self) -> bool {
+    pub fn sdr_video(&self) -> Option<bool> {
         self.muxer.sdr_video()
     }
 

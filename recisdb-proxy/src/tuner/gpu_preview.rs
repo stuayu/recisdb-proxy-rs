@@ -173,6 +173,10 @@ pub fn rewrite(args: &mut Vec<String>, gpu: Gpu, source: Source, windows: bool) 
             );
         }
     }
+    // まれにしか届かないデータ (4K の番組情報) を待って書き出しが止まらないようにする。
+    if let Some(i) = kept.iter().rposition(|a| a == "-f") {
+        kept.splice(i..i, words("-max_interleave_delta 500000"));
+    }
     *args = kept;
     true
 }
@@ -367,6 +371,7 @@ mod tests {
         assert!(line.contains("-c:v hevc_qsv -f mpegts -i pipe:0"), "{line}");
         assert!(line.contains("-c:v h264_qsv"), "{line}");
         assert!(line.contains("tonemap_opencl="), "{line}");
+        assert!(line.contains("-max_interleave_delta 500000 -f mpegts"), "{line}");
         assert!(
             !line.contains("libx264") && !line.contains("zerolatency"),
             "{line}"
