@@ -666,8 +666,34 @@ async fn run_server(
             cas_proxy_server: file_config.mmttlv.cas_proxy_server.clone(),
             smart_card_reader_name: file_config.mmttlv.smart_card_reader_name.clone(),
             frontend_descrambled: file_config.mmttlv.frontend_descrambled,
+            upstream_descrambled: file_config.mmttlv.upstream_descrambled,
             extra_args: file_config.mmttlv.extra_args.clone(),
         };
+        if cfg.mmt_converter.upstream_descrambled {
+            let cas: Vec<String> = [
+                cfg.mmt_converter
+                    .boncaslink_server
+                    .as_ref()
+                    .map(|v| format!("boncaslink_server={v}")),
+                cfg.mmt_converter
+                    .cas_proxy_server
+                    .as_ref()
+                    .map(|v| format!("cas_proxy_server={v}")),
+                cfg.mmt_converter
+                    .smart_card_reader_name
+                    .as_ref()
+                    .map(|v| format!("smart_card_reader_name={v}")),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            if !cas.is_empty() {
+                warn!(
+                    "[mmttlv] upstream_descrambled=true のため CAS 設定 ({}) は使いません",
+                    cas.join(", ")
+                );
+            }
+        }
         if !cfg.mmt_converter.command_path.is_empty() {
             info!(
                 "  MMT/TLV converter: {} (bonCasLink={:?}, casProxy={:?}, reader={:?}, frontendDescrambled={})",

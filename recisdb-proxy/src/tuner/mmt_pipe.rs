@@ -96,6 +96,10 @@ pub struct MmtConverterConfig {
     /// produces a full-size, unplayable TS with no warning at all — worse than
     /// the missing-reader case, which at least says so on stderr.
     pub frontend_descrambled: bool,
+    /// The TLV is already descrambled upstream (BonDriverProxyEx B61=1, B25=0).
+    /// Suppresses the CAS options and `--frontend-descrambled`, since the
+    /// converter (dantto4k v1.0.3 以降) has nothing to descramble.
+    pub upstream_descrambled: bool,
     /// Extra arguments appended verbatim, for options this struct does not
     /// model yet (`--disableADTSConversion`, `--customWinscardDLL`, …).
     pub extra_args: Vec<String>,
@@ -114,36 +118,39 @@ pub struct MmtConverterConfig {
 pub fn build_args(config: &MmtConverterConfig) -> Vec<String> {
     let mut args: Vec<String> = Vec::new();
 
-    if let Some(addr) = config
-        .boncaslink_server
-        .as_ref()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-    {
-        args.push("--bonCasLinkServer".to_string());
-        args.push(addr.to_string());
-    }
-    if let Some(addr) = config
-        .cas_proxy_server
-        .as_ref()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-    {
-        args.push("--casProxyServer".to_string());
-        args.push(addr.to_string());
-    }
-    if let Some(name) = config
-        .smart_card_reader_name
-        .as_ref()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-    {
-        args.push("--smartCardReaderName".to_string());
-        args.push(name.to_string());
-    }
+    // 上流で復号済み (upstream_descrambled) のときは CAS 系と --frontend-descrambled を出さない。
+    if !config.upstream_descrambled {
+        if let Some(addr) = config
+            .boncaslink_server
+            .as_ref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            args.push("--bonCasLinkServer".to_string());
+            args.push(addr.to_string());
+        }
+        if let Some(addr) = config
+            .cas_proxy_server
+            .as_ref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            args.push("--casProxyServer".to_string());
+            args.push(addr.to_string());
+        }
+        if let Some(name) = config
+            .smart_card_reader_name
+            .as_ref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            args.push("--smartCardReaderName".to_string());
+            args.push(name.to_string());
+        }
 
-    if config.frontend_descrambled {
-        args.push("--frontend-descrambled".to_string());
+        if config.frontend_descrambled {
+            args.push("--frontend-descrambled".to_string());
+        }
     }
 
     args.push("--no-progress".to_string());
@@ -757,6 +764,48 @@ mod tests {
             ..Default::default()
         });
         assert!(!args.contains(&"--bonCasLinkServer".to_string()));
+    }
+
+    #[test]
+    fn upstream_descrambled_omits_cas_and_frontend_flags() {
+        let args = build_args(&MmtConverterConfig {
+            command_path: "dantto4k".to_string(),
+            boncaslink_server: Some("192.168.1.10:6900".to_string()),
+            cas_proxy_server: Some("127.0.0.1:24000".to_string()),
+            smart_card_reader_name: Some("My Reader 0".to_string()),
+            frontend_descrambled: true,
+            upstream_descrambled: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            args,
+            vec![
+                "--no-progress".to_string(),
+                "--no-stats".to_string(),
+                "-".to_string(),
+                "-".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn upstream_descrambled_keeps_extra_args_before_io() {
+        let args = build_args(&MmtConverterConfig {
+            command_path: "dantto4k".to_string(),
+            upstream_descrambled: true,
+            extra_args: vec!["--disableADTSConversion".to_string()],
+            ..Default::default()
+        });
+        assert_eq!(
+            args,
+            vec![
+                "--no-progress".to_string(),
+                "--no-stats".to_string(),
+                "--disableADTSConversion".to_string(),
+                "-".to_string(),
+                "-".to_string(),
+            ]
+        );
     }
 
     /// The converter exits successfully and writes a full-size TS even when it

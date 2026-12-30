@@ -367,6 +367,42 @@ Status: both halves are implemented and reachable over the transport. The
 request-path arbitration fallback is now shared by HTTP/Mirakurun and BNDP
 sessions; the serving side remains local-only by construction.
 
+#### Raw MMT/TLV leases (`payload: "tlv"`)
+
+A lease can carry the raw MMT/TLV a 4K reader receives before conversion,
+for Mirakurun `?format=tlv` requests served from a peer
+(`docs/FOURK_SETUP.md`「Mirakurun 互換 API で生 TLV を取る」).
+
+- `OpenLeaseRequest.payload` and `OpenLeaseReply.payload` are
+  `"ts"` (default) or `"tlv"`, `#[serde(default)]` and **omitted when TS**,
+  so a TS request/reply is byte-identical to what older nodes exchange.
+- The supplier checks after `acquire` that the reader runs the MMT/TLV
+  converter (`SharedTuner::delivers_tlv`); otherwise it answers
+  `406 Not Acceptable` and schedules the idle reader for close. It then
+  subscribes to the reader's raw TLV fanout instead of the TS one.
+- The pump cuts frames at TLV packet boundaries (`TlvPacketizer`, at most
+  188,000 bytes of whole packets per frame) and sets the new frame
+  flag `TLV` (`1 << 4`). Only TLV frames may have a payload that is not a
+  multiple of 188. Packet-aligned frames keep a VIEW discontinuity (dropped
+  frames) on a packet boundary, so the consumer's bytes stay parseable; a
+  resync inside the source stream is marked `DISCONTINUITY`. RECORD keeps the
+  no-silent-gap rule unchanged.
+- Mixed versions: an older supplier ignores the request field and opens a TS
+  lease; its reply has no `payload`, which reads as TS. The consumer
+  (`RemoteMuxStream::open_with_payload`) then releases that lease at once and
+  reports `FormatUnavailable` — TS is never handed out as TLV. An older
+  consumer never sends `payload`, so it never receives `TLV` frames.
+  `NodeCapabilities.supports_tlv` (default `false` when absent) is
+  informational only.
+- `open_best_with_payload` skips a peer that refused the format and tries the
+  next. If no peer succeeded and at least one refused the format, the HTTP
+  layer answers 406 so EPGStation retries as TS (which any peer can serve).
+- `programs/:id/stream?format=tlv` from a peer opens a second, TS lease on the
+  same peer and endpoint (`RemoteMuxStream::open_companion`) to feed the
+  EIT[p/f] gate. The peer's ordinary arbitration places it; normally it joins
+  the reader that already serves the TLV lease (not verified on hardware).
+  Both leases are released with the response body.
+
 ### 4.3 Route advertisement sync (`GET /node/v3/routes`)
 
 `node/advertise.rs` builds what this node offers. `node/sync.rs` keeps the
@@ -754,6 +790,10 @@ Done:
 - Remote fallback for BNDP `SetChannelSpace`, v1 `SetChannel`, and
   `SelectLogicalChannel`, with the same typed error predicate and lease source
   helper as HTTP.
+- Raw MMT/TLV leases (§4.2「Raw MMT/TLV leases」) for Mirakurun
+  `?format=tlv` on `services/:id/stream` and `programs/:id/stream`. Unit
+  tested (framing, packetizer, wire compatibility); not yet run between two
+  real nodes.
 
 ### 12.1 First real two-site test (2026-09-28, anonymized WAN test)
 

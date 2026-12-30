@@ -181,3 +181,11 @@ Webダッシュボードが使用するAPIの一覧。`/api/*` は、認証が�
 - `GET /services`
 - `GET /services/:id/stream`
 - `GET /channels/:type/:channel/stream`
+
+`GET /services/:id/stream`、`GET /programs/:id/stream`、`GET /channels/:type/:channel/stream` は、クエリ `format` で形式を選ぶ。
+
+- `format` 省略・`ts`・未知の値: MPEG-2 TS (`video/mp2t`)
+- `format=tlv`: 生の MMT/TLV (`application/octet-stream`)。サービス抽出はせず、多重化全体を返す。チューナーが TLV を出さないとき、または他ノードも TLV を出せないときは 406 を返す
+- `programs/:id/stream?format=tlv` は TS と同じく EIT[p/f] で番組の開始・終了を判定し、本体だけを TLV で返す
+
+詳細は `docs/FOURK_SETUP.md` の「Mirakurun 互換 API で生 TLV を取る」と `docs/EPGSTATION_COMPAT.md` §5.9 を参照。

@@ -495,6 +495,8 @@ pub struct SharedTuner {
     pub key: ChannelKey,
     /// Broadcast sender for TS data.
     tx: broadcast::Sender<Bytes>,
+    /// Broadcast sender for raw MMT/TLV chunks before conversion to TS.
+    tlv_tx: broadcast::Sender<Bytes>,
     epg_progress: Arc<EpgProgress>,
     /// Channel change notification sender.
     channel_change_tx: broadcast::Sender<()>,
@@ -578,10 +580,12 @@ impl SharedTuner {
         route_change_notify: Option<Arc<tokio::sync::Notify>>,
     ) -> Arc<Self> {
         let (tx, _) = broadcast::channel(BROADCAST_CAPACITY);
+        let (tlv_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         let (channel_change_tx, _) = broadcast::channel(1); // Only need to notify once
         Arc::new(Self {
             key,
             tx,
+            tlv_tx,
             epg_progress: {
                 let progress = EpgProgress::new();
                 crate::tuner::epg_coverage_flusher::register_progress(&progress);
@@ -865,6 +869,27 @@ impl SharedTuner {
         exclusive: bool,
         usage: TunerUsage,
     ) -> TunerSubscription {
+        self.subscribe_inner(priority, exclusive, usage, self.tx.subscribe())
+    }
+
+    /// Subscribe to raw MMT/TLV data while registering the same tuner claim
+    /// and subscriber lifetime as a TS subscription.
+    pub fn subscribe_tlv_with_claim_class(
+        self: &Arc<Self>,
+        priority: i32,
+        exclusive: bool,
+        usage: TunerUsage,
+    ) -> TunerSubscription {
+        self.subscribe_inner(priority, exclusive, usage, self.tlv_tx.subscribe())
+    }
+
+    fn subscribe_inner(
+        self: &Arc<Self>,
+        priority: i32,
+        exclusive: bool,
+        usage: TunerUsage,
+        rx: broadcast::Receiver<Bytes>,
+    ) -> TunerSubscription {
         let id = self.next_claim_id.fetch_add(1, Ordering::Relaxed);
         self.claims.lock().unwrap().insert(
             id,
@@ -883,9 +908,17 @@ impl SharedTuner {
         );
         TunerSubscription {
             tuner: Arc::clone(self),
-            rx: self.tx.subscribe(),
+            rx,
             claim_id: Some(id),
         }
+    }
+
+    /// Whether this reader is configured to deliver MMT/TLV.
+    pub fn delivers_tlv(&self) -> bool {
+        self.mmt_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
     }
 
     /// Subscribe to the TS data stream WITHOUT incrementing the subscriber
@@ -1496,7 +1529,12 @@ impl SharedTuner {
                     return;
                 }
             },
-            None => None,
+            None => {
+                // A restart without a converter must not keep advertising
+                // TLV from an earlier run (`delivers_tlv`).
+                *shared.mmt_status.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                None
+            }
         };
 
         let mut b25 = if startup_config.b25_enabled {
@@ -1853,6 +1891,9 @@ impl SharedTuner {
                     // 4K: what the driver handed over is MMT/TLV, not TS.
                     // Convert first; everything below (B25, the analyzer, the
                     // broadcast) only ever sees the converted TS.
+                    if mmt.is_some() && shared.tlv_tx.receiver_count() > 0 {
+                        let _ = shared.tlv_tx.send(Bytes::copy_from_slice(&buf[..n]));
+                    }
                     let converted;
                     let raw: &[u8] = match mmt.as_mut() {
                         Some(pipe) => match pipe.push(&buf[..n]) {
@@ -2741,6 +2782,12 @@ impl UntrackedSubscription {
     pub(crate) async fn recv(&mut self) -> Result<Bytes, broadcast::error::RecvError> {
         self.rx.recv().await
     }
+
+    /// The bare receiver, for consumers that take a `broadcast::Receiver`
+    /// (the TS side of a `format=tlv` program stream's EIT gate).
+    pub(crate) fn into_receiver(self) -> broadcast::Receiver<Bytes> {
+        self.rx
+    }
 }
 
 #[cfg(test)]
@@ -2848,6 +2895,20 @@ mod tests {
             tuner.incumbent_claim().map(|claim| claim.usage),
             Some(TunerUsage::Record)
         );
+    }
+
+    #[test]
+    fn tlv_subscription_counts_as_a_claim() {
+        let tuner = SharedTuner::new(ChannelKey::simple("/dev/test-tlv", 1), 1);
+        assert_eq!(tuner.subscriber_count(), 0);
+        let subscription = tuner.subscribe_tlv_with_claim_class(10, false, TunerUsage::View);
+        assert_eq!(tuner.subscriber_count(), 1);
+        assert_eq!(
+            tuner.incumbent_claim().map(|claim| claim.usage),
+            Some(TunerUsage::View)
+        );
+        drop(subscription);
+        assert_eq!(tuner.subscriber_count(), 0);
     }
 
     #[tokio::test]
@@ -3049,6 +3110,42 @@ mod tests {
         assert!(
             wait_calls.load(Ordering::SeqCst) <= 2,
             "pending slices must be drained without a WaitTsStream call between them"
+        );
+        shared.stop_reader().await;
+    }
+
+    #[tokio::test]
+    async fn ts_reader_publishes_nothing_on_the_tlv_channel() {
+        let shared = SharedTuner::new(ChannelKey::simple("/dev/no-tlv", 1), 1);
+        assert_eq!(shared.tlv_tx.receiver_count(), 0);
+        let mut tlv_rx = shared.subscribe_tlv_with_claim_class(1, false, TunerUsage::View);
+
+        let mut ts_rx = shared.subscribe_untracked();
+        let source = FakeTsSource::new().with_chunk(vec![0x47; 188]);
+        let ready_rx = shared
+            .spawn_fake_reader(
+                source,
+                0,
+                1,
+                ReaderStartupConfig {
+                    b25_enabled: false,
+                    ..test_startup_config()
+                },
+            )
+            .await;
+        let ready = tokio::time::timeout(Duration::from_secs(2), ready_rx)
+            .await
+            .expect("ready signal timed out")
+            .expect("ready channel closed unexpectedly");
+        assert!(ready.is_ok());
+        let _ = tokio::time::timeout(Duration::from_secs(1), ts_rx.recv())
+            .await
+            .expect("reader did not publish its TS test chunk");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), tlv_rx.recv())
+                .await
+                .is_err(),
+            "a TS reader without an MMT converter must not publish TLV chunks"
         );
         shared.stop_reader().await;
     }

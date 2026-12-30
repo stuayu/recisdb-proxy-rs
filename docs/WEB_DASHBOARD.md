@@ -566,6 +566,8 @@ created_at は最古、updated_at は最新をマージ)。地上波の広域局
 }
 ```
 
+各要素には `stream_class` (`view` / `record` / `preview`) と `stream_format` (`ts` / `tlv`) も入る。`stream_format` が `tlv` になるのは、Mirakurun 互換 API に `?format=tlv` で接続し、生 MMT/TLV を受けているセッションだけ (BonDriver 接続は常に `ts`)。概要タブの「接続中のクライアント」では、TLV のセッションのチャンネル欄に「TLV」の札が付き、「形式」列に `MMT/TLV` と出る。
+
 ### GET /api/events
 
 ダッシュボード更新通知用の Server-Sent Events エンドポイント。`event: refresh` を受け取ったクライアントは `/api/stats` や `/api/clients` を再取得する。

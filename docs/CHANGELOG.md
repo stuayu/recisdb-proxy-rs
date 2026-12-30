@@ -1,0 +1,18 @@
+# 変更履歴
+
+リリースごとの利用者向けの変更点。設計の詳細は各ドキュメントを参照。
+
+## 未リリース (feature/tlv-raw-stream)
+
+### 追加
+
+- **生 MMT/TLV の配信 (`format=tlv`)。** Mirakurun 互換 API の `services/{id}/stream`、`programs/{id}/stream`、`channels/{type}/{channel}/stream` に `?format=tlv` を付けると、4K チューナーが受けた生 MMT/TLV を変換前のまま `application/octet-stream` で返す。省略時・`format=ts`・未知の値は従来どおり TS。`/api/docs` に `format` (`enum: ["ts","tlv"]`) を宣言したので、EPGStation など makeding/Mirakurun と同じ取り決めのクライアントがそのまま使える。出せないときは 406 (`Requested Stream Format Unavailable`) を返し、クライアントは TS で取り直せる。詳細: `docs/FOURK_SETUP.md`「Mirakurun 互換 API で生 TLV を取る」。
+  - 番組ストリーム (`programs/{id}/stream?format=tlv`) は、TS と同じ EIT[p/f] の判定で開始と終了を決め、本体だけ TLV で返す。
+  - TLV はサービス単位に絞らず、多重化全体を返す。
+- **ノード間の TLV 中継。** 分散ノードの他拠点のチューナーからも `format=tlv` で受けられる。リース要求と応答に `payload` (`ts` / `tlv`) を足し、TS のときは従来とまったく同じ電文を送る。旧版のノードと混在しても TS の動作は変わらず、旧版のノードに TLV を頼んだときだけ 406 になる。詳細: `docs/DISTRIBUTED_TUNER_FABRIC.md` §4.2「Raw MMT/TLV leases」。
+- **`[mmttlv] upstream_descrambled`。** BonDriverProxyEx の B61 などで上流が復号済みの TLV を渡すとき、変換器 (dantto4k v1.0.3 以降) に CAS 関連の引数を渡さない。詳細: `docs/FOURK_SETUP.md`「B61 経路」。
+- **ダッシュボードの表示。** 「接続中のクライアント」で、TLV を受けているセッションのチャンネル欄に「TLV」の札を付け、「形式」列 (`TS` / `MMT/TLV`) を足した。`GET /api/clients` に `stream_format` を足した。
+
+### 未確認
+
+- いずれも実機 (4K チューナー、2 拠点のノード) では未確認。単体テストのみ。

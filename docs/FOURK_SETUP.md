@@ -128,6 +128,60 @@ dantto4k は `BonDriver_dantto4k.dll` も同梱していて、これは内側の
 ダウンロード・展開・DB登録・プレビュー準備・サービス登録はウィザードのワーカースレッドで
 実行し、画面にはスピナーと直近ログを表示する。
 
+## B61 経路 (BonDriverProxyEx で復号済み TLV を受ける)
+
+BonDriverProxyEx の B61 (復号済み TLV) を上流に置き、recisdb-proxy はカードを一切使わずに TLV を変換する構成。未実機確認。
+
+- クライアント側 `BonDriver_Proxy.ini`: `B61=1`、`B25=0`
+- recisdb-proxy 側: `bon_drivers.stream_format='mmttlv'`、専用ポート
+- `recisdb-proxy.toml`:
+
+  ```toml
+  [mmttlv]
+  command_path = "dantto4k"
+  upstream_descrambled = true   # CAS 引数と --frontend-descrambled を出さない
+  ```
+
+- dantto4k は v1.0.3 以降を使う。
+- `B61_STRIP_HDR` は使わない。除去すると dantto4k や libaribtlv が MMTP を読めなくなる。
+- `upstream_descrambled = true` のとき `boncaslink_server` / `cas_proxy_server` / `smart_card_reader_name` は無視され、起動時に警告が出る。
+- 上流で復号されていない TLV をこの経路に流すと、警告なしで再生できない TS になる。B25=0 を必ず守る。
+
+## Mirakurun 互換 API で生 TLV を取る (`format=tlv`)
+
+`GET /mirakurun/api/services/{id}/stream`、`GET /mirakurun/api/programs/{id}/stream`、`GET /mirakurun/api/channels/{type}/{channel}/stream` は、クエリ `format` で返す形式を選ぶ。
+
+| 指定 | 応答 |
+| --- | --- |
+| 省略・`format=ts`・未知の値 (`xyz` など) | MPEG-2 TS (`video/mp2t`)。従来と同じ |
+| `format=tlv` | 生の MMT/TLV (`application/octet-stream`) |
+
+- `format=tlv` の応答は **TLV 全体** で、サービス単位の抽出はしない。多重化内の全サービスを含む。TS の `services/{id}/stream` が行うサービス絞り込み (`TsServiceFilter`) は TLV には効かない。
+- 応答の先頭は TLV パケットの境界 (`0x7F`) にそろえる。境界は「`0x7F` + 有効なパケット型」が長さどおりの間隔で **3 個続く** 位置とする (2 個だとパケットの中身に偶然現れる並びで偽の境界を取りやすい)。この判定は TLV と分かっているストリームの頭出しにだけ使い、TS か TLV かの判別には使わない (それは選局時の変換器の有無で決まる)。
+- `format` のクエリが解釈できない (同じキーの重複など) ときは 400 にせず TS として扱う。
+- `programs/{id}/stream?format=tlv` は、TS のときと同じ EIT[p/f] の門 (`ProgramGate`) で開始と終了を決める。門は同じ受信の **変換後の TS** から読む (SI はすべて TS で扱うため)。変換器は TLV より少し遅れて TS を出すので、開始と終了は TLV に対して少し遅れる。録画は「present になった後から」始まり、末尾に次の番組が少し入ることがある。
+- 他ノード経由 (分散ノード) でも TLV を中継できる。仕組みと旧版ノードとの混在は `docs/DISTRIBUTED_TUNER_FABRIC.md` §4.2「Raw MMT/TLV leases」。
+  - `programs/{id}/stream?format=tlv` を他ノードから取るときは、同じノードに TS のリースをもう 1 本開いて門に使う。通常は同じチューナーに相乗りする (未実機確認)。
+- 次の場合は **406** (`Requested Stream Format Unavailable`) を返す。EPGStation はこれを受けて TS で録画し直す。
+  - 選ばれたローカルのチューナーが TLV を出さないとき (`tuner does not deliver MMT/TLV`)。確保したチューナーは通常の待機終了に回す。
+  - ローカルのチューナーが取れず、他ノードも TLV を出せなかったとき (旧版ノード、相手のチューナーが TS など)。他ノードが空いていない理由だけで断られたときは、TS と同じエラー (503 など) を返す。
+  - `programs/{id}/stream?format=tlv` で、他ノードの門用 TS リースが開けなかったとき。
+  - 406 になるのは、チャンネルの解決や選局より後。解決に失敗したときは、TS と同じエラー (404 / 503 など) を返す。
+- `/api/docs` では `format` を `enum: ["ts", "tlv"]` で宣言する (3 つのストリームすべて)。
+- 録画の失敗の扱い (LossPolicy):
+  - `services/{id}/stream` は `X-Mirakurun-Priority` が録画閾値以上のとき `Record` になり、**Fatal**。受信の取りこぼし (lag) があると、応答がエラーで終わる。録画ファイルを黙って壊さないため。
+  - `programs/{id}/stream` は常に `Record`。門が開いた後の TLV の取りこぼし、TLV の供給元の終了、門用 TS の供給元の終了は、応答をエラーで終える。門が開く前の TLV の取りこぼしと、門用 TS の取りこぼしは続行する (まだ何も送っていない / EIT[p/f] は数秒ごとに繰り返し届く)。
+  - `channels/{type}/{channel}/stream` は **Recover** 固定。lag 時は境界を取り直して続ける。
+  - 視聴 (`View`) は、どの経路も Recover。
+- 切断 (`POST /api/clients/{id}/disconnect`) は TS と同じく、ボディの終了として扱われる。
+- ダッシュボードの「接続中のクライアント」では、TLV のセッションのチャンネル欄に「TLV」の札が付き、「形式」列が `MMT/TLV` になる。`GET /api/clients` の各要素の `stream_format` は `"ts"` か `"tlv"`。
+
+### 運用上の制約
+
+- ProxyEx の B61 / B25 は、同じチューナー・チャンネルで最初に TsReader を作ったクライアントの要求で決まります。4K 用には B61=1・B25=0 の専用ポート (または専用の ProxyEx) を用意し、TVTest など B25 を要求するクライアントを混ぜないでください。
+- `B61_STRIP_HDR` は使わないでください。`B61_STRIP=1` (Null の除去) は使えます。
+- 復号の失敗は、EPGStation の `TlvDropCheckerModel` が `scrambledPacketCount` として数え、ドロップログと録画一覧に出します。recisdb-proxy 側では数えません (B61 の統計はクライアントに届かないため)。
+
 ## 障害診断ログ
 
 4Kリーダーは10秒ごとに `[MmtPipe] status` をINFO出力する。`input` はBonDriverから受け取ったMMT/TLV、`output` は変換器stdoutのTS、`queued` はstdin待ち行列のチャンク数とバイト数 (上限16 MiB に対する割合)、`dropped` は投入できず破棄したチャンク。`no_output_for` は読者の初回TS猶予に従い、猶予超過時に変換器のstdout停止としてERRORになる。stderrは未知行もWARNへ出し、復号失敗、プロセス終了、変換器停滞を区別できる。

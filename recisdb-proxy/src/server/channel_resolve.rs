@@ -123,6 +123,12 @@ pub enum ChannelResolveError {
         drivers: usize,
         path: String,
     },
+    /// The requested payload (raw MMT/TLV) cannot be produced: no local
+    /// tuner was available and every peer that could take the mux refused
+    /// the format. Maps to Mirakurun's `406 Requested Stream Format
+    /// Unavailable`, which makes EPGStation fall back to TS.
+    #[error("Requested Stream Format Unavailable: {0}")]
+    FormatUnavailable(String),
 }
 
 /// One physical selection target for a service: a driver + space/channel a
@@ -421,6 +427,31 @@ pub async fn start_source_for_service_with_claim(
     claim: EffectiveClaim,
     stream_class: recisdb_protocol::StreamClass,
 ) -> Result<StreamSource, ChannelResolveError> {
+    start_source_for_service_with_payload(
+        tuner_pool,
+        database,
+        resolved,
+        claim,
+        stream_class,
+        crate::node::StreamPayload::Ts,
+    )
+    .await
+}
+
+/// [`start_source_for_service_with_claim`] for an explicit payload.
+///
+/// The payload only shapes the *remote* fallback (the peer is asked for a
+/// lease of that payload). A local tuner is returned as-is: whether it
+/// delivers MMT/TLV is for the caller to check (`SharedTuner::delivers_tlv`),
+/// because the reader, not this resolver, knows.
+pub async fn start_source_for_service_with_payload(
+    tuner_pool: &Arc<TunerPool>,
+    database: &DatabaseHandle,
+    resolved: &ResolvedService,
+    claim: EffectiveClaim,
+    stream_class: recisdb_protocol::StreamClass,
+    payload: crate::node::StreamPayload,
+) -> Result<StreamSource, ChannelResolveError> {
     let local = try_acquire(tuner_pool, database, resolved, claim).await;
     let outcome = match local {
         Ok(outcome) => {
@@ -439,13 +470,14 @@ pub async fn start_source_for_service_with_claim(
         }
     };
 
-    match open_remote_source_for_mux(
+    match open_remote_source_for_mux_with_payload(
         database,
         resolved.channel.nid,
         resolved.channel.tsid,
         Some(resolved.channel.sid),
         stream_class,
         claim,
+        payload,
     )
     .await
     {
@@ -465,6 +497,12 @@ pub async fn start_source_for_service_with_claim(
                 "[HTTP stream] no remote node could serve service id={} either: {}",
                 resolved.channel.id, remote_error
             );
+            if let crate::node::ConsumeError::FormatUnavailable(reason) = remote_error {
+                // Tell the client to ask again for TS rather than report a
+                // busy tuner: a TS request can still be served (locally once
+                // a tuner frees up, or by the same peers).
+                return Err(ChannelResolveError::FormatUnavailable(reason));
+            }
             Err(map_acquire_error(tuner_pool, resolved, outcome).await)
         }
     }
@@ -481,6 +519,28 @@ pub(crate) async fn open_remote_source_for_mux(
     stream_class: recisdb_protocol::StreamClass,
     claim: EffectiveClaim,
 ) -> Result<Arc<crate::node::RemoteMuxStream>, crate::node::ConsumeError> {
+    open_remote_source_for_mux_with_payload(
+        database,
+        nid,
+        tsid,
+        sid,
+        stream_class,
+        claim,
+        crate::node::StreamPayload::Ts,
+    )
+    .await
+}
+
+/// [`open_remote_source_for_mux`] for an explicit payload (TS or raw TLV).
+pub(crate) async fn open_remote_source_for_mux_with_payload(
+    database: &DatabaseHandle,
+    nid: u16,
+    tsid: u16,
+    sid: Option<u16>,
+    stream_class: recisdb_protocol::StreamClass,
+    claim: EffectiveClaim,
+    payload: crate::node::StreamPayload,
+) -> Result<Arc<crate::node::RemoteMuxStream>, crate::node::ConsumeError> {
     let local_identity = {
         let db = database.lock().await;
         crate::node::NodeStore::new(&db)
@@ -488,7 +548,7 @@ pub(crate) async fn open_remote_source_for_mux(
             .map_err(|e| crate::node::ConsumeError::Transport(e.to_string()))?
     };
 
-    let stream = crate::node::RemoteMuxStream::open_best(
+    let stream = crate::node::RemoteMuxStream::open_best_with_payload(
         database,
         &local_identity,
         crate::node::LogicalMuxId { nid, tsid },
@@ -496,6 +556,7 @@ pub(crate) async fn open_remote_source_for_mux(
         stream_class,
         claim,
         REMOTE_SEARCH_BUDGET_MS,
+        payload,
     )
     .await?;
     Ok(Arc::new(stream))

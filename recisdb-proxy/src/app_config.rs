@@ -151,6 +151,12 @@ pub struct MmtTlvSection {
     /// unplayable TS with no warning.
     #[serde(default)]
     pub frontend_descrambled: bool,
+    /// The TLV is already descrambled upstream (e.g. BonDriverProxyEx with
+    /// B61=1, B25=0). Passes no CAS options and no `--frontend-descrambled`
+    /// to the converter (dantto4k v1.0.3 以降向け). Keep this off for a raw
+    /// tuner BonDriver.
+    #[serde(default)]
+    pub upstream_descrambled: bool,
     /// Extra arguments appended verbatim (`--disableADTSConversion`,
     /// `--customWinscardDLL <path>`, …).
     #[serde(default)]

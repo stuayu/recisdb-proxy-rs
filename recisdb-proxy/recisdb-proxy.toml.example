@@ -230,6 +230,11 @@ preprocessor_path = "C:\\DTV\\KonomiTV\\server\\thirdparty\\tsreadex\\tsreadex.e
 # TS が出力されます
 # frontend_descrambled = false
 #
+# 上流で復号済みの TLV を受ける場合 (BonDriverProxyEx の B61=1、B25=0) に true にします。
+# CAS 引数と --frontend-descrambled を変換器に渡さなくなります。
+# この設定が true のとき boncaslink_server / cas_proxy_server / smart_card_reader_name は使われません。
+# upstream_descrambled = false
+#
 # その他の引数をそのまま渡します
 # extra_args = ["--disableADTSConversion"]
 
