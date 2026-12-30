@@ -33,7 +33,11 @@ pub enum Source {
 
 /// 組み直しの対象になる引数から、今のエンコーダー名と `-vf` を読む。
 fn inspect(args: &[String]) -> Option<(&str, &str)> {
-    let value = |flag: &str| args.iter().rposition(|a| a == flag).and_then(|i| args.get(i + 1));
+    let value = |flag: &str| {
+        args.iter()
+            .rposition(|a| a == flag)
+            .and_then(|i| args.get(i + 1))
+    };
     Some((value("-c:v")?.as_str(), value("-vf")?.as_str()))
 }
 
@@ -89,7 +93,8 @@ pub fn rewrite(args: &mut Vec<String>, gpu: Gpu, source: Source, windows: bool) 
         i += 1;
     }
 
-    const TONEMAP: &str = "tonemap_opencl=tonemap=hable:desat=0:t=bt709:m=bt709:p=bt709:format=nv12";
+    const TONEMAP: &str =
+        "tonemap_opencl=tonemap=hable:desat=0:t=bt709:m=bt709:p=bt709:format=nv12";
     let hlg = source == Source::HevcHlg;
     let (devices, decode, chain) = match gpu {
         Gpu::Qsv => {
@@ -99,7 +104,8 @@ pub fn rewrite(args: &mut Vec<String>, gpu: Gpu, source: Source, windows: bool) 
                 (true, true) => "-init_hw_device d3d11va=dx:,vendor=0x8086 -init_hw_device qsv=qs@dx -init_hw_device opencl=ocl@dx -filter_hw_device ocl",
                 (true, false) => "-init_hw_device vaapi=va -init_hw_device qsv=qs@va -init_hw_device opencl=ocl@va -filter_hw_device ocl",
             };
-            let mut decode = "-hwaccel qsv -hwaccel_device qs -hwaccel_output_format qsv".to_owned();
+            let mut decode =
+                "-hwaccel qsv -hwaccel_device qs -hwaccel_output_format qsv".to_owned();
             // HEVC は QSV デコーダーの指定が要る。
             if source != Source::Interlaced {
                 decode.push_str(" -c:v hevc_qsv");
@@ -116,7 +122,11 @@ pub fn rewrite(args: &mut Vec<String>, gpu: Gpu, source: Source, windows: bool) 
             (devices, decode, chain)
         }
         Gpu::Nvenc => {
-            let devices = if hlg { "-init_hw_device opencl=ocl -filter_hw_device ocl" } else { "" };
+            let devices = if hlg {
+                "-init_hw_device opencl=ocl -filter_hw_device ocl"
+            } else {
+                ""
+            };
             let decode = "-hwaccel cuda -hwaccel_output_format cuda".to_owned();
             let chain = match source {
                 Source::Interlaced => format!("yadif_cuda=0:-1:1,scale_cuda={width}:{height}:format=nv12"),
@@ -144,7 +154,9 @@ pub fn rewrite(args: &mut Vec<String>, gpu: Gpu, source: Source, windows: bool) 
         if kept[i + 1] != gpu.encoder() {
             // ソフトウェアエンコーダー固有の指定も一緒に置き換える。
             let mut end = i + 2;
-            while end + 1 < kept.len() && ["-preset", "-tune", "-profile:v"].contains(&kept[end].as_str()) {
+            while end + 1 < kept.len()
+                && ["-preset", "-tune", "-profile:v"].contains(&kept[end].as_str())
+            {
                 end += 2;
             }
             let tuning = crate::database::video_encoder_tuning(gpu.encoder());
@@ -152,7 +164,10 @@ pub fn rewrite(args: &mut Vec<String>, gpu: Gpu, source: Source, windows: bool) 
             if !replacement.iter().any(|a| a == "-profile:v") {
                 replacement.extend(words("-profile:v high"));
             }
-            kept.splice(i + 1..end, std::iter::once(gpu.encoder().to_owned()).chain(replacement));
+            kept.splice(
+                i + 1..end,
+                std::iter::once(gpu.encoder().to_owned()).chain(replacement),
+            );
         }
     }
     *args = kept;
@@ -215,11 +230,20 @@ fn capabilities(ffmpeg: &str) -> Capabilities {
 
 /// 自動生成の引数か。4K の旧版には `setsar=1` が無い。
 fn is_generated(filter: &str, joined: &str) -> bool {
-    const GPU_OR_COLOUR: [&str; 7] = ["vpp_", "_cuda", "tonemap", "lut3d", "zscale", "libplacebo", "hwupload"];
+    const GPU_OR_COLOUR: [&str; 7] = [
+        "vpp_",
+        "_cuda",
+        "tonemap",
+        "lut3d",
+        "zscale",
+        "libplacebo",
+        "hwupload",
+    ];
     filter.contains("scale=")
         && !GPU_OR_COLOUR.iter().any(|f| filter.contains(f))
         && (filter.contains("setsar=1")
-            || (filter == "scale=1280:720:flags=fast_bilinear" && joined.contains("-skip_loop_filter:v")))
+            || (filter == "scale=1280:720:flags=fast_bilinear"
+                && joined.contains("-skip_loop_filter:v")))
 }
 
 /// プレビュー起動時に呼ぶ。外部コマンドを実行するのでブロッキングスレッドで使う。
@@ -282,19 +306,31 @@ mod tests {
         assert!(line.contains("-c:v hevc_qsv -f mpegts -i pipe:0"), "{line}");
         assert!(line.contains("-c:v h264_qsv"), "{line}");
         assert!(line.contains("tonemap_opencl="), "{line}");
-        assert!(!line.contains("libx264") && !line.contains("zerolatency"), "{line}");
-        assert!(!line.contains("-skip_frame") && !line.contains("-pix_fmt"), "{line}");
+        assert!(
+            !line.contains("libx264") && !line.contains("zerolatency"),
+            "{line}"
+        );
+        assert!(
+            !line.contains("-skip_frame") && !line.contains("-pix_fmt"),
+            "{line}"
+        );
     }
 
     #[test]
     fn interlaced_preview_uses_gpu_deinterlace() {
-        for (gpu, filter) in [(Gpu::Qsv, "vpp_qsv=deinterlace=2:w=1280:h=720"), (Gpu::Nvenc, "yadif_cuda=0:-1:1,scale_cuda=1280:720")] {
+        for (gpu, filter) in [
+            (Gpu::Qsv, "vpp_qsv=deinterlace=2:w=1280:h=720"),
+            (Gpu::Nvenc, "yadif_cuda=0:-1:1,scale_cuda=1280:720"),
+        ] {
             let mut args = split(&crate::database::preview_encode_args_ffmpeg(gpu.encoder()));
             assert!(rewrite(&mut args, gpu, Source::Interlaced, true));
             let line = args.join(" ");
             println!("{line}");
             assert!(line.contains(filter), "{line}");
-            assert!(!line.contains(" yadif=") && !line.contains("hevc_"), "{line}");
+            assert!(
+                !line.contains(" yadif=") && !line.contains("hevc_"),
+                "{line}"
+            );
         }
     }
 
@@ -308,7 +344,8 @@ mod tests {
 
     #[test]
     fn custom_filters_are_left_alone() {
-        let original = split("-i pipe:0 -vf tonemap=hable,scale=640:360,setsar=1 -c:v h264_qsv pipe:1");
+        let original =
+            split("-i pipe:0 -vf tonemap=hable,scale=640:360,setsar=1 -c:v h264_qsv pipe:1");
         let mut args = original.clone();
         apply("ffmpeg-that-does-not-exist", &mut args, true, true);
         assert_eq!(args, original);

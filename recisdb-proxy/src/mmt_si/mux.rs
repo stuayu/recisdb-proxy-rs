@@ -49,13 +49,21 @@ impl Muxer {
 
     /// MPT が映像を SDR と示しているか。不明は `false` (4K/8K の放送は HLG)。
     pub fn sdr_video(&self) -> bool {
-        let mut videos = self.services.values().flatten().filter(|t| t.video).peekable();
+        let mut videos = self
+            .services
+            .values()
+            .flatten()
+            .filter(|t| t.video)
+            .peekable();
         videos.peek().is_some() && videos.all(|t| (1..=3).contains(&t.transfer))
     }
 
     /// PMT の本体 (PCR_PID から)。
     pub fn pmt_body(&self, service_id: u16) -> Vec<u8> {
-        let tracks = self.services.get(&service_id).map_or(&[][..], Vec::as_slice);
+        let tracks = self
+            .services
+            .get(&service_id)
+            .map_or(&[][..], Vec::as_slice);
         let pcr = tracks.iter().find(|t| t.video).map_or(0x1FFF, |t| t.pid);
         let mut body = (0xE000 | pcr).to_be_bytes().to_vec();
         body.extend_from_slice(&[0xF0, 0x00]);
@@ -81,12 +89,7 @@ impl Muxer {
         continuity: &mut HashMap<u16, u8>,
         out: &mut Vec<u8>,
     ) {
-        let Some(track) = self
-            .services
-            .values()
-            .flatten()
-            .find(|t| t.id == track_id)
-        else {
+        let Some(track) = self.services.values().flatten().find(|t| t.id == track_id) else {
             return;
         };
         let pts = pts + TIME_OFFSET;
