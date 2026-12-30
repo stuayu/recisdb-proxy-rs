@@ -300,9 +300,9 @@ IPTV の種別分けがすべて BS と混ざったままになる。
 TS への写像は `docs/FOURK_SETUP.md` の根拠を参照。
 
 4K 番組の識別は、proxy 内部では `nid=0x000B`、`sid=service_id`、
-`tsid=tlv_stream_id` (dantto4k が変換後 TS の transport_stream_id へ設定)、
-`event_id` で行う。MH-EIT 自体は API へ直接出さず、dantto4k が TS EIT へ
-変換した後に通常の EPG 収集・programs UPSERT を通る。
+`tsid=tlv_stream_id` (`mmt_si` が組み直した TS の transport_stream_id へ設定)、
+`event_id` で行う。MH-EIT 自体は API へ直接出さず、`mmt_si` が TS EIT へ
+組み直した後に通常の EPG 収集・programs UPSERT を通る。
 
 **入力としては `BS` も `BS4K` / `CS4K` も受け付ける。**
 `type=BS` の候補バンドに `FourK` を残してあるので、この変更より前に発行された
@@ -592,7 +592,7 @@ first-TS猶予超過時は接続を終了する。開始待ちを示す独自chu
 ### 5.9 `format=tlv` (生 MMT/TLV の取得、R5/R6、2026-12-30 更新)
 
 - `GET /services/{id}/stream`、`GET /programs/{id}/stream`、`GET /channels/{type}/{channel}/stream` は、クエリ `format=ts|tlv` を受ける。未指定・`ts`・未知の値は TS (従来どおり)。`format=tlv` は生 MMT/TLV を `application/octet-stream` で返す。サービス抽出はしない (多重化全体)。
-- `programs/{id}/stream?format=tlv` は TS と同じ EIT[p/f] の門で開始・終了を決める。門は同じ受信の変換後 TS から読むので、TLV に対して少し遅れて開閉する (詳細: `docs/FOURK_SETUP.md`)。
+- `programs/{id}/stream?format=tlv` は TS と同じ EIT[p/f] の門で開始・終了を決める。門は同じ受信の `mmt_si` が組み直した TS から読む (詳細: `docs/FOURK_SETUP.md`)。
 - 供給元が他ノードでも TLV を返せる (ノード間の TLV リース。`docs/DISTRIBUTED_TUNER_FABRIC.md` §4.2)。
 - `/api/docs` は `format` を `enum: ["ts", "tlv"]` で宣言する (3 パス)。未知の値は TS として扱う。宣言は makeding/Mirakurun huggy/4.0 と同じ取り決め。
 - 406 (`Requested Stream Format Unavailable`) の条件: 選ばれたローカルのチューナーが TLV を出さない / ローカルが取れず、他ノードが TLV を出せない (旧版ノードなど) / 他ノードからの番組ストリームで門用の TS リースが開けない。
@@ -623,7 +623,7 @@ first-TS猶予超過時は接続を終了する。開始待ちを示す独自chu
 | SID/TSID 0 の仮チャンネル行 | 実装済み (2026-09-11) | `usable_channels()` で `sid != 0 && tsid != 0` を満たさない行を除外し、`/services` と `/channels` に物理チャンネルだけの仮行を出さない。**本番 (fuku) で確認した事実**: 修正前は `/services` に `serviceId: 0` の偽サービスが 31 件 (「40Ch」「29Ch」など物理ch名) 出ていた。しかも仮行 `(nid, tsid=0)` も 1 multiplex として `assign_channel_strings()` の衝突判定に数えられ、**仮行が自然なチャンネル文字列を先取りし、実在の multiplex が長い形へ押し出されていた** (例: 仮行が `GR/24_32128`、NHK総合・岐阜 (32128, 32128) が `GR/24_32128_32128`)。修正後は偽サービスが消え、実在 multiplex のチャンネル文字列が短くなる (`24_32128_32128` → `24_32128`、衝突相手が無くなれば `24`)。**サービス ID (`networkId * 100000 + serviceId`) は変わらないので予約・録画は維持されるが、EPGStation 側でチャンネル情報の再取得 (再起動) が要る** |
 | `remoteControlKeyId` の欠損 | 実装済み (2026-08-14) | 手動登録 (CSV インポート / `POST /api/channels`) した行は `remote_control_key` が NULL で、EPGStation の番組表・放映中で末尾に回されていた。視聴・EPG 収集中の NIT から NULL の列だけ補完する (`tuner/nit_collector.rs` → `nit_writer.rs`)。**一度も選局していない局は埋まらない**。§5.4 |
 | ダッシュボードのクライアント表示 | 実装済み (2026-08-14) | EPGStation の視聴・録画ストリームがクライアント一覧に出るようになった (`protocol` = `mirakurun`)。切断・グラフ・プレビューも同じ行から使える。§5.5 |
-| `format=ts\|tlv` (3 ストリーム) | 実装済み (2026-12-30、ノード間中継と番組ストリームを含む) | §5.9。`/api/docs` に `enum: ["ts","tlv"]` で宣言。`format=tlv` は生 MMT/TLV (`application/octet-stream`)、出せなければ 406。番組ストリームは変換後 TS の EIT[p/f] で門を開閉し、本体だけ TLV。実機未確認 |
+| `format=ts\|tlv` (3 ストリーム) | 実装済み (2026-12-30、ノード間中継と番組ストリームを含む) | §5.9。`/api/docs` に `enum: ["ts","tlv"]` で宣言。`format=tlv` は生 MMT/TLV (`application/octet-stream`)、出せなければ 406。番組ストリームは `mmt_si` が組み直した TS の EIT[p/f] で門を開閉し、本体だけ TLV。実機未確認 |
 | `X-Mirakurun-Priority` | 実装済み (2026-08-22、閾値設定を 2026-08-23 追加、claim購読を 2026-09-28 追加) | `/services/{id}/stream` と `/programs/{id}/stream` の両方で、ヘッダ値を `EffectiveClaim.priority` として `tuner::acquire::acquire` へ渡し、同じ priority/usage の claim 付き購読を作る (`channel_resolve::start_source_for_service_with_claim`)。**DB のチャンネル優先度を置き換えるのではなく、明示指定が無いときだけ DB 既定値へフォールバックする**。既存 reader の live exclusive claim はロックで、録画要求でも退避できない。録画判定の閾値は `[mirakurun] record_priority_threshold` (既定 1)。§5.6 |
 | `NW1`〜`NW40` | 実装済み (2026-08-12) | `[mirakurun] home_region` に地元の都道府県名を設定すると、その地域の地上波だけ `GR`、他は地域ID昇順で `NW1`〜`NW40` (`web/mirakurun.rs::terrestrial_type_map`)。未設定なら従来どおり全地上波が `GR`。§5.3 |
 | `Program.extended` | 実装済み (2026-09-04) | DB保存済みextended文字列を、型定義どおり `{ [description: string]: string }` として返す (`node_modules/mirakurun/api.d.ts:86-88`)。保存時点でARIB item境界を連結済みのため、復元を装わず単一の「番組詳細」項目に格納する。EPGStationは全key/valueを結合して詳細へ保存する (`src/model/db/ProgramDB.ts:274-288,325-340`) |

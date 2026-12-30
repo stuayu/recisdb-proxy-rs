@@ -2,6 +2,13 @@
 
 リリースごとの利用者向けの変更点。設計の詳細は各ドキュメントを参照。
 
+## 未公開
+
+### 変更
+
+- **4K/8K の外部変換器をやめ、サーバー自身で MMT/TLV を扱う。** 外部の変換プログラムは使わず、同梱の MIT ライブラリ libaribtlv (`recisdb-proxy/vendor/aribtlv`、cargo でビルド) を使う `mmt_si` (`recisdb-proxy/src/mmt_si/`) が、番組情報 (サービス一覧・番組表) を MMT-SI から読み、TS クライアントとブラウザプレビュー向けに HEVC と AAC を MPEG-2 TS の PES へ詰め直す (再符号化はしない)。22.2ch 音声は他の音声があるときに省略し、字幕は含めない。プレビュー速度はエンコーダーが 4K/8K の HEVC をリアルタイムにデコードできるかで決まり、実機では未確認。TLV クライアント (Mirakurun `?format=tlv`、BonDriver クライアント INI の `RawTlv=1`) には従来どおり復号済みの MMT/TLV をそのまま配る。3 搬送波から合成した BS8K の復号器 (`[mmttlv] bond_descrambler_command`) が無い受信は映像が無く、TS 要求は 406、BonDriver の選局は拒否される。詳細: `docs/FOURK_SETUP.md`。
+- **`[mmttlv]` は 2 キーのみ。** `bond_descrambler_command` / `bond_descrambler_args` (合成した BS8K の復号器) だけで、以前の変換器用キーは残っていても無視される。ドライバはダッシュボードの BonDriver ページでストリーム形式 MMT/TLV として登録する。
+
 ## v0.0.1-alpha.23 (2026-12-30)
 
 ### 追加
