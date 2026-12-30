@@ -2,6 +2,7 @@
 import { computed, ref } from 'vue'
 import type { JsonRecord } from '../api'
 import { columnLabels } from '../labels'
+import { shortDriverPath } from '../driverName'
 import { useColumnVisibility, type ColumnDef } from '../columns'
 import ColumnPicker from './ColumnPicker.vue'
 const props = withDefaults(
@@ -93,7 +94,7 @@ function display(value: unknown, col?: string) {
     if (Number.isInteger(value)) return value.toLocaleString('ja-JP')
     return value.toLocaleString('ja-JP', { maximumFractionDigits: 2 })
   }
-  return typeof value === 'object' ? JSON.stringify(value) : String(value)
+  return typeof value === 'object' ? JSON.stringify(value) : shortDriverPath(String(value))
 }
 function marker(col: string) {
   return sortKey.value === col ? (descending.value ? '↓' : '↑') : '↕'
@@ -124,6 +125,7 @@ function marker(col: string) {
             v-for="col in visibleKeys"
             :key="col"
             :data-label="label(col)"
+            :title="typeof row[col] === 'string' ? String(row[col]) : undefined"
             v-text="display(row[col], col)"
           />
         </tr>

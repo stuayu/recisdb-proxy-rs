@@ -76,6 +76,7 @@ onMounted(load)
             </div>
             <button class="button small danger" @click="remove(rule.id)">削除</button>
           </article>
+          <p v-if="!rules.length" class="empty-state">ルールはまだありません</p>
         </div>
       </div>
       <form class="panel" @submit.prevent="create">

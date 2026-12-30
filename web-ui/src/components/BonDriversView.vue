@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { shortDriverPath } from '../driverName'
 import { onMounted, reactive, ref } from 'vue'
 import { api, unwrapArray, type JsonRecord } from '../api'
 import { useColumnVisibility, type ColumnDef } from '../columns'
@@ -33,6 +34,7 @@ const {
 const rows = ref<JsonRecord[]>([])
 const ranking = ref<JsonRecord[]>([])
 const error = ref('')
+const formOpen = ref(false)
 const editing = ref<number | null>(null)
 const form = reactive({
   dll_path: '',
@@ -85,7 +87,16 @@ function reset() {
     passive_scan_enabled: false,
   })
 }
+function openNew() {
+  reset()
+  formOpen.value = true
+}
+function closeForm() {
+  reset()
+  formOpen.value = false
+}
 function edit(row: JsonRecord) {
+  formOpen.value = true
   editing.value = Number(row.id)
   for (const key of Object.keys(form))
     if (row[key] != null) (form as Record<string, unknown>)[key] = row[key]
@@ -96,7 +107,7 @@ async function save() {
       method: 'POST',
       body: JSON.stringify(form),
     })
-    reset()
+    closeForm()
     await load()
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e)
@@ -136,7 +147,7 @@ onMounted(load)
         <h2>BonDriver</h2>
         <p>チューナードライバーの登録・編集・スキャン</p>
       </div>
-      <button class="button secondary" @click="reset">新規登録</button>
+      <button class="button secondary" @click="openNew">新規登録</button>
     </div>
     <p v-if="error" class="notice error" v-text="error" />
     <section class="quality-panel">
@@ -163,18 +174,18 @@ onMounted(load)
                 v-if="rankingIsVisible('driver')"
                 data-label="BonDriver"
                 v-text="
-                  String(rankedDriver(item).driver_name ?? rankedDriver(item).dll_path ?? '—')
+                  shortDriverPath(String(rankedDriver(item).driver_name ?? rankedDriver(item).dll_path ?? '—'))
                 "
               />
               <td
                 v-if="rankingIsVisible('quality_score')"
                 data-label="品質スコア"
-                v-text="String(item.quality_score ?? '—')"
+                v-text="item.quality_score == null ? '—' : Number(item.quality_score).toFixed(2)"
               />
               <td
                 v-if="rankingIsVisible('recent_drop_rate')"
                 data-label="直近Drop率"
-                v-text="item.recent_drop_rate == null ? '—' : `${String(item.recent_drop_rate)}%`"
+                v-text="item.recent_drop_rate == null ? '—' : `${Number(item.recent_drop_rate).toFixed(3)}%`"
               />
               <td
                 v-if="rankingIsVisible('total_sessions')"
@@ -187,7 +198,7 @@ onMounted(load)
         <p v-else class="empty-state">品質データはまだありません</p>
       </div>
     </section>
-    <div class="split">
+    <div :class="{ split: formOpen }">
       <div class="table-region">
         <ColumnPicker
           :columns="listColumns"
@@ -212,7 +223,8 @@ onMounted(load)
               <td
                 v-if="listIsVisible('name')"
                 data-label="名前"
-                v-text="String(row.driver_name ?? row.dll_path ?? '—')"
+                :title="String(row.dll_path ?? '')"
+                v-text="shortDriverPath(String(row.driver_name ?? row.dll_path ?? '—'))"
               />
               <td
                 v-if="listIsVisible('group')"
@@ -283,7 +295,7 @@ onMounted(load)
           </tbody>
         </table>
       </div>
-      <form class="panel" @submit.prevent="save">
+      <form v-if="formOpen" class="panel" @submit.prevent="save">
         <h3 v-text="editing ? 'BonDriver編集' : 'BonDriver登録'" />
         <label class="field"><span>DLLパス</span><input v-model="form.dll_path" required /></label
         ><label class="field"><span>表示名</span><input v-model="form.driver_name" /></label
@@ -327,7 +339,10 @@ onMounted(load)
           ><input v-model.number="form.scan_priority" type="number" min="0" max="100" /></label
         ><label class="check"
           ><input v-model="form.passive_scan_enabled" type="checkbox" />パッシブスキャン</label
-        ><button class="button" type="submit">保存</button>
+        ><div class="actions">
+          <button class="button" type="submit">保存</button>
+          <button class="button secondary" type="button" @click="closeForm">閉じる</button>
+        </div>
       </form>
     </div>
     <PhysicalTunerEpgSettings v-if="editing" :tuner-id="editing" :tuner-name="String(form.driver_name || form.dll_path)" />

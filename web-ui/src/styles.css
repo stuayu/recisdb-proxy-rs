@@ -166,7 +166,7 @@ textarea {
 
 .layout {
   display: grid;
-  grid-template-columns: 176px minmax(0, 1fr);
+  grid-template-columns: 196px minmax(0, 1fr);
   min-height: calc(100vh - 64px);
 }
 
@@ -181,7 +181,8 @@ textarea {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 10px 16px;
+  padding: 10px 14px;
+  white-space: nowrap;
   background: transparent;
   color: #c6d8ea;
   text-align: left;
@@ -1269,6 +1270,15 @@ textarea:focus-visible,
 
 .panel h3 {
   margin-top: 0;
+}
+
+/* 2段組の見出しは左右の上端をそろえ、直前の枠とは間をあける */
+.split > div > h3:first-child {
+  margin-top: 0;
+}
+
+.quality-panel {
+  margin-bottom: 20px;
 }
 
 .form-grid {

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { shortDriverPath } from '../driverName'
 import { computed, onMounted, onUnmounted, reactive, ref, shallowRef, watch } from 'vue'
 import { api, downloadApi, unwrapArray, type JsonRecord } from '../api'
 import EntityLookup, { type LookupEntity } from './EntityLookup.vue'
@@ -449,6 +450,7 @@ function display(row: JsonRecord, key: string): string {
     }
     return labels[number] ?? `0x${number.toString(16).toUpperCase()}`
   }
+  if (key === 'bon_driver_path') return shortDriverPath(String(value))
   if (Array.isArray(value)) return value.map(String).join(', ')
   return typeof value === 'object' ? JSON.stringify(value) : String(value)
 }
@@ -671,7 +673,11 @@ onUnmounted(() => {
                     />
                     <span v-text="display(row, column.key)" />
                   </span>
-                  <span v-else v-text="display(row, column.key)" />
+                  <span
+                    v-else
+                    :title="String(row[column.key] ?? '')"
+                    v-text="display(row, column.key)"
+                  />
                 </td>
                 <td v-if="editMode" data-label="操作">
                   <div class="actions">

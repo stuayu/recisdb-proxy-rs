@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { api, downloadApi, unwrapArray, type JsonRecord } from '../api'
 import DataTable from './DataTable.vue'
+import { shortDriverPath } from '../driverName'
 import { useColumnVisibility, type ColumnDef } from '../columns'
 import ColumnPicker from './ColumnPicker.vue'
 
@@ -167,7 +168,10 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
               />
             </td>
             <td v-if="targetIsVisible('name')" data-label="名前">
-              <code v-text="String(target.name ?? target.tuner ?? '—')" />
+              <code
+                :title="String(target.name ?? target.tuner ?? '')"
+                v-text="shortDriverPath(String(target.name ?? target.tuner ?? '—'))"
+              />
             </td>
             <td
               v-if="targetIsVisible('type')"
