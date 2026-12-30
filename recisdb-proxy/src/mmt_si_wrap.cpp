@@ -1,7 +1,6 @@
 // libaribtlv の解析結果を、Rust へ渡す平らなレコードにする(src/mmt_si/mod.rs と対)。
 // C++20 が必要。例外は extern "C" の外へ出さない。
 #include "compressed_ip_parser.hpp"
-#include <aribtlv/hlg_sdr_tone_mapping.hpp>
 
 #include <algorithm>
 #include <map>
@@ -296,18 +295,6 @@ int mmtsi_push(void* parser, const uint8_t* data, size_t size) {
 }
 
 void mmtsi_enable_media(void* parser) { static_cast<Parser*>(parser)->media = true; }
-
-// HLG (BT.2020) の R'G'B' から SDR (BT.709) への 3D LUT。.cube の並び (R が最速) で
-// size^3 * 3 個を書く。
-void mmtsi_hlg_sdr_lut(float* out, size_t size) {
-	const double last = static_cast<double>(size - 1);
-	for (size_t b = 0; b < size; b++) for (size_t g = 0; g < size; g++) for (size_t r = 0; r < size; r++) {
-		const HlgSdrRgb c = detail::map_hlg_sdr_prototype_rgb({r / last, g / last, b / last});
-		*out++ = static_cast<float>(c.red);
-		*out++ = static_cast<float>(c.green);
-		*out++ = static_cast<float>(c.blue);
-	}
-}
 
 void mmtsi_free(void* parser) { delete static_cast<Parser*>(parser); }
 

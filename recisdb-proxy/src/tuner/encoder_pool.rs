@@ -694,12 +694,18 @@ impl SharedEncoder {
         let label = format!("{:?}", key.channel_key);
 
         let mut plan = plan_spawn(&cfg, &key.sids)?;
-        // 4K/8K の HLG は、SDR にしないと薄く見える。
-        if tuner.is_hlg_video() {
+        // 変換は GPU で行う (HLG の色変換もここで足す)。
+        if command_path_matches(&cfg.command_path, "ffmpeg") {
             if let SpawnPlan::Single { enc_args } | SpawnPlan::TwoStage { enc_args, .. } = &mut plan {
-                if crate::mmt_si::colour::add_hlg_to_sdr(enc_args) {
-                    info!("[SharedEncoder {:?}] HLG→SDR の変換を追加", key.channel_key);
-                }
+                let ffmpeg = cfg.command_path.clone();
+                let (mmt, hlg) = (tuner.is_mmt_tlv(), tuner.is_hlg_video());
+                let mut args = enc_args.clone();
+                *enc_args = tokio::task::spawn_blocking(move || {
+                    super::gpu_preview::apply(&ffmpeg, &mut args, mmt, hlg);
+                    args
+                })
+                .await
+                .map_err(std::io::Error::other)?;
             }
         }
 

@@ -6,7 +6,6 @@
 //! 解析は同梱の libaribtlv (`vendor/aribtlv`、MIT) が行う。
 
 mod mux;
-pub(crate) mod colour;
 mod synth;
 
 use std::ffi::c_void;

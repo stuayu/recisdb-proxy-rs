@@ -419,3 +419,12 @@ cargo test -p recisdb-proxy hardware_catv_c22_streams_contiguous_tlv -- --ignore
 (既定 `px4daemon:any+tlv`) で受信機パスを変更できます。
 C13 テストは TS の同期と TEI、C22 テストは 0x7F 同期と長さフィールドを使い、
 読み取りチャンクを跨いでも連続した TLV パケット境界が保たれることを確認します。
+
+## ブラウザープレビューの GPU 処理
+
+プレビューは復号からエンコードまで GPU で行います。ffmpeg には `vpp_qsv` (Intel) か `scale_cuda` (NVIDIA) と、HLG の色変換に使う `tonemap_opencl` が必要です。`preview.command_path` の ffmpeg で試験変換が通らないと、引数は組み直されず、ログに警告が出ます。
+
+Intel UHD 630 の実測は次のとおりです (ffmpeg 7.1、出力 720p)。
+
+- 4K: 30fps で実時間。
+- 8K: 復号が約 34fps のため実時間に届かない。8K をプレビューするサーバーには、より新しい GPU が必要。
