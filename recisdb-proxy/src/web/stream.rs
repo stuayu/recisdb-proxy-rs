@@ -1650,6 +1650,11 @@ async fn stream_resolved(
     let sids = preview_encoder_sids(&encoder_cfg, resolved.channel.sid);
     let key = EncodeKey::new(tuner.key.clone(), sids, generation);
 
+    // 4K/8K の色変換の有無は、放送の情報が届いてから決まる。
+    tuner
+        .wait_for_video_transfer(std::time::Duration::from_secs(5))
+        .await;
+
     match web_state
         .encoder_pool
         .get_or_create(key.clone(), Arc::clone(&tuner), encoder_cfg)

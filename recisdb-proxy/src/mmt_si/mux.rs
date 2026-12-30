@@ -47,15 +47,12 @@ impl Muxer {
         true
     }
 
-    /// MPT が映像を SDR と示しているか。不明は `false` (4K/8K の放送は HLG)。
-    pub fn sdr_video(&self) -> bool {
-        let mut videos = self
-            .services
-            .values()
-            .flatten()
-            .filter(|t| t.video)
-            .peekable();
-        videos.peek().is_some() && videos.all(|t| (1..=3).contains(&t.transfer))
+    /// MPT が映像を SDR と示しているか。映像の MPT がまだ無ければ `None`。
+    /// 伝達特性が不明なら SDR としない (4K/8K の放送は HLG が基本)。
+    pub fn sdr_video(&self) -> Option<bool> {
+        let mut videos = self.services.values().flatten().filter(|t| t.video).peekable();
+        videos.peek()?;
+        Some(videos.all(|t| (1..=3).contains(&t.transfer)))
     }
 
     /// PMT の本体 (PCR_PID から)。

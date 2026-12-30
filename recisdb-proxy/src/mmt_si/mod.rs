@@ -49,8 +49,8 @@ impl MmtSi {
         Ok(Self { parser, synth })
     }
 
-    /// 放送が映像を SDR と示しているか。
-    pub fn sdr_video(&self) -> bool {
+    /// 放送が映像を SDR と示しているか。まだ分からなければ `None`。
+    pub fn sdr_video(&self) -> Option<bool> {
         // SAFETY: `synth` は `&self` の間は書き換わらない。
         unsafe { &*self.synth }.sdr_video()
     }
@@ -112,6 +112,7 @@ mod tests {
             analyzer.feed(&out);
             ts.extend_from_slice(&out);
         }
+        println!("sdr_video {:?}", mmt.sdr_video());
         println!("ts bytes {}, complete {}", ts.len(), analyzer.is_complete());
         println!("{:#?}", analyzer.result());
         std::fs::write(std::env::temp_dir().join("mmt_si_out.ts"), &ts).expect("write");

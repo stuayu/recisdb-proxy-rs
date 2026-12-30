@@ -489,6 +489,10 @@ impl From<&TunerPoolConfig> for ReaderStartupConfig {
     }
 }
 
+const MMT_VIDEO_UNKNOWN: u8 = 0;
+const MMT_VIDEO_SDR: u8 = 1;
+const MMT_VIDEO_HLG: u8 = 2;
+
 /// A shared tuner instance that can broadcast TS data to multiple clients.
 pub struct SharedTuner {
     /// The channel key identifying this tuner/channel combination.
@@ -550,8 +554,8 @@ pub struct SharedTuner {
     packets_received: AtomicU64,
     /// Runtime status of the 4K MMT/TLV converter, if this reader uses one.
     mmt_active: AtomicBool,
-    /// The broadcast describes its 4K/8K video as SDR (HLG otherwise).
-    mmt_sdr: AtomicBool,
+    /// What the broadcast says about its 4K/8K video: `MMT_VIDEO_*`.
+    mmt_video: AtomicU8,
     /// This entry's reservation against its DLL's `max_instances` capacity
     /// (docs/TUNER_PIPELINE_REDESIGN.md P1b), if it currently holds one.
     ///
@@ -618,7 +622,7 @@ impl SharedTuner {
             lock: TunerLock::new(),
             packets_received: AtomicU64::new(0),
             mmt_active: AtomicBool::new(false),
-            mmt_sdr: AtomicBool::new(false),
+            mmt_video: AtomicU8::new(MMT_VIDEO_UNKNOWN),
             slot: std::sync::Mutex::new(None),
             start_claim: Default::default(),
             route_change_notify,
@@ -948,7 +952,21 @@ impl SharedTuner {
 
     /// Whether an SDR output made from this tuner needs HLG tone mapping.
     pub fn is_hlg_video(&self) -> bool {
-        self.is_mmt_tlv() && !self.mmt_sdr.load(Ordering::Relaxed)
+        self.is_mmt_tlv() && self.mmt_video.load(Ordering::Relaxed) != MMT_VIDEO_SDR
+    }
+
+    /// Waits until the broadcast has said whether its 4K/8K video is SDR, so
+    /// that an encoder is not started with the wrong colour conversion.
+    /// Returns at once for other broadcasts, and gives up after `limit`.
+    pub async fn wait_for_video_transfer(&self, limit: std::time::Duration) {
+        let deadline = tokio::time::Instant::now() + limit;
+        while self.is_mmt_tlv()
+            && !self.ts_unavailable()
+            && self.mmt_video.load(Ordering::Relaxed) == MMT_VIDEO_UNKNOWN
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
     }
 
     /// Whether the TS broadcast has no playable video: a bonded tune that
@@ -1546,7 +1564,7 @@ impl SharedTuner {
         shared
             .mmt_active
             .store(startup_config.mmt_tlv.is_some(), Ordering::Relaxed);
-        shared.mmt_sdr.store(false, Ordering::Relaxed);
+        shared.mmt_video.store(MMT_VIDEO_UNKNOWN, Ordering::Relaxed);
         // 復号できない合成受信は、番組情報だけを組み立てる。
         let mut mmt = match startup_config.mmt_tlv.as_ref() {
             Some(cfg) => match if cfg.withhold_raw_tlv {
@@ -1967,7 +1985,10 @@ impl SharedTuner {
                     }
                     let converted;
                     if let Some(parser) = mmt.as_ref() {
-                        shared.mmt_sdr.store(parser.sdr_video(), Ordering::Relaxed);
+                        if let Some(sdr) = parser.sdr_video() {
+                            let video = if sdr { MMT_VIDEO_SDR } else { MMT_VIDEO_HLG };
+                            shared.mmt_video.store(video, Ordering::Relaxed);
+                        }
                     }
                     let raw: &[u8] = match mmt.as_mut() {
                         Some(parser) => match parser.push(tlv) {
