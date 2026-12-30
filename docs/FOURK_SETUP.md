@@ -1091,3 +1091,17 @@ cargo test -p recisdb-proxy hardware_catv_c22_streams_contiguous_tlv -- --ignore
 (既定 `px4daemon:any+tlv`) で受信機パスを変更できます。
 C13 テストは TS の同期と TEI、C22 テストは 0x7F 同期と長さフィールドを使い、
 読み取りチャンクを跨いでも連続した TLV パケット境界が保たれることを確認します。
+
+## BS8K (3 搬送波の合成)
+
+CATV の BS8K は、1 本の TLV ストリームを 3 つの搬送波に分割して送られます。recisdb-proxy は
+次の形式の `dll_path` を持つドライバを、合成した 1 本の `mmttlv` ドライバとして扱います。
+
+```
+tsmfbond:<space>/<ch1>,<ch2>,<ch3>|<DLL1>|<DLL2>|<DLL3>
+```
+
+- 各チャンネルは TSMF を分離しない指定のもの (stuayu/px4_drv の 5 列 ChSet で TS 番号 `15`)。
+- 各 DLL は `B25=0`・`B61=0` のクライアント DLL の複製。
+- 復号は合成後に行うため、`[mmttlv] bond_descrambler_command` に [`tools/b61pipe`](../tools/b61pipe/README.md) を指定。
+- 物理チューナーを 3 本使うため、`max_instances` は 1。
