@@ -682,7 +682,7 @@ fn scan_space_blocking(
     channels: &[(u32, String)],
     signal_lock_wait_ms: u64,
     ts_read_timeout_ms: u64,
-    mmt_converter: Option<&crate::tuner::mmt_pipe::MmtConverterConfig>,
+    mmt_tlv: Option<&crate::tuner::mmt_pipe::MmtTlvConfig>,
     deadline: std::time::Instant,
 ) -> Result<Vec<ScanChannelResult>, Box<dyn std::error::Error + Send + Sync>> {
     info!("scan_space_blocking: Loading BonDriver {}", dll_path);
@@ -912,7 +912,7 @@ fn scan_space_blocking(
         for attempt in 0..3 {
             // catch_unwind to prevent panics (e.g. from FFI) from crashing the process
             let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                analyze_ts_stream(&tuner, ts_read_timeout_ms, mmt_converter)
+                analyze_ts_stream(&tuner, ts_read_timeout_ms, mmt_tlv)
             })) {
                 Ok(r) => r,
                 Err(panic_err) => {
@@ -1078,24 +1078,16 @@ fn looks_like_ts(data: &[u8]) -> bool {
 fn analyze_ts_stream(
     tuner: &OpenedTuner,
     ts_read_timeout_ms: u64,
-    mmt_converter: Option<&crate::tuner::mmt_pipe::MmtConverterConfig>,
+    mmt_tlv: Option<&crate::tuner::mmt_pipe::MmtTlvConfig>,
 ) -> Result<TsAnalysis, Box<dyn std::error::Error + Send + Sync>> {
     debug!("analyze_ts_stream: Starting TS analysis");
 
     // 4K: the driver delivers MMT/TLV, so everything below — the 0x47 resync,
     // the 188-byte framing, the PAT/NIT/SDT parser — needs converted TS rather
-    // than what came off the tuner.
+    // than what came off the tuner. `MmtSi` builds that TS from the MMT-SI.
     //
-    // Streamed through the converter's stdin/stdout rather than staged through
-    // temporary files. Files were a workaround for a converter that could not
-    // take a live input at all; that is fixed upstream (it used to probe the
-    // input size with seekg, which leaves a non-seekable stream in a failed
-    // state, and it read in 5MB blocks, which stalls a live feed until that
-    // much has accumulated). **This path needs a converter carrying those
-    // fixes** — an older build accepts nothing on stdin, which surfaces as the
-    // stall error from `MmtPipe::push`.
-    let mut mmt = match mmt_converter {
-        Some(cfg) => Some(crate::tuner::mmt_pipe::MmtPipe::new(cfg)?),
+    let mut mmt = match mmt_tlv {
+        Some(_) => Some(crate::mmt_si::MmtSi::new()?),
         None => None,
     };
 
@@ -1219,20 +1211,6 @@ fn analyze_ts_stream(
         }
         match mmt.as_mut() {
             Some(pipe) => {
-                // 復号できていない変換器は、正常終了しながら暗号化された TS を
-                // 出し続ける。放っておくと解析は永久に完成せず、1チャンネル
-                // あたり ts_read_timeout_ms (既定5分) を丸ごと待つ。掴んだ時点で
-                // 打ち切る。
-                if pipe.status().descramble_failing() {
-                    return Err(format!(
-                        "MMT/TLV converter cannot descramble ({} error(s) on stderr); \
-                         check the CasProxyServer / smart card reader settings \
-                         (see docs/FOURK_SETUP.md)",
-                        pipe.status().descramble_error_count()
-                    )
-                    .into());
-                }
-
                 let converted = pipe.push(&buffer[..size])?;
                 if converted.is_empty() {
                     // 変換器が出力を出すまでは何も足さない。起動直後は普通。
@@ -1534,7 +1512,7 @@ async fn perform_scan(
             dll_path
         );
     }
-    let mmt_converter_config = tuner_pool.config().await.mmt_converter;
+    let mmt_converter_config = tuner_pool.config().await.mmt_tlv;
 
     let dll = dll_path.clone();
     let configured_budget = Duration::from_secs(timeout_secs);
@@ -1600,7 +1578,7 @@ async fn perform_scan(
                 );
             }
             let space_converter =
-                crate::bondriver::bonded::converter_config_for(&dll, &mmt_converter_config);
+                crate::bondriver::bonded::mmt_config_for(&dll, &mmt_converter_config);
             match scan_space_blocking(
                 &dll,
                 space,

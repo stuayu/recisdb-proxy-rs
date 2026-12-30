@@ -122,7 +122,7 @@ pub struct TunerPoolConfig {
     /// `stream_format = 'mmttlv'`. Unset means 4K drivers cannot start, which
     /// is the honest outcome: without the converter they emit MMT/TLV that
     /// nothing downstream can read.
-    pub mmt_converter: crate::tuner::mmt_pipe::MmtConverterConfig,
+    pub mmt_tlv: crate::tuner::mmt_pipe::MmtTlvConfig,
 }
 
 impl Default for TunerPoolConfig {
@@ -138,7 +138,7 @@ impl Default for TunerPoolConfig {
             min_hold_secs: 10,
             reject_cooldown_ms: 2_000,
             no_data_timeout_secs: 30,
-            mmt_converter: crate::tuner::mmt_pipe::MmtConverterConfig::default(),
+            mmt_tlv: crate::tuner::mmt_pipe::MmtTlvConfig::default(),
         }
     }
 }
@@ -475,11 +475,6 @@ impl TunerPool {
                 self.schedule_idle_close(key, tuner).await;
             }
         }
-    }
-
-    /// Change the converter BonCasLink target used by the next 4K reader start.
-    pub async fn set_mmt_boncaslink_server(&self, address: Option<String>) {
-        self.config.write().await.mmt_converter.boncaslink_server = address;
     }
 
     /// Get current tuner optimization configuration.
@@ -1037,7 +1032,7 @@ mod tests {
             slow_start: false,
             b25_enabled: true,
             b25_card_reader: None,
-            mmt_converter: None,
+            mmt_tlv: None,
         }
     }
 

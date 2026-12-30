@@ -1,40 +1,8 @@
-//! MMT/TLV → MPEG-2 TS conversion stage for 4K tuners.
+//! 合成した MMT/TLV の復号に使う外部フィルタ (stdin → stdout)。
 //!
-//! # Why the converter runs here and not as a BonDriver wrapper
-//!
-//! dantto4k ships `BonDriver_dantto4k.dll`, which loads the real tuner's
-//! BonDriver and converts inline — on paper that needs no code here at all.
-//! In practice that arrangement was observed to deliver nothing while MMT/TLV
-//! was demonstrably flowing, so the raw stream is read by this process (the
-//! tuner's own BonDriver is opened normally) and only the *conversion* is
-//! delegated, to the `dantto4k` CLI over a pipe:
-//!
-//! ```text
-//! 4K tuner ─BonDriver─▶ SharedTuner reader ─stdin─▶ dantto4k ─stdout─▶ TS ─▶ broadcast
-//!                       (raw MMT/TLV bytes)                            (everything
-//!                                                                       downstream)
-//! ```
-//!
-//! The conversion sits *before* the broadcast on purpose: one conversion is
-//! shared by every subscriber, and the TS analyzer, EPG/logo collectors and
-//! all sessions get a stream in the only format they understand.
-//!
-//! # Descrambling is normally the converter's job
-//!
-//! We read straight off the tuner's BonDriver, which does not descramble, so
-//! the stream reaches `dantto4k` still scrambled and it has to do the ACAS
-//! work itself — via a smart card reader (`--smartCardReaderName`) or a
-//! CasProxyServer (`--casProxyServer`).
-//!
-//! `--frontend-descrambled` covers the other case, where something upstream
-//! already descrambled and only the remux is wanted. It is exposed as
-//! [`MmtConverterConfig::frontend_descrambled`] but off by default, because it
-//! does not apply to the plain "raw tuner" path this module exists for.
-//!
-//! **A failed descramble is silent**: the converter still exits successfully
-//! and still writes a full-size TS, just an undecipherable one. That is
-//! exactly the "converts fine, plays nothing" symptom, so this module watches
-//! stderr and surfaces it instead of quietly publishing ciphertext.
+//! 4K/8K の番組情報はこのプロセス内の `crate::mmt_si` が読み、映像と音声は
+//! TLV のまま配信するので、TS への変換器は使わない。ここで起動するのは、
+//! `[mmttlv] bond_descrambler_command` の復号器だけ。
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, Command, Stdio};
@@ -42,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use log::{error, info, warn};
+use log::{info, warn};
 
 /// Bounded backlog between the tuner read loop and the converter's stdin.
 ///
@@ -73,42 +41,17 @@ const NO_OUTPUT_ERROR_AFTER: Duration = Duration::from_secs(30);
 /// operator is not left watching warnings for the whole read timeout.
 const STALLED_DROP_LIMIT: u64 = 64;
 
-/// Configuration for the external converter.
+/// MMT/TLV を受けるチューナーの設定。
 ///
-/// `command_path` is TOML-only for the same reason as `[tsreplace]`: the
-/// server executes it directly, so letting the dashboard set it would be a
-/// remote code execution vector.
+/// `command_path` は TOML だけで設定する。サーバーがそのまま実行するので、
+/// ダッシュボードから書けるようにすると任意コード実行の経路になる。
 #[derive(Debug, Clone, Default)]
-pub struct MmtConverterConfig {
-    /// Path to the `dantto4k` executable.
-    pub command_path: String,
-    /// `--bonCasLinkServer <addr>`: descramble through a BonCasLink server.
-    pub boncaslink_server: Option<String>,
-    /// `--casProxyServer <addr>`: descramble through a CasProxyServer.
-    pub cas_proxy_server: Option<String>,
-    /// `--smartCardReaderName <name>`: descramble with a local PC/SC reader.
-    pub smart_card_reader_name: Option<String>,
-    /// `--frontend-descrambled`: the input is already descrambled, so only
-    /// remux MMT/TLV to TS and do not touch a card at all.
-    ///
-    /// Off by default: reading raw off a tuner's BonDriver means nothing has
-    /// descrambled yet. Turning this on when the stream *is* still scrambled
-    /// produces a full-size, unplayable TS with no warning at all — worse than
-    /// the missing-reader case, which at least says so on stderr.
-    pub frontend_descrambled: bool,
-    /// The TLV is already descrambled upstream (BonDriverProxyEx B61=1, B25=0).
-    /// Suppresses the CAS options and `--frontend-descrambled`, since the
-    /// converter (dantto4k v1.0.3 以降) has nothing to descramble.
-    pub upstream_descrambled: bool,
-    /// Extra arguments appended verbatim, for options this struct does not
-    /// model yet (`--disableADTSConversion`, `--customWinscardDLL`, …).
-    pub extra_args: Vec<String>,
-    /// TLV → TLV descrambler run in front of the converter (stdin → stdout).
-    /// Kept only for bonded multi-carrier tunes; see
-    /// `bondriver::bonded::converter_config_for`.
+pub struct MmtTlvConfig {
+    /// 合成した搬送波の TLV を復号する TLV → TLV のフィルタ。
+    /// `bondriver::bonded::mmt_config_for` が合成ドライバにだけ残す。
     pub tlv_descrambler: Option<TlvFilterCommand>,
-    /// The raw TLV this tune produces is still scrambled: convert it, but do
-    /// not hand it to raw-TLV clients (`SharedTuner::delivers_tlv`).
+    /// この受信の TLV はスクランブルされたままなので、TLV のクライアントに渡さない
+    /// (`SharedTuner::delivers_tlv`)。
     pub withhold_raw_tlv: bool,
 }
 
@@ -119,98 +62,9 @@ pub struct TlvFilterCommand {
     pub args: Vec<String>,
 }
 
-/// Build the converter's argument list: `-` `-` for stdin → stdout.
-///
-/// Progress and statistics are suppressed: both go to the console and would
-/// otherwise be written for every reader start, drowning the messages that
-/// matter.
-///
-/// Requires a converter that can take a live stdin. Older builds probe the
-/// input size with `seekg` (which leaves a non-seekable stream in a failed
-/// state) and read in 5MB blocks (which stalls a live feed until that much has
-/// accumulated); against one of those this produces no output at all.
-pub fn build_args(config: &MmtConverterConfig) -> Vec<String> {
-    let mut args: Vec<String> = Vec::new();
-
-    // 上流で復号済み (upstream_descrambled) のときは CAS 系と --frontend-descrambled を出さない。
-    if !config.upstream_descrambled {
-        if let Some(addr) = config
-            .boncaslink_server
-            .as_ref()
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-        {
-            args.push("--bonCasLinkServer".to_string());
-            args.push(addr.to_string());
-        }
-        if let Some(addr) = config
-            .cas_proxy_server
-            .as_ref()
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-        {
-            args.push("--casProxyServer".to_string());
-            args.push(addr.to_string());
-        }
-        if let Some(name) = config
-            .smart_card_reader_name
-            .as_ref()
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-        {
-            args.push("--smartCardReaderName".to_string());
-            args.push(name.to_string());
-        }
-
-        if config.frontend_descrambled {
-            args.push("--frontend-descrambled".to_string());
-        }
-    }
-
-    args.push("--no-progress".to_string());
-    args.push("--no-stats".to_string());
-
-    args.extend(config.extra_args.iter().cloned());
-
-    // Input and output, in that order, must come last.
-    args.push("-".to_string());
-    args.push("-".to_string());
-    args
-}
-
-/// A problem recognised on the converter's stderr.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConverterProblem {
-    /// No way to descramble: no reader, or the CasProxyServer is unreachable
-    /// and it fell back to local PC/SC.
-    ///
-    /// The converter keeps going and emits a full-size but still-encrypted TS,
-    /// so this has to be reported explicitly or it looks like a tuner fault.
-    NoDescrambler,
-}
-
-/// Classify one line of converter stderr.
-///
-/// Matching is substring-based and case-insensitive: the exact wording is not
-/// part of any contract, so an unrecognised line is simply passed through to
-/// the log rather than treated as fatal.
-pub fn classify_stderr_line(line: &str) -> Option<ConverterProblem> {
-    let lower = line.to_ascii_lowercase();
-    if lower.contains("no smart card readers are available")
-        || lower.contains("smart card reader not found")
-        || lower.contains("failed to connect to boncaslink server")
-        || lower.contains("boncaslink server")
-    {
-        return Some(ConverterProblem::NoDescrambler);
-    }
-    None
-}
-
 /// Live status of one converter process.
 #[derive(Debug, Default)]
 pub struct ConverterStatus {
-    /// Number of stderr lines that indicated descrambling is not working.
-    descramble_errors: AtomicU64,
     /// Chunks dropped because the converter could not keep up.
     dropped_chunks: AtomicU64,
     /// Bytes actually handed to the converter's stdin.
@@ -233,14 +87,6 @@ pub struct ConverterStatus {
 }
 
 impl ConverterStatus {
-    pub fn descramble_failing(&self) -> bool {
-        self.descramble_errors.load(Ordering::Relaxed) > 0
-    }
-
-    pub fn descramble_error_count(&self) -> u64 {
-        self.descramble_errors.load(Ordering::Relaxed)
-    }
-
     pub fn dropped_chunks(&self) -> u64 {
         self.dropped_chunks.load(Ordering::Relaxed)
     }
@@ -301,29 +147,9 @@ impl ConverterStatus {
     }
 
     fn record_line(&self, line: &str) {
-        match classify_stderr_line(line) {
-            Some(ConverterProblem::NoDescrambler) => {
-                let n = self.descramble_errors.fetch_add(1, Ordering::Relaxed) + 1;
-                // Loud once, then rate-limited: the converter repeats this per
-                // ECM and would otherwise bury everything else.
-                if n == 1 || n % 100 == 0 {
-                    error!(
-                        "[MmtPipe] 4K descrambling is not working ({}回目): {}. \
-                         出力TSは復号されていない。カードサーバーの起動と \
-                         --smartCardReaderName / --casProxyServer / --bonCasLinkServer の設定を確認",
-                        n, line
-                    );
-                }
-            }
-            None => {
-                // 認識できない行こそ原因が書いてある。溜めるだけでは見えないので
-                // 出す。変換器は毎秒何かを吐くわけではないので、そのまま流して
-                // 問題ない (進捗表示は --no-progress で止めてある)。
-                warn!("[MmtPipe] converter: {}", line);
-                *self.last_message.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some(line.to_string());
-            }
-        }
+        // 認識できない行こそ原因が書いてあるので、そのまま出す。
+        warn!("[MmtPipe] descrambler: {}", line);
+        *self.last_message.lock().unwrap_or_else(|e| e.into_inner()) = Some(line.to_string());
     }
 }
 
@@ -344,37 +170,6 @@ pub struct MmtPipe {
 }
 
 impl MmtPipe {
-    /// Spawn the converter.
-    pub fn new(config: &MmtConverterConfig) -> std::io::Result<Self> {
-        Self::new_with_first_data_grace(config, NO_OUTPUT_ERROR_AFTER)
-    }
-
-    /// Spawn the converter and use the reader's first-TS grace for the
-    /// converter's no-output failure boundary.  A slow converter must not be
-    /// killed by an older, shorter watchdog while the reader is still in its
-    /// explicit startup state.
-    pub fn new_with_first_data_grace(
-        config: &MmtConverterConfig,
-        first_data_grace: Duration,
-    ) -> std::io::Result<Self> {
-        if config.command_path.trim().is_empty() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "MMT/TLV converter path is not configured ([mmttlv] command_path)",
-            ));
-        }
-
-        Self::spawn_with_no_output_timeout(
-            &config.command_path,
-            &build_args(config),
-            if first_data_grace.is_zero() {
-                NO_OUTPUT_ERROR_AFTER
-            } else {
-                first_data_grace
-            },
-        )
-    }
-
     /// Spawn an arbitrary stdin → stdout filter (the bonded-TLV descrambler)
     /// with the same plumbing, backlog bound and no-output watchdog.
     pub fn spawn_filter(
@@ -402,6 +197,7 @@ impl MmtPipe {
     ///
     /// Split out from [`Self::new`] so the process plumbing can be exercised
     /// against a stand-in command whose options differ from the converter's.
+    #[cfg(test)]
     fn spawn(command_path: &str, args: &[String]) -> std::io::Result<Self> {
         Self::spawn_with_no_output_timeout(command_path, args, NO_OUTPUT_ERROR_AFTER)
     }
@@ -724,182 +520,8 @@ impl Drop for MmtPipe {
 mod tests {
     use super::*;
 
-    #[test]
-    fn args_put_the_pipe_placeholders_last() {
-        let args = build_args(&MmtConverterConfig {
-            command_path: "dantto4k".to_string(),
-            ..Default::default()
-        });
-        // `input output` are positional and must stay at the end.
-        assert_eq!(&args[args.len() - 2..], &["-".to_string(), "-".to_string()]);
-        assert!(args.contains(&"--no-progress".to_string()));
-        assert!(args.contains(&"--no-stats".to_string()));
-    }
-
-    #[test]
-    fn cas_options_are_passed_through() {
-        let args = build_args(&MmtConverterConfig {
-            command_path: "dantto4k".to_string(),
-            cas_proxy_server: Some("127.0.0.1:24000".to_string()),
-            smart_card_reader_name: Some("My Reader 0".to_string()),
-            extra_args: vec!["--disableADTSConversion".to_string()],
-            ..Default::default()
-        });
-
-        let pos = |flag: &str| args.iter().position(|a| a == flag).expect(flag);
-        assert_eq!(args[pos("--casProxyServer") + 1], "127.0.0.1:24000");
-        assert_eq!(args[pos("--smartCardReaderName") + 1], "My Reader 0");
-        assert!(args.contains(&"--disableADTSConversion".to_string()));
-        assert_eq!(&args[args.len() - 2..], &["-".to_string(), "-".to_string()]);
-    }
-
-    #[test]
-    fn boncaslink_option_is_passed_through() {
-        let args = build_args(&MmtConverterConfig {
-            command_path: "dantto4k".to_string(),
-            boncaslink_server: Some("  192.168.1.10:6900  ".to_string()),
-            ..Default::default()
-        });
-        let pos = args.iter().position(|a| a == "--bonCasLinkServer").unwrap();
-        assert_eq!(args[pos + 1], "192.168.1.10:6900");
-    }
-
-    #[test]
-    fn frontend_descrambled_is_opt_in() {
-        let default_args = build_args(&MmtConverterConfig {
-            command_path: "dantto4k".to_string(),
-            ..Default::default()
-        });
-        assert!(
-            !default_args.contains(&"--frontend-descrambled".to_string()),
-            "reading raw off a tuner means nothing has descrambled yet"
-        );
-
-        let args = build_args(&MmtConverterConfig {
-            command_path: "dantto4k".to_string(),
-            frontend_descrambled: true,
-            ..Default::default()
-        });
-        assert!(args.contains(&"--frontend-descrambled".to_string()));
-        assert_eq!(&args[args.len() - 2..], &["-".to_string(), "-".to_string()]);
-    }
-
-    #[test]
-    fn blank_cas_settings_are_omitted_rather_than_passed_empty() {
-        // An empty string in the config file must not become `--casProxyServer ""`,
-        // which the converter would reject.
-        let args = build_args(&MmtConverterConfig {
-            command_path: "dantto4k".to_string(),
-            cas_proxy_server: Some("   ".to_string()),
-            smart_card_reader_name: Some(String::new()),
-            ..Default::default()
-        });
-        assert!(!args.contains(&"--casProxyServer".to_string()));
-        assert!(!args.contains(&"--smartCardReaderName".to_string()));
-        let args = build_args(&MmtConverterConfig {
-            boncaslink_server: Some(" ".into()),
-            ..Default::default()
-        });
-        assert!(!args.contains(&"--bonCasLinkServer".to_string()));
-    }
-
-    #[test]
-    fn upstream_descrambled_omits_cas_and_frontend_flags() {
-        let args = build_args(&MmtConverterConfig {
-            command_path: "dantto4k".to_string(),
-            boncaslink_server: Some("192.168.1.10:6900".to_string()),
-            cas_proxy_server: Some("127.0.0.1:24000".to_string()),
-            smart_card_reader_name: Some("My Reader 0".to_string()),
-            frontend_descrambled: true,
-            upstream_descrambled: true,
-            ..Default::default()
-        });
-        assert_eq!(
-            args,
-            vec![
-                "--no-progress".to_string(),
-                "--no-stats".to_string(),
-                "-".to_string(),
-                "-".to_string(),
-            ]
-        );
-    }
-
-    #[test]
-    fn upstream_descrambled_keeps_extra_args_before_io() {
-        let args = build_args(&MmtConverterConfig {
-            command_path: "dantto4k".to_string(),
-            upstream_descrambled: true,
-            extra_args: vec!["--disableADTSConversion".to_string()],
-            ..Default::default()
-        });
-        assert_eq!(
-            args,
-            vec![
-                "--no-progress".to_string(),
-                "--no-stats".to_string(),
-                "--disableADTSConversion".to_string(),
-                "-".to_string(),
-                "-".to_string(),
-            ]
-        );
-    }
-
     /// The converter exits successfully and writes a full-size TS even when it
-    /// could not descramble a single packet, so this line is the only warning
     /// anyone gets that the output is ciphertext.
-    #[test]
-    fn stderr_reports_a_missing_descrambler() {
-        assert_eq!(
-            classify_stderr_line("No smart card readers are available"),
-            Some(ConverterProblem::NoDescrambler)
-        );
-        // Case and surrounding text must not matter.
-        assert_eq!(
-            classify_stderr_line("  ERROR: no smart card readers are available  "),
-            Some(ConverterProblem::NoDescrambler)
-        );
-        assert_eq!(
-            classify_stderr_line("Failed to connect to BonCasLink server"),
-            Some(ConverterProblem::NoDescrambler)
-        );
-        assert_eq!(
-            classify_stderr_line("BonCasLink server communication failed"),
-            Some(ConverterProblem::NoDescrambler)
-        );
-        // Anything else is just logged.
-        assert_eq!(classify_stderr_line("[50.0%] 100/200 MiB"), None);
-        assert_eq!(classify_stderr_line(""), None);
-    }
-
-    #[test]
-    fn status_counts_and_latches_descramble_failures() {
-        let status = ConverterStatus::default();
-        assert!(!status.descramble_failing());
-
-        status.record_line("No smart card readers are available");
-        status.record_line("No smart card readers are available");
-        assert!(status.descramble_failing());
-        assert_eq!(status.descramble_error_count(), 2);
-
-        // Unrecognised lines are kept for diagnostics but are not failures.
-        status.record_line("TLV: NullPacket: 578067");
-        assert_eq!(status.descramble_error_count(), 2);
-        assert_eq!(
-            status.last_message().as_deref(),
-            Some("TLV: NullPacket: 578067")
-        );
-    }
-
-    #[test]
-    fn a_missing_converter_path_is_rejected_before_spawning() {
-        let err = match MmtPipe::new(&MmtConverterConfig::default()) {
-            Err(e) => e,
-            Ok(_) => panic!("an unconfigured converter path must not spawn anything"),
-        };
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
-    }
-
     /// dantto4k does not read stdin until the card answers the first ECM.
     /// Several MB of small reads arriving meanwhile must be held, not dropped.
     #[cfg(unix)]
@@ -985,7 +607,6 @@ mod tests {
         );
     }
 
-    /// The bonded-TLV descrambler is any stdin → stdout filter; it gets its
     /// arguments verbatim (none of the converter's `-` `-` / `--no-progress`).
     #[cfg(unix)]
     #[test]
@@ -1030,34 +651,5 @@ mod tests {
         assert_eq!(pipe.status().written_bytes(), payload.len() as u64);
         assert_eq!(pipe.status().read_bytes(), payload.len() as u64);
         assert_eq!(pipe.status().dropped_chunks(), 0);
-    }
-
-    /// End-to-end through a real child process: `cat` stands in for the
-    /// converter, so this exercises the spawn / feed / collect plumbing
-    /// without needing dantto4k or a 4K tuner.
-    #[cfg(unix)]
-    #[test]
-    fn bytes_survive_a_round_trip_through_the_child() {
-        // `cat -` reads stdin and writes stdout, which is the same contract
-        // the converter is driven under. Its own option set differs, so this
-        // goes through `spawn` rather than `build_args`.
-        let mut pipe = MmtPipe::spawn("/bin/cat", &["-".to_string()]).expect("spawn cat");
-
-        let payload = vec![0x7Fu8; 4096];
-        pipe.push(&payload).expect("push");
-
-        // The child echoes asynchronously; give it a moment and drain.
-        let mut received = Vec::new();
-        for _ in 0..50 {
-            if received.len() >= payload.len() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            received.extend(pipe.push(&[]).expect("drain"));
-        }
-
-        assert_eq!(received.len(), payload.len(), "all bytes must come back");
-        assert_eq!(received, payload);
-        assert!(!pipe.status().descramble_failing());
     }
 }

@@ -29,7 +29,7 @@ mod nit;
 mod packet;
 mod pat;
 mod pmt;
-mod psi;
+pub(crate) mod psi;
 mod sdt;
 pub mod service_filter;
 

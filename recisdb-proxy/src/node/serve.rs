@@ -327,15 +327,20 @@ impl LocalMuxServer {
         self.tuner_pool.cancel_idle_close(&outcome.key).await;
         // `acquire` returns only after the reader reported ready, so the
         // converter state is settled here.
-        if payload == StreamPayload::Tlv && !outcome.tuner.delivers_tlv() {
+        let unavailable = match payload {
+            StreamPayload::Ts => outcome.tuner.is_mmt_tlv(),
+            StreamPayload::Tlv => !outcome.tuner.delivers_tlv(),
+        };
+        if unavailable {
             if !outcome.tuner.has_subscribers() {
                 self.tuner_pool
                     .schedule_idle_close(outcome.key.clone(), Arc::clone(&outcome.tuner))
                     .await;
             }
             return Err(ServeError::FormatUnavailable(format!(
-                "{:?} does not deliver MMT/TLV",
-                outcome.key
+                "{:?} cannot deliver {}",
+                outcome.key,
+                payload.as_str()
             )));
         }
         let lease = self

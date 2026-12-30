@@ -2702,6 +2702,22 @@ impl Session {
                 .await;
         }
 
+        // 4K/8K は MMT/TLV のまま配るので、TLV を受け取れないクライアントには流せない。
+        if tuner.as_ref().is_some_and(|tuner| {
+            tuner.is_mmt_tlv() && !(self.wants_raw_tlv() && tuner.delivers_tlv())
+        }) {
+            warn!(
+                "[Session {}] 4K/8K needs a raw TLV client (RawTlv=1); refusing the stream",
+                self.id
+            );
+            return self
+                .send_message(ServerMessage::StartStreamAck {
+                    success: false,
+                    error_code: ErrorCode::InvalidState.into(),
+                })
+                .await;
+        }
+
         info!("[Session {}] Starting stream", self.id);
 
         // ★ Cancel idle-close BEFORE subscribing.

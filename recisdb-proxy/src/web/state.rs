@@ -621,7 +621,6 @@ pub enum UpdateStatus {
 pub struct WebState {
     pub boncaslink_toml: (
         Option<String>,
-        Option<String>,
         std::collections::HashMap<String, String>,
     ),
     /// Monotonic process start time used by the dashboard uptime statistic.
@@ -719,7 +718,7 @@ impl WebState {
         epg_events_tx: broadcast::Sender<ProgramUpsert>,
     ) -> Self {
         Self {
-            boncaslink_toml: (None, None, Default::default()),
+            boncaslink_toml: (None, Default::default()),
             started_at: Instant::now(),
             database,
             tuner_pool,
