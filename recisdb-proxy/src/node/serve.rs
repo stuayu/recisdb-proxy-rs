@@ -39,12 +39,17 @@ use super::identity::NodeIdentity;
 use super::lease::{MuxLeaseManager, RemoteLeaseManager, RemoteMuxLease};
 use super::transport::RemoteEpgDwell;
 use super::types::NodeId;
-use super::types::{HopError, LogicalMuxId, RequestContext};
+use super::types::{HopError, LogicalMuxId, RequestContext, StreamPayload};
+use crate::web::tlv_align::TlvPacketizer;
 
 /// TS packets per node frame. 188 * 1000 ≈ 188 KB, comfortably under
 /// [`MAX_NODE_TS_PAYLOAD`] while keeping per-frame overhead negligible.
 const TS_PACKET_SIZE: usize = 188;
 const MAX_PACKETS_PER_FRAME: usize = 1000;
+/// Same per-frame budget for TLV leases. Frames hold whole TLV packets only;
+/// one packet is at most 65539 bytes, so a frame never exceeds this budget
+/// (and stays far below [`MAX_NODE_TS_PAYLOAD`]).
+const MAX_TLV_BYTES_PER_FRAME: usize = TS_PACKET_SIZE * MAX_PACKETS_PER_FRAME;
 
 /// First generation of a freshly opened lease. It increments only when the
 /// *source* changes underneath a live lease, which is what lets a resuming
@@ -63,6 +68,9 @@ pub enum ServeError {
     /// peer only needs to know that no local tuner could be given.
     #[error("local tuner unavailable: {0}")]
     Unavailable(String),
+    /// A TLV lease landed on a reader that does not receive MMT/TLV.
+    #[error("requested stream format unavailable: {0}")]
+    FormatUnavailable(String),
     #[error("database error: {0}")]
     Database(String),
 }
@@ -282,6 +290,7 @@ impl LocalMuxServer {
         sid: Option<u16>,
         spent_ms: u64,
         requester_node: NodeId,
+        payload: StreamPayload,
     ) -> Result<Arc<RemoteMuxLease>, ServeError> {
         // Supply-side invariant: this endpoint is the terminal hop.  It may
         // acquire only this node's physical candidates; calling the
@@ -316,6 +325,24 @@ impl LocalMuxServer {
         debug_assert!(outcome.unused_warm.is_none());
 
         self.tuner_pool.cancel_idle_close(&outcome.key).await;
+        // `acquire` returns only after the reader reported ready, so the
+        // converter state is settled here.
+        let unavailable = match payload {
+            StreamPayload::Ts => outcome.tuner.ts_unavailable(),
+            StreamPayload::Tlv => !outcome.tuner.delivers_tlv(),
+        };
+        if unavailable {
+            if !outcome.tuner.has_subscribers() {
+                self.tuner_pool
+                    .schedule_idle_close(outcome.key.clone(), Arc::clone(&outcome.tuner))
+                    .await;
+            }
+            return Err(ServeError::FormatUnavailable(format!(
+                "{:?} cannot deliver {}",
+                outcome.key,
+                payload.as_str()
+            )));
+        }
         let lease = self
             .leases
             .create_for_requester(
@@ -340,28 +367,37 @@ impl LocalMuxServer {
             StreamClass::Preview => TunerUsage::Preview,
             StreamClass::View => TunerUsage::View,
         };
-        let subscription = outcome.tuner.subscribe_with_claim_class(
-            context.claim.priority,
-            context.claim.exclusive,
-            usage,
-        );
+        let subscription = match payload {
+            StreamPayload::Ts => outcome.tuner.subscribe_with_claim_class(
+                context.claim.priority,
+                context.claim.exclusive,
+                usage,
+            ),
+            StreamPayload::Tlv => outcome.tuner.subscribe_tlv_with_claim_class(
+                context.claim.priority,
+                context.claim.exclusive,
+                usage,
+            ),
+        };
         lease.set_startup_grace_ms(outcome.tuner.startup_grace_ms());
 
         let pump = LeasePump {
             lease: Arc::clone(&lease),
             subscription,
+            payload,
             leases: Arc::clone(&self.leases),
             tuner_pool: Arc::clone(&self.tuner_pool),
         };
         tokio::spawn(pump.run());
 
         log::info!(
-            "[node] lease {} opened for {} (NID=0x{:04X} TSID=0x{:04X}, {:?}) on {:?}",
+            "[node] lease {} opened for {} (NID=0x{:04X} TSID=0x{:04X}, {:?}, {}) on {:?}",
             lease.id.as_str(),
             context.origin_node,
             mux.nid,
             mux.tsid,
             context.stream_class,
+            payload.as_str(),
             outcome.key
         );
         Ok(lease)
@@ -574,6 +610,7 @@ fn route_id_for(key: &ChannelKey) -> String {
 struct LeasePump {
     lease: Arc<RemoteMuxLease>,
     subscription: crate::tuner::shared::TunerSubscription,
+    payload: StreamPayload,
     leases: Arc<RemoteLeaseManager>,
     tuner_pool: Arc<TunerPool>,
 }
@@ -584,6 +621,8 @@ impl LeasePump {
         let class = self.lease.stream_class;
         let mut sequence: u64 = 0;
         let mut carry: Vec<u8> = Vec::new();
+        let mut tlv = (self.payload == StreamPayload::Tlv).then(TlvPacketizer::new);
+        let payload_flag = if tlv.is_some() { FrameFlags::TLV } else { 0 };
         let mut discontinuity_pending = false;
         let mut sent_data = false;
         let started = std::time::Instant::now();
@@ -614,7 +653,7 @@ impl LeasePump {
                                 generation: self.lease.generation,
                                 sequence,
                                 source_monotonic_ms: started.elapsed().as_millis() as u64,
-                                flags: FrameFlags::new(FrameFlags::STARTING),
+                                flags: FrameFlags::new(FrameFlags::STARTING | payload_flag),
                                 payload: bytes::Bytes::new(),
                             })
                             .await;
@@ -645,19 +684,41 @@ impl LeasePump {
                     // The carry buffer may hold a partial packet from before
                     // the gap; whatever follows is no longer its continuation.
                     carry.clear();
+                    if let Some(tlv) = tlv.as_mut() {
+                        tlv.reset();
+                    }
                     discontinuity_pending = true;
                     continue;
                 }
             };
 
-            carry.extend_from_slice(&data);
-            while let Some(payload) = take_aligned_chunk(&mut carry) {
+            if let Some(tlv) = tlv.as_mut() {
+                tlv.push(&data);
+            } else {
+                carry.extend_from_slice(&data);
+            }
+            loop {
+                let payload = match tlv.as_mut() {
+                    Some(tlv) => match tlv.take(MAX_TLV_BYTES_PER_FRAME) {
+                        Some(bytes) => {
+                            if tlv.take_resynced() {
+                                discontinuity_pending = true;
+                            }
+                            bytes::Bytes::from(bytes)
+                        }
+                        None => break,
+                    },
+                    None => match take_aligned_chunk(&mut carry) {
+                        Some(bytes) => bytes,
+                        None => break,
+                    },
+                };
                 sequence += 1;
                 let flags = if discontinuity_pending {
                     discontinuity_pending = false;
-                    FrameFlags::new(FrameFlags::DISCONTINUITY)
+                    FrameFlags::new(FrameFlags::DISCONTINUITY | payload_flag)
                 } else {
-                    FrameFlags::default()
+                    FrameFlags::new(payload_flag)
                 };
                 let frame = NodeTsFrame {
                     generation: self.lease.generation,
@@ -796,6 +857,7 @@ mod tests {
                 None,
                 0,
                 super::super::types::NodeId::new("requester-node").unwrap(),
+                StreamPayload::Ts,
             )
             .await
         {

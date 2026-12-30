@@ -74,6 +74,21 @@ pub struct ConnectionConfig {
     /// auto-promotes VIEW/PREVIEW sessions to RECORD when the effective
     /// channel priority is high enough, so this is a hint, not the only path.
     pub stream_class: StreamClass,
+    /// Accept raw MMT/TLV for 4K/8K tunes (`RawTlv=1`). Opt-in: a host that
+    /// only understands TS (TVTest) would receive bytes it cannot parse.
+    /// EDCB's `.mmts` recording (CTlvAlign) is the intended user.
+    pub raw_tlv: bool,
+}
+
+impl ConnectionConfig {
+    /// `Hello.capabilities` for this configuration.
+    pub fn hello_capabilities(&self) -> u8 {
+        if self.raw_tlv {
+            recisdb_protocol::CAP_RAW_TLV
+        } else {
+            0
+        }
+    }
 }
 
 impl Default for ConnectionConfig {
@@ -94,6 +109,7 @@ impl Default for ConnectionConfig {
             tls_ca_cert: None,
             single_service: false,
             stream_class: StreamClass::View,
+            raw_tlv: false,
         }
     }
 }
@@ -727,14 +743,25 @@ impl Connection {
             ClientMessage::Hello {
                 version: PROTOCOL_VERSION,
                 stream_class: self.config.stream_class,
+                capabilities: self.config.hello_capabilities(),
             },
             timeout,
         );
 
         match resp {
-            Some(ServerMessage::HelloAck { version, success }) => {
+            Some(ServerMessage::HelloAck {
+                version,
+                success,
+                capabilities,
+            }) => {
                 if success {
-                    info!("Connected to server, protocol version {}", version);
+                    info!(
+                        "Connected to server, protocol version {}, capabilities {:#04x}",
+                        version, capabilities
+                    );
+                    if self.config.raw_tlv && capabilities & recisdb_protocol::CAP_RAW_TLV == 0 {
+                        warn!("RawTlv=1 but the server does not offer raw TLV; 4K stays TS");
+                    }
                     true
                 } else {
                     error!("Server rejected hello, version mismatch");
@@ -755,14 +782,25 @@ impl Connection {
             ClientMessage::Hello {
                 version: PROTOCOL_VERSION,
                 stream_class: self.config.stream_class,
+                capabilities: self.config.hello_capabilities(),
             },
             self.config.connect_timeout,
         );
 
         match resp {
-            Some(ServerMessage::HelloAck { version, success }) => {
+            Some(ServerMessage::HelloAck {
+                version,
+                success,
+                capabilities,
+            }) => {
                 if success {
-                    info!("Connected to server, protocol version {}", version);
+                    info!(
+                        "Connected to server, protocol version {}, capabilities {:#04x}",
+                        version, capabilities
+                    );
+                    if self.config.raw_tlv && capabilities & recisdb_protocol::CAP_RAW_TLV == 0 {
+                        warn!("RawTlv=1 but the server does not offer raw TLV; 4K stays TS");
+                    }
                     true
                 } else {
                     error!("Server rejected hello, version mismatch");
@@ -1274,6 +1312,22 @@ fn process_frames(
                 // Consume header bytes.
                 let _ = read_buf.split_to(HEADER_SIZE);
 
+                // --- TlvData: raw MMT/TLV, whole packets per frame ---
+                if header.message_type == MessageType::TlvData {
+                    let tlv_payload = read_buf.split_to(header.payload_len as usize);
+                    ts_seen = true;
+                    let before = buffer.dropped_bytes();
+                    buffer.write_tlv(&tlv_payload);
+                    if buffer.dropped_bytes() != before && buffer.should_log_drop() {
+                        crate::file_log!(
+                            warn,
+                            "Buffer full, dropped TLV data (total_dropped={} bytes)",
+                            buffer.dropped_bytes()
+                        );
+                    }
+                    continue;
+                }
+
                 // --- TsData fast path (single copy into the ring buffer) ---
                 if header.message_type == MessageType::TsData {
                     let ts_payload = read_buf.split_to(header.payload_len as usize);
@@ -1371,13 +1425,17 @@ async fn send_control_message(
 /// streaming resumes without the host app re-opening the driver: re-send Hello,
 /// re-apply the service filter, and (if a tuner/channel/stream was active) then
 /// OpenTuner → SetChannel → StartStream to the last known selection.
+/// On success returns the read buffer as it stands: bytes read past the last
+/// ack — a complete TsData frame already routed into the ring buffer by
+/// `process_frames`, plus any trailing partial frame — must survive the
+/// handoff to `connection_loop`, which takes it as its initial read buffer.
 async fn restore_session(
     conn: &Connection,
     config: &ConnectionConfig,
     reader: &mut BoxReader,
     writer: &mut BoxWriter,
     buffer: &TsRingBuffer,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<BytesMut, Box<dyn std::error::Error + Send + Sync>> {
     // Drop whatever the ring buffer still holds from before the outage.
     // Keeping it would splice pre-drop TS directly onto post-restore TS, and
     // the consumer sees a continuity break at the seam — a burst of Drop/Error
@@ -1394,6 +1452,7 @@ async fn restore_session(
         &ClientMessage::Hello {
             version: PROTOCOL_VERSION,
             stream_class: config.stream_class,
+            capabilities: config.hello_capabilities(),
         },
     )
     .await?;
@@ -1498,10 +1557,12 @@ async fn restore_session(
         }
     }
 
-    // Any bytes read past the last ack (e.g. leading TS packets) were already
-    // routed into the ring buffer by process_frames, so nothing is lost when we
-    // hand off to the steady-state loop with a fresh read buffer.
-    Ok(())
+    // Bytes read past the last ack (e.g. leading TS packets) may sit in
+    // `buf` unprocessed: `read_control_message` returns on the first control
+    // message, so a TsData frame read in the same chunk — complete or still
+    // partial — is left here. Return `buf` and let `connection_loop` start
+    // from it, or those bytes would be discarded with this stack frame.
+    Ok(buf)
 }
 
 /// Supervisor: owns the request receiver / response sender for the whole life
@@ -1529,12 +1590,17 @@ async fn connection_supervisor(
 
         match establish(&config).await {
             Ok((mut reader, mut writer)) => {
+                // Bytes `restore_session` read past the last ack, handed to
+                // `connection_loop` as its initial read buffer. Empty on the
+                // first connection, where no restore runs.
+                let mut initial_read_buf = BytesMut::new();
                 if first {
                     file_log!(info, "supervisor: initial connection established");
                 } else {
                     // Reconnected: rebuild server-side context before resuming.
                     match restore_session(&conn, &config, &mut reader, &mut writer, &buffer).await {
-                        Ok(()) => {
+                        Ok(leftover) => {
+                            initial_read_buf = leftover;
                             let st = conn.active_state();
                             let previous_restore_failures = restore_failures;
                             *conn.state.lock() = st;
@@ -1596,7 +1662,17 @@ async fn connection_supervisor(
                 // Link is now pumping the socket: requests are processed normally.
                 conn.link_status.store(link::UP, Ordering::SeqCst);
 
-                match connection_loop(&conn, &mut req_rx, &resp_tx, &buffer, reader, writer).await {
+                match connection_loop(
+                    &conn,
+                    &mut req_rx,
+                    &resp_tx,
+                    &buffer,
+                    reader,
+                    writer,
+                    initial_read_buf,
+                )
+                .await
+                {
                     LoopExit::Shutdown => {
                         conn.link_status.store(link::DOWN, Ordering::SeqCst);
                         info!("Connection closed by client");
@@ -1706,6 +1782,7 @@ async fn connection_loop(
     buffer: &TsRingBuffer,
     mut reader: BoxReader,
     writer: BoxWriter,
+    initial_read_buf: BytesMut,
 ) -> LoopExit {
     // Internal channel feeding the independent writer task.  Unbounded so the
     // reader side never blocks handing off a control message.
@@ -1735,8 +1812,13 @@ async fn connection_loop(
     });
 
     // Larger read buffer (256 KB) to reduce syscalls on high-bitrate streams,
-    // similar to TsPacketBufSize in BonDriverProxy(Ex).
-    let mut read_buf = BytesMut::with_capacity(262144);
+    // similar to TsPacketBufSize in BonDriverProxy(Ex). On a reconnect this
+    // starts as the buffer `restore_session` left behind (see its return
+    // value); on the first connection it is empty.
+    let mut read_buf = initial_read_buf;
+    if read_buf.capacity() < 262144 {
+        read_buf.reserve(262144 - read_buf.capacity());
+    }
 
     // `writer_done` guards against polling/awaiting the JoinHandle twice: once
     // the writer branch of the select fires, the handle is already resolved.
@@ -1748,6 +1830,10 @@ async fn connection_loop(
     let mut awaiting_first_data = false;
     let first_data_grace = first_data_grace(conn.config.read_timeout);
     let mut was_streaming = false;
+    // On a reconnect, bytes read past the last ack are already in `read_buf`.
+    // Drain any complete frames before the first socket read, so a TS frame
+    // split across the restore/loop boundary completes here, not never.
+    let mut initial_pending = true;
     let exit = loop {
         // Only police silence while the client actually expects TS. An idle
         // tuner legitimately sends nothing for minutes at a time; TCP keepalive
@@ -1760,6 +1846,32 @@ async fn connection_loop(
             idle_deadline = tokio::time::Instant::now() + first_data_grace;
         }
         was_streaming = expecting_data;
+
+        if initial_pending {
+            initial_pending = false;
+            if !read_buf.is_empty() {
+                let r = process_frames(
+                    &mut read_buf,
+                    buffer,
+                    |m| {
+                        if resp_tx.send(m).is_err() {
+                            debug!("Response channel closed");
+                        }
+                    },
+                    false,
+                );
+                if matches!(r, Ok(true)) {
+                    awaiting_first_data = false;
+                }
+                if !awaiting_first_data {
+                    idle_deadline = tokio::time::Instant::now() + STREAM_IDLE_TIMEOUT;
+                }
+                if let Err(e) = r {
+                    error!("Frame decode error in initial read buffer: {}", e);
+                    break LoopExit::Dropped(format!("decode error: {}", e));
+                }
+            }
+        }
 
         tokio::select! {
             // --- Outgoing requests: hand off to the writer task, non-blocking. ---
@@ -1982,6 +2094,115 @@ mod tests {
         );
     }
 
+    /// A TsData frame whose first half arrives in the same read chunk as the
+    /// HelloAck, with the second half following later, must land whole in the
+    /// ring buffer. `read_control_message` stops at the ack, so the half frame
+    /// only survives if `restore_session` hands its read buffer to
+    /// `connection_loop` instead of dropping it.
+    #[tokio::test]
+    async fn ts_frame_split_across_the_restore_ack_is_not_lost() {
+        use recisdb_protocol::encode_server_message;
+
+        // One 188-byte TS packet, distinct bytes so a torn packet is visible.
+        let mut payload = vec![0x47u8; 188];
+        payload[1..5].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        for i in 5..payload.len() {
+            payload[i] = (i % 251) as u8;
+        }
+        let ts_frame = encode_server_message(&ServerMessage::TsData {
+            data: payload.clone(),
+        })
+        .unwrap();
+        let split_at = HEADER_SIZE + payload.len() / 2;
+        assert!(split_at < ts_frame.len());
+        let ack = encode_server_message(&ServerMessage::HelloAck {
+            version: PROTOCOL_VERSION,
+            success: true,
+            capabilities: 0,
+        })
+        .unwrap();
+
+        let (client_end, server_end) = tokio::io::duplex(4096);
+        let (mut server_reader, mut server_writer) = tokio::io::split(server_end);
+        tokio::spawn(async move {
+            // Consume the client's Hello, then answer with the ack and the
+            // first half of the TsData frame in one write, the rest later.
+            let mut frame = BytesMut::with_capacity(4096);
+            loop {
+                match decode_header(&frame) {
+                    Ok(Some(header))
+                        if frame.len() >= HEADER_SIZE + header.payload_len as usize =>
+                    {
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+                if server_reader.read_buf(&mut frame).await.unwrap() == 0 {
+                    return;
+                }
+            }
+            let mut first = ack.to_vec();
+            first.extend_from_slice(&ts_frame[..split_at]);
+            let _ = server_writer.write_all(&first).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = server_writer.write_all(&ts_frame[split_at..]).await;
+            // Keep the write half alive until the client has consumed the
+            // second half; dropping it would just end the loop as EOF.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let conn = Connection::new(ConnectionConfig::default());
+        let buffer = TsRingBuffer::new();
+        let (reader, writer) = tokio::io::split(client_end);
+        let mut reader: BoxReader = Box::new(reader);
+        let mut writer: BoxWriter = Box::new(writer);
+
+        let leftover = tokio::time::timeout(
+            Duration::from_secs(2),
+            restore_session(&conn, &conn.config, &mut reader, &mut writer, &buffer),
+        )
+        .await
+        .expect("restore must finish")
+        .expect("restore must succeed");
+        assert!(
+            !leftover.is_empty(),
+            "the half frame must be handed over, not discarded"
+        );
+
+        let (_req_tx, mut req_rx) = mpsc::channel::<ClientMessage>(4);
+        let (resp_tx, _resp_rx) = std::sync::mpsc::channel::<ServerMessage>();
+        let loop_fut = Box::pin(connection_loop(
+            &conn,
+            &mut req_rx,
+            &resp_tx,
+            &buffer,
+            reader,
+            writer,
+            leftover,
+        ));
+        // Wait for the second half to be read and the frame completed.
+        let mut loop_fut = loop_fut;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while buffer.available() < payload.len() && Instant::now() < deadline {
+            tokio::select! {
+                biased;
+                _ = &mut loop_fut => panic!("connection_loop exited before the frame arrived"),
+                _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+        }
+        assert_eq!(buffer.available(), payload.len(), "whole frame must arrive");
+        let mut dest = vec![0u8; payload.len()];
+        let (n, _remaining) = buffer.read_into(&mut dest);
+        buffer.consume(n);
+        assert_eq!(n, payload.len());
+        assert_eq!(
+            dest, payload,
+            "frame must be intact, not spliced or truncated"
+        );
+        drop(loop_fut);
+    }
+
     /// Drive `connection_loop` against a transport that never delivers a byte.
     /// Drive `connection_loop` against a transport that never delivers a byte.
     ///
@@ -2005,6 +2226,7 @@ mod tests {
             &buffer,
             Box::new(reader),
             Box::new(writer),
+            BytesMut::with_capacity(262144),
         )
         .await
     }

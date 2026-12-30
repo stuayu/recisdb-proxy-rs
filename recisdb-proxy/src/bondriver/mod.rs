@@ -27,11 +27,12 @@ mod windows;
 #[cfg(target_os = "windows")]
 pub use windows::*;
 
+pub(crate) mod bonded;
 #[cfg(target_os = "linux")]
 mod dvbv5;
 #[cfg(unix)]
 pub(crate) mod px4_daemon;
-#[cfg(unix)]
+pub(crate) use bonded::OpenedTuner;
 pub(crate) mod tsmf_bond;
 #[cfg(unix)]
 mod unix;
@@ -48,6 +49,10 @@ pub use px4_daemon::PATH_PREFIX as PX4_DAEMON_PATH_PREFIX;
 /// physical tuner can switch between them. Drivers registered with
 /// `stream_format='mmttlv'` are TLV on every space regardless.
 pub fn tune_delivers_tlv(path: &str, space: u32) -> bool {
+    // A bonded (multi-carrier) driver delivers combined raw TLV on its only channel.
+    if bonded::is_bond_path(path) {
+        return true;
+    }
     #[cfg(unix)]
     if path.starts_with(px4_daemon::PATH_PREFIX) {
         return px4_daemon::tune_delivers_tlv(path, space);

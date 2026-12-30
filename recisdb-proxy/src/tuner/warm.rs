@@ -6,7 +6,7 @@ use std::sync::Arc;
 use log::{error, info, warn};
 use tokio::sync::oneshot;
 
-use crate::bondriver::BonDriverTuner;
+use crate::bondriver::OpenedTuner;
 use crate::tuner::pool::SlotPermit;
 use crate::tuner::shared::{ReaderStartupConfig, ReaderState, ReadyResult, SharedTuner};
 
@@ -63,7 +63,7 @@ impl WarmTunerHandle {
             let mut started_shared: Option<Arc<SharedTuner>> = None;
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 info!("[WarmTuner] Opening BonDriver: {}", thread_path);
-                let tuner = match BonDriverTuner::new(&thread_path) {
+                let tuner = match OpenedTuner::open(&thread_path) {
                     Ok(tuner) => {
                         info!("[WarmTuner] BonDriver opened: {}", thread_path);
                         tuner
@@ -357,7 +357,7 @@ mod tests {
             slow_start: false,
             b25_enabled: true,
             b25_card_reader: None,
-            mmt_converter: None,
+            mmt_tlv: None,
         }
     }
 

@@ -12,7 +12,7 @@ use bytes::Bytes;
 use log::{debug, error, info, warn};
 use tokio::sync::{broadcast, watch};
 
-use crate::bondriver::BonDriverTuner;
+use crate::bondriver::OpenedTuner;
 use crate::tuner::channel_key::ChannelKey;
 use crate::tuner::epg_collector::EpgCollector;
 use crate::tuner::epg_progress::EpgProgress;
@@ -466,7 +466,7 @@ pub struct ReaderStartupConfig {
     /// tuners). The conversion has to happen here, before the broadcast:
     /// every subscriber, the TS analyzer and the SI collectors all speak TS
     /// and nothing else.
-    pub mmt_converter: Option<crate::tuner::mmt_pipe::MmtConverterConfig>,
+    pub mmt_tlv: Option<crate::tuner::mmt_pipe::MmtTlvConfig>,
 }
 
 impl From<&TunerPoolConfig> for ReaderStartupConfig {
@@ -484,7 +484,7 @@ impl From<&TunerPoolConfig> for ReaderStartupConfig {
             b25_enabled: true,
             b25_card_reader: None,
             // Set by callers that know the driver delivers MMT/TLV.
-            mmt_converter: None,
+            mmt_tlv: None,
         }
     }
 }
@@ -504,12 +504,21 @@ fn stopped_during_startup() -> ReadyResult {
     ))
 }
 
+const MMT_VIDEO_UNKNOWN: u8 = 0;
+const MMT_VIDEO_SDR: u8 = 1;
+const MMT_VIDEO_HLG: u8 = 2;
+
 /// A shared tuner instance that can broadcast TS data to multiple clients.
 pub struct SharedTuner {
     /// The channel key identifying this tuner/channel combination.
     pub key: ChannelKey,
     /// Broadcast sender for TS data.
     tx: broadcast::Sender<Bytes>,
+    /// Broadcast sender for raw MMT/TLV chunks before conversion to TS.
+    tlv_tx: broadcast::Sender<Bytes>,
+    /// This run's raw TLV is still scrambled (bonded multi-carrier without a
+    /// descrambler): it is converted, but not offered to raw-TLV clients.
+    raw_tlv_withheld: AtomicBool,
     epg_progress: Arc<EpgProgress>,
     /// Channel change notification sender.
     channel_change_tx: broadcast::Sender<()>,
@@ -561,7 +570,9 @@ pub struct SharedTuner {
     /// Counter for received TS packets.
     packets_received: AtomicU64,
     /// Runtime status of the 4K MMT/TLV converter, if this reader uses one.
-    mmt_status: std::sync::Mutex<Option<Arc<crate::tuner::mmt_pipe::ConverterStatus>>>,
+    mmt_active: AtomicBool,
+    /// What the broadcast says about its 4K/8K video: `MMT_VIDEO_*`.
+    mmt_video: AtomicU8,
     /// This entry's reservation against its DLL's `max_instances` capacity
     /// (docs/TUNER_PIPELINE_REDESIGN.md P1b), if it currently holds one.
     ///
@@ -595,10 +606,13 @@ impl SharedTuner {
         route_change_notify: Option<Arc<tokio::sync::Notify>>,
     ) -> Arc<Self> {
         let (tx, _) = broadcast::channel(BROADCAST_CAPACITY);
+        let (tlv_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         let (channel_change_tx, _) = broadcast::channel(1); // Only need to notify once
         Arc::new(Self {
             key,
             tx,
+            tlv_tx,
+            raw_tlv_withheld: AtomicBool::new(false),
             epg_progress: {
                 let progress = EpgProgress::new();
                 crate::tuner::epg_coverage_flusher::register_progress(&progress);
@@ -625,7 +639,8 @@ impl SharedTuner {
             bondriver_version,
             lock: TunerLock::new(),
             packets_received: AtomicU64::new(0),
-            mmt_status: std::sync::Mutex::new(None),
+            mmt_active: AtomicBool::new(false),
+            mmt_video: AtomicU8::new(MMT_VIDEO_UNKNOWN),
             slot: std::sync::Mutex::new(None),
             start_claim: Default::default(),
             route_change_notify,
@@ -883,6 +898,46 @@ impl SharedTuner {
         exclusive: bool,
         usage: TunerUsage,
     ) -> TunerSubscription {
+        self.subscribe_inner(priority, exclusive, usage, self.tx.subscribe(), false)
+    }
+
+    /// Subscribe for a BNDP client: raw MMT/TLV when the client accepts it
+    /// (`want_tlv`, from `Hello.capabilities`) and this reader delivers TLV,
+    /// TS otherwise. The returned subscription says which one it is
+    /// ([`TunerSubscription::is_tlv`]).
+    pub fn subscribe_for_client(
+        self: &Arc<Self>,
+        priority: i32,
+        exclusive: bool,
+        usage: TunerUsage,
+        want_tlv: bool,
+    ) -> TunerSubscription {
+        if want_tlv && self.delivers_tlv() {
+            self.subscribe_tlv_with_claim_class(priority, exclusive, usage)
+        } else {
+            self.subscribe_with_claim_class(priority, exclusive, usage)
+        }
+    }
+
+    /// Subscribe to raw MMT/TLV data while registering the same tuner claim
+    /// and subscriber lifetime as a TS subscription.
+    pub fn subscribe_tlv_with_claim_class(
+        self: &Arc<Self>,
+        priority: i32,
+        exclusive: bool,
+        usage: TunerUsage,
+    ) -> TunerSubscription {
+        self.subscribe_inner(priority, exclusive, usage, self.tlv_tx.subscribe(), true)
+    }
+
+    fn subscribe_inner(
+        self: &Arc<Self>,
+        priority: i32,
+        exclusive: bool,
+        usage: TunerUsage,
+        rx: broadcast::Receiver<Bytes>,
+        is_tlv: bool,
+    ) -> TunerSubscription {
         let id = self.next_claim_id.fetch_add(1, Ordering::Relaxed);
         self.claims.lock().unwrap().insert(
             id,
@@ -902,11 +957,48 @@ impl SharedTuner {
         let (lifecycle, ended_runs) = self.watch_lifecycle();
         TunerSubscription {
             tuner: Arc::clone(self),
-            rx: self.tx.subscribe(),
+            rx,
             claim_id: Some(id),
             lifecycle,
             ended_runs,
+            is_tlv,
         }
+    }
+
+    /// Whether this reader receives MMT/TLV (4K/8K). Its TS broadcast is then
+    /// the remux made by `crate::mmt_si`.
+    pub fn is_mmt_tlv(&self) -> bool {
+        self.mmt_active.load(Ordering::Relaxed)
+    }
+
+    /// Whether an SDR output made from this tuner needs HLG tone mapping.
+    pub fn is_hlg_video(&self) -> bool {
+        self.is_mmt_tlv() && self.mmt_video.load(Ordering::Relaxed) != MMT_VIDEO_SDR
+    }
+
+    /// Waits until the broadcast has said whether its 4K/8K video is SDR, so
+    /// that an encoder is not started with the wrong colour conversion.
+    /// Returns at once for other broadcasts, and gives up after `limit`.
+    pub async fn wait_for_video_transfer(&self, limit: std::time::Duration) {
+        let deadline = tokio::time::Instant::now() + limit;
+        while self.is_mmt_tlv()
+            && !self.ts_unavailable()
+            && self.mmt_video.load(Ordering::Relaxed) == MMT_VIDEO_UNKNOWN
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Whether the TS broadcast has no playable video: a bonded tune that
+    /// cannot be descrambled carries programme information only.
+    pub fn ts_unavailable(&self) -> bool {
+        self.is_mmt_tlv() && self.raw_tlv_withheld.load(Ordering::Relaxed)
+    }
+
+    /// Whether this reader can hand MMT/TLV to a client.
+    pub fn delivers_tlv(&self) -> bool {
+        self.is_mmt_tlv() && !self.raw_tlv_withheld.load(Ordering::Relaxed)
     }
 
     /// Subscribe to the TS data stream WITHOUT incrementing the subscriber
@@ -1511,34 +1603,70 @@ impl SharedTuner {
             tuner.purge_ts_stream();
         }
 
-        // ===== MMT/TLV → TS converter (4K) =====
-        // Runs before everything else: the rest of this loop, the analyzer and
-        // every subscriber assume MPEG-2 TS.
-        let mut mmt = match startup_config.mmt_converter.as_ref() {
-            Some(cfg) => match crate::tuner::mmt_pipe::MmtPipe::new_with_first_data_grace(
-                cfg,
-                Duration::from_millis(startup_config.first_data_grace_ms),
-            ) {
-                Ok(pipe) => {
-                    *shared.mmt_status.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some(Arc::clone(pipe.status()));
-                    info!(
-                        "[SharedTuner] MMT/TLV converter started for {:?}",
-                        shared.key
-                    );
-                    Some(pipe)
-                }
+        // ===== MMT/TLV (4K/8K) =====
+        // TLV は TLV のまま配信する。以降の処理 (B25、解析、番組表、broadcast) には、
+        // MMT-SI の番組情報と HEVC/AAC を詰めた TS を渡す。
+        shared
+            .mmt_active
+            .store(startup_config.mmt_tlv.is_some(), Ordering::Relaxed);
+        shared.mmt_video.store(MMT_VIDEO_UNKNOWN, Ordering::Relaxed);
+        // 復号できない合成受信は、番組情報だけを組み立てる。
+        let mut mmt = match startup_config.mmt_tlv.as_ref() {
+            Some(cfg) => match if cfg.withhold_raw_tlv {
+                crate::mmt_si::MmtSi::new()
+            } else {
+                crate::mmt_si::MmtSi::with_media()
+            } {
+                Ok(parser) => Some(parser),
                 Err(e) => {
-                    // Without the converter this driver emits MMT/TLV that
-                    // nothing downstream can read, so publishing the raw bytes
-                    // would just look like a dead channel. Fail the start.
                     error!(
-                        "[SharedTuner] Failed to start MMT/TLV converter for {:?}: {}",
+                        "[SharedTuner] Failed to start MMT-SI parser for {:?}: {}",
                         shared.key, e
                     );
                     let _ = ready_tx.send(Err((
                         std::io::ErrorKind::Other,
-                        format!("MMT/TLV converter failed to start: {}", e),
+                        format!("MMT-SI parser failed to start: {}", e),
+                    )));
+                    close_then_release(&shared, tuner);
+                    return;
+                }
+            },
+            None => None,
+        };
+
+        // Bonded multi-carrier TLV: optional descrambler in front of the
+        // converter, and whether raw TLV may be offered at all.
+        let raw_tlv_withheld = startup_config
+            .mmt_tlv
+            .as_ref()
+            .is_some_and(|cfg| cfg.withhold_raw_tlv);
+        shared
+            .raw_tlv_withheld
+            .store(raw_tlv_withheld, Ordering::Relaxed);
+        let mut descrambler = match startup_config
+            .mmt_tlv
+            .as_ref()
+            .and_then(|cfg| cfg.tlv_descrambler.as_ref())
+        {
+            Some(filter) => match crate::tuner::mmt_pipe::MmtPipe::spawn_filter(
+                filter,
+                Duration::from_millis(startup_config.first_data_grace_ms),
+            ) {
+                Ok(pipe) => {
+                    info!(
+                        "[SharedTuner] TLV descrambler started for {:?}: {}",
+                        shared.key, filter.command_path
+                    );
+                    Some(pipe)
+                }
+                Err(e) => {
+                    error!(
+                        "[SharedTuner] Failed to start TLV descrambler for {:?}: {}",
+                        shared.key, e
+                    );
+                    let _ = ready_tx.send(Err((
+                        std::io::ErrorKind::Other,
+                        format!("TLV descrambler failed to start: {}", e),
                     )));
                     close_then_release(&shared, tuner);
                     return;
@@ -1732,7 +1860,6 @@ impl SharedTuner {
         let mut total_bytes_read = 0u64;
         let mut last_log_time = std::time::Instant::now();
         let mut last_status_log = std::time::Instant::now();
-        let mut last_mmt_status_log = std::time::Instant::now();
         let mut reader_first_read = true;
         let reader_start_time = std::time::Instant::now();
         let mut broadcast_send_errors: u64 = 0;
@@ -1759,32 +1886,6 @@ impl SharedTuner {
                     );
                 }
                 last_status_log = std::time::Instant::now();
-            }
-
-            if mmt.is_some() {
-                if last_mmt_status_log.elapsed().as_secs() >= 10 {
-                    // Refresh Child::try_wait without touching the reader's
-                    // blocking I/O path. Exit code distinguishes a dead
-                    // converter from one that is merely producing no TS.
-                    // (The mutable borrow is limited to this diagnostic.)
-                    if let Some(pipe) = mmt.as_mut() {
-                        pipe.refresh_process_status();
-                    }
-                    let Some(pipe) = mmt.as_ref() else { continue };
-                    info!("[MmtPipe] status tuner={:?} input={}B output={}B queued={} chunk(s) {}/{}B ({:.0}%) dropped={} no_output_for={:?}",
-                        shared.key, pipe.status().received_bytes(), pipe.status().read_bytes(),
-                        pipe.status().queued_chunks(),
-                        pipe.status().queued_bytes(), crate::tuner::mmt_pipe::ConverterStatus::backlog_capacity_bytes(),
-                        pipe.status().queued_bytes() as f64 * 100.0 / crate::tuner::mmt_pipe::ConverterStatus::backlog_capacity_bytes() as f64,
-                        pipe.status().dropped_chunks(), pipe.status().no_output_for());
-                    if let Some(code) = pipe.status().process_exit_code() {
-                        error!(
-                            "[MmtPipe] converter exited for {:?}: code={}",
-                            shared.key, code
-                        );
-                    }
-                    last_mmt_status_log = std::time::Instant::now();
-                }
             }
 
             // Wait for TS data to be available, except while draining bytes
@@ -1901,15 +2002,49 @@ impl SharedTuner {
                     // 4K: what the driver handed over is MMT/TLV, not TS.
                     // Convert first; everything below (B25, the analyzer, the
                     // broadcast) only ever sees the converted TS.
+                    // Bonded multi-carrier TLV is still scrambled: descramble
+                    // it first (when a descrambler is configured) so both the
+                    // raw-TLV subscribers and the converter get clear TLV.
+                    let descrambled;
+                    let tlv: &[u8] = match descrambler.as_mut() {
+                        Some(filter) => match filter.push(&buf[..n]) {
+                            Ok(out) => {
+                                descrambled = out;
+                                &descrambled
+                            }
+                            Err(e) => {
+                                error!(
+                                    "[SharedTuner] TLV descrambler failed for {:?}: {}",
+                                    shared.key, e
+                                );
+                                break;
+                            }
+                        },
+                        None => &buf[..n],
+                    };
+                    if mmt.is_some()
+                        && !raw_tlv_withheld
+                        && !tlv.is_empty()
+                        && shared.tlv_tx.receiver_count() > 0
+                    {
+                        let _ = shared.tlv_tx.send(Bytes::copy_from_slice(tlv));
+                        shared.mark_data_sent();
+                    }
+                    if descrambler.is_some() && tlv.is_empty() {
+                        // The descrambler is still filling (first ECM).
+                        continue;
+                    }
                     let converted;
+                    if let Some(parser) = mmt.as_ref() {
+                        if let Some(sdr) = parser.sdr_video() {
+                            let video = if sdr { MMT_VIDEO_SDR } else { MMT_VIDEO_HLG };
+                            shared.mmt_video.store(video, Ordering::Relaxed);
+                        }
+                    }
                     let raw: &[u8] = match mmt.as_mut() {
-                        Some(pipe) => match pipe.push(&buf[..n]) {
+                        Some(parser) => match parser.push(tlv) {
                             Ok(ts) => {
                                 if ts.is_empty() {
-                                    // Normal at start-up and whenever the
-                                    // converter is still filling: nothing to
-                                    // publish yet, but the tuner read must keep
-                                    // running.
                                     continue;
                                 }
                                 converted = ts;
@@ -1917,13 +2052,13 @@ impl SharedTuner {
                             }
                             Err(e) => {
                                 error!(
-                                    "[SharedTuner] MMT/TLV conversion failed for {:?}: {}",
+                                    "[SharedTuner] MMT-SI parser failed for {:?}: {}",
                                     shared.key, e
                                 );
                                 break;
                             }
                         },
-                        None => &buf[..n],
+                        None => tlv,
                     };
 
                     // 起動時失敗や後発のカード準備完了から復帰できるよう、
@@ -2475,7 +2610,7 @@ impl SharedTuner {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 // Open BonDriver
                 info!("[SharedTuner] Opening BonDriver: {}", tuner_path);
-                let tuner = match BonDriverTuner::new(&tuner_path) {
+                let tuner = match OpenedTuner::open(&tuner_path) {
                     Ok(t) => {
                         info!(
                             "[SharedTuner] BonDriver created successfully for {}",
@@ -2659,13 +2794,6 @@ impl SharedTuner {
     pub fn is_running(&self) -> bool {
         self.state() == ReaderState::Running
     }
-
-    pub fn mmt_status(&self) -> Option<Arc<crate::tuner::mmt_pipe::ConverterStatus>> {
-        self.mmt_status
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
 }
 
 impl Drop for SharedTuner {
@@ -2698,6 +2826,8 @@ pub struct TunerSubscription {
     lifecycle: watch::Receiver<ReaderLifecycle>,
     /// [`ReaderLifecycle::ended_runs`] when this subscription was made.
     ended_runs: u64,
+    /// The receiver carries raw MMT/TLV (`tlv_tx`) instead of TS.
+    is_tlv: bool,
 }
 
 /// The part of the reader lifecycle a data subscriber acts on.
@@ -2782,6 +2912,11 @@ impl TunerSubscription {
     /// immediate dashboard control updates.
     pub fn claim_id(&self) -> Option<u64> {
         self.claim_id
+    }
+
+    /// Whether this subscription receives raw MMT/TLV rather than TS.
+    pub fn is_tlv(&self) -> bool {
+        self.is_tlv
     }
 }
 
@@ -2874,6 +3009,12 @@ impl UntrackedSubscription {
     ) -> Result<Bytes, broadcast::error::RecvError> {
         recv_from_live_reader(&mut self.rx, &mut self.lifecycle, self.ended_runs).await
     }
+
+    /// The bare receiver, for consumers that take a `broadcast::Receiver`
+    /// (the TS side of a `format=tlv` program stream's EIT gate).
+    pub(crate) fn into_receiver(self) -> broadcast::Receiver<Bytes> {
+        self.rx
+    }
 }
 
 #[cfg(test)]
@@ -2943,7 +3084,7 @@ fn test_startup_config() -> ReaderStartupConfig {
         slow_start: false,
         b25_enabled: true,
         b25_card_reader: None,
-        mmt_converter: None,
+        mmt_tlv: None,
     }
 }
 
@@ -3071,6 +3212,20 @@ mod tests {
             tuner.incumbent_claim().map(|claim| claim.usage),
             Some(TunerUsage::Record)
         );
+    }
+
+    #[test]
+    fn tlv_subscription_counts_as_a_claim() {
+        let tuner = SharedTuner::new(ChannelKey::simple("/dev/test-tlv", 1), 1);
+        assert_eq!(tuner.subscriber_count(), 0);
+        let subscription = tuner.subscribe_tlv_with_claim_class(10, false, TunerUsage::View);
+        assert_eq!(tuner.subscriber_count(), 1);
+        assert_eq!(
+            tuner.incumbent_claim().map(|claim| claim.usage),
+            Some(TunerUsage::View)
+        );
+        drop(subscription);
+        assert_eq!(tuner.subscriber_count(), 0);
     }
 
     #[tokio::test]
@@ -3272,6 +3427,62 @@ mod tests {
         assert!(
             wait_calls.load(Ordering::SeqCst) <= 2,
             "pending slices must be drained without a WaitTsStream call between them"
+        );
+        shared.stop_reader().await;
+    }
+
+    /// BNDP sessions get TLV only when both sides agree: the client accepts
+    /// it (`Hello.capabilities`) and the reader has a TLV source. Everything
+    /// else stays TS, which is what an old client or a TS tuner expects.
+    #[test]
+    fn subscribe_for_client_picks_tlv_only_when_both_sides_agree() {
+        let tuner = SharedTuner::new(ChannelKey::simple("/dev/client-tlv", 1), 1);
+        let ts_only = tuner.subscribe_for_client(1, false, TunerUsage::View, true);
+        assert!(!ts_only.is_tlv(), "a TS reader must not hand out TLV");
+
+        tuner.mmt_active.store(true, Ordering::Relaxed);
+        let old_client = tuner.subscribe_for_client(1, false, TunerUsage::View, false);
+        assert!(
+            !old_client.is_tlv(),
+            "a client without CAP_RAW_TLV keeps TS"
+        );
+        let tlv = tuner.subscribe_for_client(1, false, TunerUsage::Record, true);
+        assert!(tlv.is_tlv());
+        assert_eq!(tuner.subscriber_count(), 3);
+    }
+
+    #[tokio::test]
+    async fn ts_reader_publishes_nothing_on_the_tlv_channel() {
+        let shared = SharedTuner::new(ChannelKey::simple("/dev/no-tlv", 1), 1);
+        assert_eq!(shared.tlv_tx.receiver_count(), 0);
+        let mut tlv_rx = shared.subscribe_tlv_with_claim_class(1, false, TunerUsage::View);
+
+        let mut ts_rx = shared.subscribe_untracked();
+        let source = FakeTsSource::new().with_chunk(vec![0x47; 188]);
+        let ready_rx = shared
+            .spawn_fake_reader(
+                source,
+                0,
+                1,
+                ReaderStartupConfig {
+                    b25_enabled: false,
+                    ..test_startup_config()
+                },
+            )
+            .await;
+        let ready = tokio::time::timeout(Duration::from_secs(2), ready_rx)
+            .await
+            .expect("ready signal timed out")
+            .expect("ready channel closed unexpectedly");
+        assert!(ready.is_ok());
+        let _ = tokio::time::timeout(Duration::from_secs(1), ts_rx.recv())
+            .await
+            .expect("reader did not publish its TS test chunk");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), tlv_rx.recv())
+                .await
+                .is_err(),
+            "a TS reader without an MMT converter must not publish TLV chunks"
         );
         shared.stop_reader().await;
     }
@@ -3698,7 +3909,7 @@ mod tests {
             slow_start: false,
             b25_enabled: true,
             b25_card_reader: None,
-            mmt_converter: None,
+            mmt_tlv: None,
         };
         assert_eq!(
             timing::reader_ready_timeout(config.set_channel_retry_timeout_ms),

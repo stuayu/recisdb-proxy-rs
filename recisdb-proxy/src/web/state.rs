@@ -153,6 +153,9 @@ pub struct SessionInfo {
     /// Set from `Hello.stream_class`, may be auto-promoted to "record" by the
     /// session based on effective priority.
     pub stream_class: String,
+    /// Body container: "ts" or "tlv" (raw MMT/TLV, Mirakurun `?format=tlv`).
+    /// BonDriver sessions are always "ts".
+    pub stream_format: String,
     /// Whether the session's prefill/jitter buffer (STREAMING_DESIGN.md §4
     /// P3) is currently filling (true) or has released and is passing TS
     /// straight through (false).
@@ -302,6 +305,7 @@ impl SessionRegistry {
             loss_encoder_stall_events: 0,
             top_loss_pids: Vec::new(),
             stream_class: StreamClass::View.as_str().to_string(),
+            stream_format: "ts".to_string(),
             prefilling: false,
         };
         self.sessions.write().await.insert(id, info);
@@ -419,6 +423,13 @@ impl SessionRegistry {
     pub async fn update_stream_class(&self, id: u64, stream_class: StreamClass) {
         if let Some(info) = self.sessions.write().await.get_mut(&id) {
             info.stream_class = stream_class.as_str().to_string();
+        }
+    }
+
+    /// Update the body container shown for a session ("ts" / "tlv").
+    pub async fn update_stream_format(&self, id: u64, stream_format: &str) {
+        if let Some(info) = self.sessions.write().await.get_mut(&id) {
+            info.stream_format = stream_format.to_string();
         }
     }
 
@@ -610,7 +621,6 @@ pub enum UpdateStatus {
 pub struct WebState {
     pub boncaslink_toml: (
         Option<String>,
-        Option<String>,
         std::collections::HashMap<String, String>,
     ),
     /// Monotonic process start time used by the dashboard uptime statistic.
@@ -708,7 +718,7 @@ impl WebState {
         epg_events_tx: broadcast::Sender<ProgramUpsert>,
     ) -> Self {
         Self {
-            boncaslink_toml: (None, None, Default::default()),
+            boncaslink_toml: (None, Default::default()),
             started_at: Instant::now(),
             database,
             tuner_pool,
@@ -856,6 +866,7 @@ mod tests {
             loss_encoder_stall_events: 9,
             top_loss_pids: vec![(0x0100, 3), (0x0200, 1)],
             stream_class: "view".to_string(),
+            stream_format: "ts".to_string(),
             prefilling: false,
         };
 

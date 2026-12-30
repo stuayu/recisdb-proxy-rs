@@ -8,7 +8,32 @@ const output = resolve(process.cwd(), 'test-results/responsive')
 
 const mockJson = {
   '/api/stats': { active_tuners: 2, active_sessions: 1, total_sessions: 12, total_channels: 3 },
-  '/api/clients': { clients: [] },
+  // 生 MMT/TLV を配信中の Mirakurun セッション。チャンネル欄に TLV の札が付き、
+  // 「形式」列が増えても狭幅で横スクロールしないことを確かめる。
+  '/api/clients': {
+    clients: [
+      {
+        session_id: 7,
+        protocol: 'mirakurun',
+        address: '192.168.10.20:51234',
+        host: 'epgstation.local',
+        is_streaming: true,
+        tuner_path: 'BonDriver_Proxy_4K_B61.dll',
+        channel_name: 'ＢＳ４Ｋテスト放送',
+        channel_info: 'BS4K 101',
+        signal_level: 20,
+        packets_sent: 123456,
+        packets_dropped: 0,
+        packets_scrambled: 0,
+        packets_error: 0,
+        current_bitrate_mbps: 33.12,
+        stream_class: 'record',
+        stream_format: 'tlv',
+        prefilling: false,
+        locked: false,
+      },
+    ],
+  },
   '/api/bondrivers': { bondrivers: [] },
   '/api/channels': {
     channels: [

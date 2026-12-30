@@ -88,7 +88,6 @@ pub async fn get_tuners(
             let stopping_readers = runtime_tuners
                 .map(|tuners| stopping_reader_count(tuners))
                 .unwrap_or(0);
-            let converter = runtime_tuner.and_then(|t| t.mmt_status());
             let startup_waiting = runtime_tuners
                 .map(|tuners| tuners.iter().any(|tuner| tuner.awaiting_first_ts()))
                 .unwrap_or(false);
@@ -120,19 +119,6 @@ pub async fn get_tuners(
                 "startup_elapsed_seconds": runtime_tuner.and_then(|t| t.startup_elapsed_ms()).map(|ms| ms / 1000).unwrap_or(0),
                 "startup_grace_seconds": runtime_tuner.map(|t| t.startup_grace_ms() / 1000).unwrap_or(0),
                 "startup_slow": runtime_tuner.map(|t| t.startup_slow()).unwrap_or(false),
-                "mmt_converter": converter.map(|s| json!({
-                "active": runtime_tuner.map(|t| matches!(t.state(), crate::tuner::shared::ReaderState::Starting | crate::tuner::shared::ReaderState::Running)).unwrap_or(false),
-                "input_bytes": s.received_bytes(),
-                "output_bytes": s.read_bytes(),
-                "queued_chunks": s.queued_chunks(),
-                "backlog_capacity": crate::tuner::mmt_pipe::ConverterStatus::backlog_capacity(),
-                "queued_bytes": s.queued_bytes(),
-                "backlog_capacity_bytes": crate::tuner::mmt_pipe::ConverterStatus::backlog_capacity_bytes(),
-                "dropped_chunks": s.dropped_chunks(),
-                "descramble_errors": s.descramble_error_count(),
-                "exit_code": s.process_exit_code(),
-                "last_message": s.last_message()
-            })).unwrap_or_else(|| json!({"active": false}))
             })
         })
         .collect();

@@ -107,6 +107,7 @@ const clientColumns: ClientColumn[] = [
   { key: 'packets_error', label: 'Error' },
   { key: 'bitrate', label: 'ビットレート' },
   { key: 'stream_class', label: 'クラス' },
+  { key: 'stream_format', label: '形式' },
   { key: 'prefilling', label: 'プリフィル' },
 ]
 const clientColumnsStorageKey = 'clientColumns'
@@ -182,6 +183,9 @@ function cellText(row: JsonRecord, key: string): string {
         : `${formatNumber(row.current_bitrate_mbps, 2)} Mbps`
     case 'prefilling':
       return row.prefilling ? '中' : '—'
+    case 'stream_format':
+      // Mirakurun の ?format=tlv で生 MMT/TLV を出しているセッションだけ TLV。
+      return row.stream_format === 'tlv' ? 'MMT/TLV' : 'TS'
     default: {
       const value = row[key]
       return value == null || value === '' ? '—' : String(value)
@@ -354,8 +358,16 @@ onUnmounted(() => {
               v-for="column in visibleClientColumns"
               :key="column.key"
               :data-label="column.label"
-              v-text="cellText(row, column.key)"
-            />
+            >
+              <span v-text="cellText(row, column.key)" />
+              <!-- 形式の列を隠していても、生 TLV のセッションはチャンネル欄で分かるようにする。 -->
+              <span
+                v-if="column.key === 'channel' && row.stream_format === 'tlv'"
+                class="badge badge-tlv"
+                title="生 MMT/TLV を配信中 (Mirakurun format=tlv)"
+                >TLV</span
+              >
+            </td>
             <td data-label="優先度">
               <select :value="row.override_priority ?? ''" @change="setPriority(row, $event)">
                 <option value="">自動</option>

@@ -198,6 +198,7 @@ fn open_tuned_session_with_priority(
     c.send(ClientMessage::Hello {
         version: 2,
         stream_class: StreamClass::View,
+        capabilities: 0,
     });
     match c.recv_control(&mut ts) {
         ServerMessage::HelloAck { success: true, .. } => {}
@@ -444,6 +445,7 @@ fn an_exclusive_request_wins_a_tie_when_every_receiver_is_busy() {
     c.send(ClientMessage::Hello {
         version: 2,
         stream_class: StreamClass::View,
+        capabilities: 0,
     });
     assert!(matches!(
         c.recv_control(&mut ts),
@@ -512,6 +514,7 @@ fn select_logical_channel_tunes_and_streams() {
     c.send(ClientMessage::Hello {
         version: 2,
         stream_class: StreamClass::View,
+        capabilities: 0,
     });
     assert!(matches!(
         c.recv_control(&mut ts),
@@ -611,6 +614,7 @@ fn selection_after_prewarm_expiry_falls_back_to_a_cold_open() {
     c.send(ClientMessage::Hello {
         version: 2,
         stream_class: StreamClass::View,
+        capabilities: 0,
     });
     assert!(matches!(
         c.recv_control(&mut ts),
@@ -679,6 +683,7 @@ fn a_session_switches_between_terrestrial_and_satellite() {
     c.send(ClientMessage::Hello {
         version: 2,
         stream_class: StreamClass::View,
+        capabilities: 0,
     });
     assert!(matches!(
         c.recv_control(&mut ts),
@@ -1044,6 +1049,7 @@ fn session_switches_channels_on_a_single_instance_driver() {
     c.send(ClientMessage::Hello {
         version: 2,
         stream_class: StreamClass::View,
+        capabilities: 0,
     });
     match c.recv_control(&mut ts) {
         ServerMessage::HelloAck { success, .. } => assert!(success, "Hello rejected"),

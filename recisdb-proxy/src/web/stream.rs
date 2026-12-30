@@ -54,6 +54,7 @@ use crate::tuner::epg_collector::EpgCollector;
 use crate::tuner::{EncoderPool, SharedTuner, TunerPool, TunerSubscription};
 use crate::web::http_session::{HttpStreamSession, HttpStreamSessionInfo};
 use crate::web::state::{SessionProtocol, WebState};
+use crate::web::tlv_align::TlvAligner;
 use recisdb_protocol::StreamClass;
 
 /// Query parameters for `GET /api/stream/service/:sid`.
@@ -111,6 +112,47 @@ impl BodyReceiver {
     }
 }
 
+/// Per-connection `RecvError::Lagged` accounting for log throttling.
+/// The first lag warns immediately; afterwards warnings are at most once
+/// per 10 seconds, with the chunks seen in between accumulated into the
+/// next warning. `StreamCleanup::record_lagged` owns the warn! itself so
+/// every body stream shares the same cadence and identification.
+struct LagTracker {
+    total: std::sync::atomic::AtomicU64,
+    unreported: std::sync::atomic::AtomicU64,
+    last_report: Mutex<Option<Instant>>,
+}
+
+impl LagTracker {
+    fn new() -> Self {
+        Self {
+            total: std::sync::atomic::AtomicU64::new(0),
+            unreported: std::sync::atomic::AtomicU64::new(0),
+            last_report: Mutex::new(None),
+        }
+    }
+
+    /// Accumulate `n`. Returns `(unreported, total)` when a warning is due
+    /// (first lag, `force`, or >= 10s since the last one), else `None`.
+    fn accumulate(&self, n: u64, force: bool) -> Option<(u64, u64)> {
+        use std::sync::atomic::Ordering;
+        let total = self.total.fetch_add(n, Ordering::Relaxed) + n;
+        let unreported = self.unreported.fetch_add(n, Ordering::Relaxed) + n;
+        let due = force
+            || self.last_report.lock().map_or(true, |last| {
+                last.map_or(true, |instant| instant.elapsed() >= Duration::from_secs(10))
+            });
+        if !due {
+            return None;
+        }
+        let reported = self.unreported.swap(0, Ordering::Relaxed);
+        if let Ok(mut last) = self.last_report.lock() {
+            *last = Some(Instant::now());
+        }
+        Some((reported.max(unreported), total))
+    }
+}
+
 /// RAII guard tying an HTTP response body's lifetime to a tuner subscription
 /// (and, for `?profile=preview`, a shared-encoder subscription).
 ///
@@ -136,6 +178,10 @@ pub(crate) struct StreamCleanup {
     /// releases the lease (and the peer's tuner) — the remote equivalent of
     /// dropping a `TunerSubscription`.
     remote: Option<Arc<crate::node::RemoteMuxStream>>,
+    /// A second lease on the same peer that this stream also depends on: the
+    /// TS lease feeding the EIT gate of a remote `format=tlv` program stream.
+    /// Released together with `remote`.
+    companion_remote: Option<Arc<crate::node::RemoteMuxStream>>,
     tuner_pool: Arc<TunerPool>,
     /// Present only in `?profile=preview` mode, where the actual data comes
     /// from [`BodyReceiver::Encoder`] rather than from a `TunerSubscription`
@@ -155,6 +201,7 @@ pub(crate) struct StreamCleanup {
     /// here rather than in a separate parameter so that every existing
     /// `broadcast_to_body_stream(rx, cleanup)` call site keeps working.
     shutdown_rx: Option<mpsc::Receiver<()>>,
+    lag: LagTracker,
 }
 
 impl StreamCleanup {
@@ -167,11 +214,13 @@ impl StreamCleanup {
         Self {
             tuner: Some(tuner),
             remote: None,
+            companion_remote: None,
             tuner_pool,
             parked_tuner_sub: None,
             encoder: None,
             session: None,
             shutdown_rx: None,
+            lag: LagTracker::new(),
         }
     }
 
@@ -187,11 +236,13 @@ impl StreamCleanup {
         Self {
             tuner: None,
             remote: Some(remote),
+            companion_remote: None,
             tuner_pool,
             parked_tuner_sub: None,
             encoder: None,
             session: None,
             shutdown_rx: None,
+            lag: LagTracker::new(),
         }
     }
 
@@ -207,6 +258,15 @@ impl StreamCleanup {
         self
     }
 
+    /// Keep a companion peer lease alive for this stream's lifetime.
+    pub(crate) fn with_companion_remote(
+        mut self,
+        companion: Arc<crate::node::RemoteMuxStream>,
+    ) -> Self {
+        self.companion_remote = Some(companion);
+        self
+    }
+
     /// Take the remote-disconnect receiver out for the body stream to poll.
     pub(crate) fn take_shutdown(&mut self) -> Option<mpsc::Receiver<()>> {
         self.shutdown_rx.take()
@@ -214,10 +274,38 @@ impl StreamCleanup {
 
     /// Account for a chunk handed to the client, when this stream is
     /// registered on the dashboard.
-    fn record_sent(&self, len: usize) {
+    pub(crate) fn record_sent(&self, len: usize) {
         if let Some(session) = self.session.as_ref() {
             session.record_sent(len);
         }
+    }
+
+    /// Account for `n` broadcast chunks skipped via `RecvError::Lagged`.
+    ///
+    /// Always feeds the session's cumulative counter (surfaced through
+    /// `update_stats`'s `loss_broadcast_lag_chunks`); warns at most once
+    /// per 10 seconds per connection, accumulating chunks between warnings,
+    /// except for fatal (`force`) losses which always warn. `label`
+    /// distinguishes the body-stream flavour (e.g. `"filtered RECORD"`).
+    pub(crate) fn record_lagged(&self, n: u64, force: bool, label: &'static str) {
+        if let Some(session) = self.session.as_ref() {
+            session.record_lagged(n);
+        }
+        let Some((unreported, total)) = self.lag.accumulate(n, force) else {
+            return;
+        };
+        let identity = match (&self.session, &self.tuner) {
+            (Some(session), Some(tuner)) => {
+                format!("session {} tuner {:?}", session.id(), tuner.key.tuner_path)
+            }
+            (Some(session), None) => format!("session {} tuner remote", session.id()),
+            (None, Some(tuner)) => format!("unregistered tuner {:?}", tuner.key.tuner_path),
+            (None, None) => "unregistered tuner remote".to_string(),
+        };
+        warn!(
+            "[HTTP stream] {} {} lagged: {} chunk(s) skipped since last report ({} total on this connection)",
+            identity, label, unreported, total
+        );
     }
 
     /// Record why this stream is ending, for `session_history`. No-op for
@@ -242,6 +330,7 @@ impl Drop for StreamCleanup {
         // do, and the peer frees its tuner as soon as the release lands (or
         // when the lease TTL expires, whichever comes first).
         let _ = self.remote.take();
+        let _ = self.companion_remote.take();
 
         let tuner = self.tuner.clone();
         let tuner_pool = Arc::clone(&self.tuner_pool);
@@ -324,7 +413,7 @@ pub(crate) fn broadcast_to_body_stream(
                         return Some((Ok(data), state));
                     }
                     Err(broadcast::error::RecvError::Lagged(n)) => {
-                        debug!("[HTTP stream] receiver lagged, skipped {} chunks", n);
+                        state._cleanup.record_lagged(n as u64, false, "receiver");
                         continue;
                     }
                     Err(broadcast::error::RecvError::Closed) => return None,
@@ -451,6 +540,99 @@ struct FilteredStreamState {
     _cleanup: StreamCleanup,
 }
 
+/// State for [`tlv_body_stream`], kept in the same drop order as the TS
+/// service stream so the receiver is released before its cleanup guard.
+struct TlvStreamState {
+    rx: BodyReceiver,
+    shutdown_rx: Option<mpsc::Receiver<()>>,
+    aligner: TlvAligner,
+    loss_policy: LossPolicy,
+    fatal: bool,
+    _cleanup: StreamCleanup,
+}
+
+/// Align raw MMT/TLV chunks to a packet boundary and apply the same shutdown
+/// and loss handling used by the TS service stream.
+pub(crate) fn tlv_body_stream(
+    rx: BodyReceiver,
+    mut cleanup: StreamCleanup,
+    loss_policy: LossPolicy,
+) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static {
+    let state = TlvStreamState {
+        rx,
+        shutdown_rx: cleanup.take_shutdown(),
+        aligner: TlvAligner::new(),
+        loss_policy,
+        fatal: false,
+        _cleanup: cleanup,
+    };
+
+    stream::unfold(state, |mut state| async move {
+        if state.fatal {
+            return None;
+        }
+        loop {
+            let received = match state.shutdown_rx.as_mut() {
+                Some(shutdown_rx) => {
+                    tokio::select! {
+                        _ = shutdown_rx.recv() => {
+                            debug!("[HTTP stream] disconnect requested from the dashboard");
+                            return None;
+                        }
+                        received = state.rx.recv() => received,
+                    }
+                }
+                None => state.rx.recv().await,
+            };
+
+            match received {
+                Ok(data) => {
+                    let aligned = state.aligner.push_bytes(data);
+                    if aligned.is_empty() {
+                        continue;
+                    }
+                    state._cleanup.record_sent(aligned.len());
+                    return Some((Ok(aligned), state));
+                }
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    state.aligner.reset();
+                    match state.loss_policy {
+                        LossPolicy::Recover => {
+                            state
+                                ._cleanup
+                                .record_lagged(n as u64, false, "TLV receiver");
+                            continue;
+                        }
+                        LossPolicy::Fatal => {
+                            state
+                                ._cleanup
+                                .record_lagged(n as u64, true, "TLV RECORD receiver");
+                            state._cleanup.set_disconnect_reason("record_broadcast_lag");
+                            state.fatal = true;
+                            let error =
+                                std::io::Error::other(format!("tlv stream lagged by {n} chunks"));
+                            return Some((Err(error), state));
+                        }
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => match state.loss_policy {
+                    LossPolicy::Recover => return None,
+                    LossPolicy::Fatal => {
+                        warn!("[HTTP stream] TLV RECORD source closed mid-stream");
+                        state._cleanup.set_disconnect_reason("record_source_closed");
+                        state.fatal = true;
+                        let error = std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "record stream source closed",
+                        );
+                        return Some((Err(error), state));
+                    }
+                },
+            }
+        }
+    })
+}
+
 /// Like [`broadcast_to_body_stream`], but filters the multiplex down to the
 /// single service `target_sid` (rewritten PAT + that service's PMT/ES PIDs +
 /// the SI tables every client needs), using the same [`TsServiceFilter`] the
@@ -528,16 +710,16 @@ pub(crate) fn service_filtered_body_stream(
                     state.aligner.on_gap();
                     match state.loss_policy {
                         LossPolicy::Recover => {
-                            debug!(
-                                "[HTTP stream] filtered receiver lagged, skipped {} chunks",
-                                n
-                            );
+                            state
+                                ._cleanup
+                                .record_lagged(n as u64, false, "filtered receiver");
                             continue;
                         }
                         LossPolicy::Fatal => {
-                            warn!(
-                                "[HTTP stream] RECORD receiver lagged by {} chunks; terminating rather than silently corrupting the recording",
-                                n
+                            state._cleanup.record_lagged(
+                                n as u64,
+                                true,
+                                "RECORD filtered receiver",
                             );
                             state._cleanup.set_disconnect_reason("record_broadcast_lag");
                             state.fatal = true;
@@ -602,6 +784,7 @@ pub(crate) fn channel_resolve_error_response(
         ChannelResolveError::Pool(_)
         | ChannelResolveError::ReaderStart(_)
         | ChannelResolveError::Busy { .. } => StatusCode::SERVICE_UNAVAILABLE,
+        ChannelResolveError::FormatUnavailable(_) => StatusCode::NOT_ACCEPTABLE,
     };
     warn!("[HTTP stream] service {} unavailable: {}", context, e);
     error_response(status, e.to_string())
@@ -857,6 +1040,39 @@ fn current_unix_timestamp() -> Option<i64> {
         .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())
 }
 
+/// Throttled `Lagged` reporting for the short-lived preview probes below,
+/// which have no `StreamCleanup`/`HttpStreamSession` to share a tracker with.
+/// First lag warns immediately; later ones accumulate for at most 10 seconds.
+struct ProbeLagReport {
+    unreported: u64,
+    last_report: Option<Instant>,
+}
+
+impl ProbeLagReport {
+    fn new() -> Self {
+        Self {
+            unreported: 0,
+            last_report: None,
+        }
+    }
+
+    fn report(&mut self, n: u64, context: &str) {
+        self.unreported += n;
+        let due = self
+            .last_report
+            .map_or(true, |last| last.elapsed() >= Duration::from_secs(10));
+        if !due {
+            return;
+        }
+        warn!(
+            "[HTTP stream] preview probe {context} lagged: {} chunk(s) skipped since last report",
+            self.unreported
+        );
+        self.unreported = 0;
+        self.last_report = Some(Instant::now());
+    }
+}
+
 /// Inspect the requested service's PMT briefly so HEVC services on networks
 /// whose NID is not one of the BS4K IDs still get the progressive 4K preview
 /// profile. The encoder subscribes independently after this probe, so these
@@ -895,6 +1111,7 @@ async fn detect_preview_band(
     let mut eit_probe = PreviewEitProbe::new();
     let mut current_resolution = None;
     let mut state_rx = tuner.subscribe_state();
+    let mut lag_report = ProbeLagReport::new();
     let detected = tokio::time::timeout_at(deadline, async {
         loop {
             if matches!(
@@ -925,7 +1142,10 @@ async fn detect_preview_band(
                         ));
                     }
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    lag_report.report(n as u64, &format!("PMT probe for NID=0x{nid:04X} SID={sid}"));
+                    continue;
+                }
                 Err(broadcast::error::RecvError::Closed) => return None,
                 },
                 state = state_rx.changed() => {
@@ -1024,6 +1244,7 @@ async fn wait_for_current_preview_eit_resolution(
 ) -> PreviewEitWaitResult {
     let tuner = tuner_rx.tuner().clone();
     let mut state_rx = tuner.subscribe_state();
+    let mut lag_report = ProbeLagReport::new();
     match tokio::time::timeout_at(deadline, async {
         loop {
             if matches!(
@@ -1042,7 +1263,10 @@ async fn wait_for_current_preview_eit_resolution(
                             }
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        lag_report.report(n as u64, &format!("EIT probe for NID=0x{nid:04X} SID={sid}"));
+                        continue;
+                    }
                     Err(broadcast::error::RecvError::Closed) => return PreviewEitWaitResult::ReaderStopped,
                 },
                 state = state_rx.changed() => {
@@ -1369,6 +1593,7 @@ pub(crate) fn session_info_for_source(
         startup_grace_ms,
         startup_slow,
         stream_class,
+        stream_format: "ts",
     }
 }
 
@@ -1394,6 +1619,21 @@ async fn stream_resolved(
 
     // Show up in the dashboard's client list for as long as the body lives
     // (`web/http_session.rs`).
+    if tuner.ts_unavailable() {
+        // この TS には映像も音声も無い。読み手は通常のアイドル終了に任せる。
+        if !tuner.has_subscribers() {
+            web_state
+                .tuner_pool
+                .schedule_idle_close(tuner.key.clone(), Arc::clone(&tuner))
+                .await;
+        }
+        return (
+            StatusCode::NOT_ACCEPTABLE,
+            "this 4K/8K tune cannot be descrambled",
+        )
+            .into_response();
+    }
+
     let (session, shutdown_rx) = HttpStreamSession::register(
         Arc::clone(&web_state.session_registry),
         Arc::clone(&web_state.database),
@@ -1527,6 +1767,11 @@ async fn stream_resolved(
     let sids = preview_encoder_sids(&encoder_cfg, resolved.channel.sid);
     let key = EncodeKey::new(tuner.key.clone(), sids, generation);
 
+    // 4K/8K の色変換の有無は、放送の情報が届いてから決まる。
+    tuner
+        .wait_for_video_transfer(std::time::Duration::from_secs(5))
+        .await;
+
     match web_state
         .encoder_pool
         .get_or_create(key.clone(), Arc::clone(&tuner), encoder_cfg)
@@ -1543,6 +1788,7 @@ async fn stream_resolved(
             let cleanup = StreamCleanup {
                 tuner: Some(Arc::clone(&tuner)),
                 remote: None,
+                companion_remote: None,
                 tuner_pool: Arc::clone(&web_state.tuner_pool),
                 // The actual data comes from `enc_rx` below; this is only
                 // here to keep `tuner_rx`'s refcount alive for the response's
@@ -1556,6 +1802,7 @@ async fn stream_resolved(
                 }),
                 session: None,
                 shutdown_rx: None,
+                lag: LagTracker::new(),
             }
             .with_session(session, shutdown_rx);
             respond_with_stream(broadcast_to_body_stream(
@@ -1590,9 +1837,16 @@ pub(crate) fn respond_with_stream<S>(body_stream: S) -> Response
 where
     S: Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
 {
+    respond_with_stream_typed(body_stream, "video/mp2t")
+}
+
+pub(crate) fn respond_with_stream_typed<S>(body_stream: S, content_type: &'static str) -> Response
+where
+    S: Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
+{
     Response::builder()
         .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "video/mp2t")
+        .header(header::CONTENT_TYPE, content_type)
         .header(header::CACHE_CONTROL, "no-store")
         .body(Body::from_stream(body_stream))
         .expect("static headers/streaming body are always a valid response")
@@ -1751,11 +2005,13 @@ mod tests {
         let cleanup = StreamCleanup {
             tuner: Some(Arc::clone(&tuner)),
             remote: None,
+            companion_remote: None,
             tuner_pool: Arc::clone(&tuner_pool),
             parked_tuner_sub: Some(sub),
             encoder: None,
             session: None,
             shutdown_rx: None,
+            lag: LagTracker::new(),
         };
         drop(cleanup);
 
@@ -1823,6 +2079,85 @@ mod tests {
             crate::tuner::SharedTuner::new(crate::tuner::ChannelKey::simple("/dev/test", 1), 2),
             Arc::new(TunerPool::new(4)),
         )
+    }
+
+    fn tlv_test_packet(payload: &[u8]) -> Bytes {
+        let mut packet = vec![0x7f, 0x02];
+        packet.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        packet.extend_from_slice(payload);
+        Bytes::from(packet)
+    }
+
+    #[tokio::test]
+    async fn tlv_body_stream_aligns_the_first_output_chunk() {
+        use futures::StreamExt;
+
+        let (tx, rx) = broadcast::channel(4);
+        let _ = tx.send(Bytes::from(vec![0x11, 0x22]));
+        let first = tlv_test_packet(&[1, 2]);
+        let second = tlv_test_packet(&[3]);
+        let third = tlv_test_packet(&[]);
+        let mut expected = first.to_vec();
+        expected.extend_from_slice(&second);
+        expected.extend_from_slice(&third);
+        let mut chunk = vec![0x33];
+        chunk.extend_from_slice(&expected);
+        let _ = tx.send(Bytes::from(chunk));
+
+        let body = tlv_body_stream(
+            BodyReceiver::Remote(rx),
+            test_cleanup(),
+            LossPolicy::Recover,
+        );
+        futures::pin_mut!(body);
+        let output = body.next().await.unwrap().unwrap();
+        assert_eq!(output.as_ref(), expected.as_slice());
+    }
+
+    #[tokio::test]
+    async fn tlv_fatal_lag_ends_with_an_error() {
+        use futures::StreamExt;
+
+        let (tx, rx) = broadcast::channel(2);
+        for _ in 0..5 {
+            let _ = tx.send(tlv_test_packet(&[0]));
+        }
+        let body = tlv_body_stream(BodyReceiver::Remote(rx), test_cleanup(), LossPolicy::Fatal);
+        futures::pin_mut!(body);
+        let error = body.next().await.unwrap().unwrap_err();
+        assert_eq!(error.to_string(), "tlv stream lagged by 3 chunks");
+        assert!(body.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn tlv_recover_lag_resynchronizes_and_keeps_going() {
+        use futures::StreamExt;
+
+        // Each chunk holds three whole packets, enough to resync on its own.
+        let chunk = |b: u8| {
+            let mut v = Vec::new();
+            for _ in 0..3 {
+                v.extend_from_slice(&tlv_test_packet(&[b]));
+            }
+            Bytes::from(v)
+        };
+        let (tx, rx) = broadcast::channel(2);
+        let _ = tx.send(chunk(0));
+        let _ = tx.send(chunk(1));
+        let _ = tx.send(chunk(2));
+        let body = tlv_body_stream(
+            BodyReceiver::Remote(rx),
+            test_cleanup(),
+            LossPolicy::Recover,
+        );
+        futures::pin_mut!(body);
+        let expected = chunk(1);
+        let output = tokio::time::timeout(Duration::from_secs(1), body.next())
+            .await
+            .expect("TLV body did not resume after lag")
+            .unwrap()
+            .unwrap();
+        assert_eq!(output.as_ref(), expected.as_ref());
     }
 
     /// CLAUDE.md / STREAMING_DESIGN.md §2: a recording must never lose data

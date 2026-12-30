@@ -130,12 +130,12 @@ modulo versionを管理し、`current_next_indicator=0` を破棄する。取得
 
 #### BS4K/高度BS (MMT/TLV)
 
-4Kの生入力は MPEG-2 TS ではない。`mmt_pipe.rs` が dantto4k を通し、変換後の
-TSだけをこの collector へ渡す。dantto4k の実装 (`remuxerHandler.cpp::onMhEit`)
-は、MMTP Packet ID `0x8000` の MH-EIT を TS PID `0x0012` へ変換する。
-MH-EIT の table_id は p/f `0x8B`→TS `0x4E`、schedule `0x8C..0x9B`→TS
-`0x50..0x5F`。したがって4Kについて `0x0026/0x0027` を読む必要はなく、既存の
-`0x0012` 経路で拾える。
+4Kの生入力は MPEG-2 TS ではない。`mmt_si` (`src/mmt_si/`) が同梱の libaribtlv
+(`vendor/aribtlv`) で MMT-SI を読み、TS の PSI/SI として組み直してこの collector
+へ渡す。MMTP Packet ID `0x8000` の MH-EIT は TS PID `0x0012` へ載せ替え、
+table_id は p/f `0x8B`→TS `0x4E`、schedule `0x8C..0x9B`→TS `0x50..0x5F` とする。
+したがって4Kについて `0x0026/0x0027` を読む必要はなく、既存の `0x0012` 経路で
+拾える。
 
 根拠は ARIB STD-B60 §4.3 表4-11/4-12 (PDF pp.22-23: MH-EITはMMTP
 Packet ID `0x8000`)、§7.3.3.9 表7-18 (PDF pp.66-68: MH-EIT構造)、ARIB
@@ -144,13 +144,13 @@ IDと `0x8B`, `0x8C..0x9B`)、§14.1 (PDF pp.83-87: p/f、schedule、3時間segm
 最大8 section/segment) による。
 
 MH-EITの `tlv_stream_id` はTSの `transport_stream_id` そのものではないが、
-dantto4kは同値をTSID欄へ写す。`original_network_id`、`service_id`、`event_id`も
+`mmt_si` は同値を TSID 欄へ写す。`original_network_id`、`service_id`、`event_id`も
 対応欄へ保持するため、現在の `(nid, sid, tsid, event_id)` 主キーと整合する。
 TR-B39 Part 1 Vol.3 §5.5 表5.5-1 (PDF pp.43-44) は、`tlv_stream_id`をネットワーク内で
 一意、`service_id`をサービスチャンネル、`event_id`をサービス内で一意と定義する。
 
 MH-EITの `start_time` は40-bit MJD+BCDのJST、`duration`は24-bit BCDであり、
-STD-B60 §7.3.3.9 (PDF pp.67-68) の値をdantto4kがTS EITへ写す。未定値はall-1。
+STD-B60 §7.3.3.9 (PDF pp.67-68) の値を `mmt_si` が TS EIT へ写す。未定値はall-1。
 本実装は開始時刻未定を捨てる。scheduleのduration未定もEDCBに合わせてイベントごと捨てる。
 実行中のp/fはduration未定を0秒として保持できる。8K/22.2ch、MH固有の
 音声・映像属性はTS EITに写像されても `programs` には保存しない。これは今回の
@@ -324,7 +324,7 @@ stale（これ以上古いEITを許さない時刻）であり、意味を分離
 複数muxを埋められるため、NIDごとに代表muxを1つだけ候補にする。衛星の待機(`next_eligible_at`)と
 順位(最終スキャン開始時刻)はネットワーク単位で扱い、ネットワーク内のどれかを直近にスキャン
 したならネットワーク全体がそれを引き継ぐ。TSごとに見ると、受信不良でどのTSも完成しない
-ネットワークが代表を入れ替えながらTS数ぶん連続で順番を取り、地デジが数時間止まる。4Kはdantto4k変換後のTS
+ネットワークが代表を入れ替えながらTS数ぶん連続で順番を取り、地デジが数時間止まる。4Kは `mmt_si` が組み直した TS
 EITにother-TS情報がないため、TS単位で独立して扱う。
 
 `evaluate()` は `rank_targets()` が作った順位付き候補を受け、空きスロット分を
@@ -433,7 +433,7 @@ stale・failure/backoffを使って次のTSを選ぶ。対象選択は純粋関�
 BS/CSではEIT parserが返す `original_network_id` と `transport_stream_id` をcollectorが
 そのまま `ProgramUpsert.nid/tsid` に設定する。Other-TS EITで供給された系統も同じcoverage
 集計へ入るため、目標coverageを満たす系統は直接選局しない。4KはNID分類を維持するが、
-MMT/TLVからdantto4kが変換したTSだけを既存collectorへ渡すため、EPG scheduler側で独自に
+MMT/TLVから `mmt_si` が組み直したTSだけを既存collectorへ渡すため、EPG scheduler側で独自に
 B25やMMT処理は行わない。
 
 延期・失敗理由は `EpgReasonCode` enumから生成する `{code, details}`形式で保存・配信する。

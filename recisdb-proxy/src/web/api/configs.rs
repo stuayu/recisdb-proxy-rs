@@ -358,7 +358,7 @@ pub async fn update_tuner_config(
         // config file (it names an executable, so it is deliberately not
         // reachable from the Web API). Defaulting it here would silently
         // unconfigure 4K tuners the first time anyone saved this form.
-        mmt_converter: web_state.tuner_pool.config().await.mmt_converter,
+        mmt_tlv: web_state.tuner_pool.config().await.mmt_tlv,
     };
     web_state.tuner_pool.update_config(pool_config).await;
 
@@ -945,7 +945,6 @@ pub async fn update_card_reader(
 #[derive(Debug, Deserialize)]
 pub struct BonCasLinkUpdate {
     pub b25_server: String,
-    pub mmttlv_server: String,
     pub network_readers: Vec<BonCasLinkNetworkReader>,
 }
 #[derive(Debug, Deserialize)]
@@ -969,7 +968,6 @@ pub async fn get_boncaslink(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let db = state.database.lock().await;
     let b25 = db.get_boncaslink_setting("b25")?;
-    let mmttlv = db.get_boncaslink_setting("mmttlv")?;
     let has_readers = db.get_boncaslink_setting("network_readers")?.is_some();
     let configured = db.get_boncaslink_network_readers()?;
     drop(db);
@@ -978,15 +976,14 @@ pub async fn get_boncaslink(
         .map_err(|e| ApiError::internal(e.to_string()))?;
     let toml = &state.boncaslink_toml;
     let resolved_b25 = crate::resolve_boncaslink_value(b25, toml.0.clone());
-    let resolved_mmttlv = crate::resolve_boncaslink_value(mmttlv, toml.1.clone());
     let readers = if has_readers {
         configured
     } else {
-        toml.2.clone()
+        toml.1.clone()
     };
     let nids = readers.iter().map(|(nid,value)| json!({"nid":u16::from_str_radix(nid,16).unwrap_or(0),"value":value,"source":if has_readers{"db"}else{"toml"}})).collect::<Vec<_>>();
     Ok(Json(
-        json!({"success":true,"b25":{"value":resolved_b25.value,"source":resolved_b25.source},"mmttlv":{"value":resolved_mmttlv.value,"source":resolved_mmttlv.source},"network_readers":nids,"readers":pcsc}),
+        json!({"success":true,"b25":{"value":resolved_b25.value,"source":resolved_b25.source},"network_readers":nids,"readers":pcsc}),
     ))
 }
 
@@ -999,12 +996,6 @@ pub async fn update_boncaslink(
     } else {
         valid_boncas_address(&payload.b25_server)
             .map_err(|e| ApiError::bad_request(format!("b25_server: {e}")))?
-    };
-    let fourk = if payload.mmttlv_server.trim().is_empty() {
-        String::new()
-    } else {
-        valid_boncas_address(&payload.mmttlv_server)
-            .map_err(|e| ApiError::bad_request(format!("mmttlv_server: {e}")))?
     };
     let mut rows = std::collections::HashMap::new();
     for row in payload.network_readers {
@@ -1049,7 +1040,7 @@ pub async fn update_boncaslink(
     }
     {
         let db = state.database.lock().await;
-        db.set_boncaslink_settings(&Some(b25.clone()), &Some(fourk.clone()), &rows)?;
+        db.set_boncaslink_settings(&Some(b25.clone()), &rows)?;
     }
     b25_sys::set_boncaslink_server(if b25.is_empty() { None } else { Some(&b25) })
         .map_err(|e| ApiError::bad_request(e))?;
@@ -1058,10 +1049,6 @@ pub async fn update_boncaslink(
         .map(|(n, r)| (format!("{:04X}", n), r.clone()))
         .collect();
     crate::apply_network_card_reader_selections(&string_rows);
-    state
-        .tuner_pool
-        .set_mmt_boncaslink_server(if fourk.is_empty() { None } else { Some(fourk) })
-        .await;
     Ok(Json(
         json!({"success":true,"message":"Saved; settings apply when the next tuner starts."}),
     ))

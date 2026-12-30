@@ -166,7 +166,7 @@ textarea {
 
 .layout {
   display: grid;
-  grid-template-columns: 176px minmax(0, 1fr);
+  grid-template-columns: 196px minmax(0, 1fr);
   min-height: calc(100vh - 64px);
 }
 
@@ -181,7 +181,8 @@ textarea {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 10px 16px;
+  padding: 10px 14px;
+  white-space: nowrap;
   background: transparent;
   color: #c6d8ea;
   text-align: left;
@@ -1271,6 +1272,15 @@ textarea:focus-visible,
   margin-top: 0;
 }
 
+/* 2段組の見出しは左右の上端をそろえ、直前の枠とは間をあける */
+.split > div > h3:first-child {
+  margin-top: 0;
+}
+
+.quality-panel {
+  margin-bottom: 20px;
+}
+
 .form-grid {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
@@ -2273,6 +2283,18 @@ textarea:focus-visible,
 
 .lock-actions {
   margin-top: 6px;
+}
+
+/* 生 MMT/TLV を配信しているセッション (クライアント一覧のチャンネル欄)。 */
+.badge-tlv {
+  margin-left: 6px;
+  border-color: #2563eb;
+  color: #2563eb;
+}
+
+.app.dark .badge-tlv {
+  border-color: #7aa7ff;
+  color: #7aa7ff;
 }
 
 .app.dark .badge-scanning {

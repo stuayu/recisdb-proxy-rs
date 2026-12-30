@@ -965,7 +965,11 @@ pub(crate) async fn acquire(
                 if stream_format.is_mmt_tlv() {
                     // A 4K tuner hands back MMT/TLV, which nothing downstream
                     // can read, so the converter is not optional here.
-                    startup_config.mmt_converter = Some(pool_config.mmt_converter.clone());
+                    startup_config.mmt_tlv =
+                        Some(crate::bondriver::bonded::mmt_config_for(
+                            &key.tuner_path,
+                            &pool_config.mmt_tlv,
+                        ));
                     // The converter descrambles (ACAS); libaribb25 has no part
                     // in this path at all.
                     startup_config.b25_enabled = false;
@@ -1273,7 +1277,7 @@ mod tests {
             slow_start: false,
             b25_enabled: true,
             b25_card_reader: None,
-            mmt_converter: None,
+            mmt_tlv: None,
         }
     }
 

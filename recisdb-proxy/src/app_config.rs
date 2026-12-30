@@ -124,37 +124,18 @@ pub struct TsreplaceSection {
     pub preprocessor_path: Option<String>,
 }
 
-/// MMT/TLV → MPEG-2 TS converter (dantto4k) configuration for 4K tuners.
-///
-/// `command_path` is TOML-only for the same reason as `[tsreplace]`: the
-/// server executes it directly, so exposing it to the Web API would be a
-/// remote code execution vector. The CAS settings live here too rather than in
-/// the database, because without one of them the converter silently produces
-/// an undecipherable TS — they are part of getting the driver working at all,
-/// not a per-session preference.
+/// `[mmttlv]`: 4K/8K (MMT/TLV) の設定。番組情報はサーバー自身が読み、映像は
+/// TLV のまま配るので、TS への変換器は使わない。以前の版の変換器用のキーは
+/// 残っていても無視する。
 #[derive(Debug, serde::Deserialize, Default)]
 pub struct MmtTlvSection {
-    /// Path to the `dantto4k` executable.
-    pub command_path: Option<String>,
-    /// `--bonCasLinkServer`: address of BonCasLink, e.g. `192.168.1.10:6900`.
-    pub boncaslink_server: Option<String>,
-    /// `--casProxyServer`: address of a running CasProxyServer, e.g.
-    /// `127.0.0.1:24000`. The converter falls back to local PC/SC when it
-    /// cannot reach this, so a wrong address looks like "no card reader".
-    pub cas_proxy_server: Option<String>,
-    /// `--smartCardReaderName`: PC/SC reader holding the A-CAS card.
-    /// Use `dantto4k --listSmartCardReader` to get the exact name.
-    pub smart_card_reader_name: Option<String>,
-    /// `--frontend-descrambled`: only remux, assume something upstream already
-    /// descrambled. Leave this off when reading raw off a tuner — nothing has
-    /// descrambled at that point, and turning it on yields a full-size,
-    /// unplayable TS with no warning.
+    /// 合成した搬送波 (`tsmfbond:`) の TLV を復号するプログラム。スクランブル
+    /// された TLV を stdin で受け、復号した TLV を stdout に出す。サーバーが
+    /// そのまま実行するので TOML だけで設定する。無い場合、合成ドライバの
+    /// 受信は `format=tlv` / `RawTlv=1` のクライアントに配らない。
+    pub bond_descrambler_command: Option<String>,
     #[serde(default)]
-    pub frontend_descrambled: bool,
-    /// Extra arguments appended verbatim (`--disableADTSConversion`,
-    /// `--customWinscardDLL <path>`, …).
-    #[serde(default)]
-    pub extra_args: Vec<String>,
+    pub bond_descrambler_args: Vec<String>,
 }
 
 /// B25 smart-card transport settings. BonCasLink address and network reader
@@ -587,19 +568,16 @@ mod tests {
     }
 
     #[test]
-    fn boncaslink_servers_parse_from_their_toml_sections() {
+    fn boncaslink_server_parses_and_old_converter_keys_are_ignored() {
         let config: ConfigFile = toml::from_str(
-            "[b25]\nboncaslink_server = 'cards.example'\n\n[mmttlv]\nboncaslink_server = 'acas.example:6900'\n",
+            "[b25]\nboncaslink_server = 'cards.example'\n\n[mmttlv]\ncommand_path = 'old.exe'\nboncaslink_server = 'acas.example'\n",
         )
-        .expect("BonCasLink TOML should parse");
+        .expect("old [mmttlv] keys should not stop startup");
         assert_eq!(
             config.b25.boncaslink_server.as_deref(),
             Some("cards.example")
         );
-        assert_eq!(
-            config.mmttlv.boncaslink_server.as_deref(),
-            Some("acas.example:6900")
-        );
+        assert!(config.mmttlv.bond_descrambler_command.is_none());
     }
 
     #[test]

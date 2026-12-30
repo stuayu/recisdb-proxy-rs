@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { shortDriverPath } from '../driverName'
 import { onMounted, reactive, ref } from 'vue'
 import { api, unwrapArray, type JsonRecord } from '../api'
 import { useColumnVisibility, type ColumnDef } from '../columns'
@@ -21,7 +22,6 @@ const listColumns: ColumnDef[] = [
   { key: 'group', label: 'グループ' },
   { key: 'max_instances', label: '最大数' },
   { key: 'stream_format', label: '形式' },
-  { key: 'converter', label: '4K変換器' },
   { key: 'state', label: '状態' },
 ]
 const {
@@ -33,6 +33,7 @@ const {
 const rows = ref<JsonRecord[]>([])
 const ranking = ref<JsonRecord[]>([])
 const error = ref('')
+const formOpen = ref(false)
 const editing = ref<number | null>(null)
 const form = reactive({
   dll_path: '',
@@ -85,7 +86,16 @@ function reset() {
     passive_scan_enabled: false,
   })
 }
+function openNew() {
+  reset()
+  formOpen.value = true
+}
+function closeForm() {
+  reset()
+  formOpen.value = false
+}
 function edit(row: JsonRecord) {
+  formOpen.value = true
   editing.value = Number(row.id)
   for (const key of Object.keys(form))
     if (row[key] != null) (form as Record<string, unknown>)[key] = row[key]
@@ -96,7 +106,7 @@ async function save() {
       method: 'POST',
       body: JSON.stringify(form),
     })
-    reset()
+    closeForm()
     await load()
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e)
@@ -115,18 +125,6 @@ function rankedDriver(item: JsonRecord): JsonRecord {
   const value = item.driver
   return value && typeof value === 'object' && !Array.isArray(value) ? (value as JsonRecord) : {}
 }
-function converter(row: JsonRecord): JsonRecord {
-  return row.mmt_converter && typeof row.mmt_converter === 'object'
-    ? (row.mmt_converter as JsonRecord)
-    : {}
-}
-function converterText(row: JsonRecord): string {
-  const value = converter(row)
-  return `${String(value.output_bytes ?? 0)}B出力 / 待ち${String(value.queued_chunks ?? 0)} / Drop${String(value.dropped_chunks ?? 0)}`
-}
-function converterActive(row: JsonRecord): boolean {
-  return converter(row).active === true
-}
 onMounted(load)
 </script>
 <template>
@@ -136,7 +134,7 @@ onMounted(load)
         <h2>BonDriver</h2>
         <p>チューナードライバーの登録・編集・スキャン</p>
       </div>
-      <button class="button secondary" @click="reset">新規登録</button>
+      <button class="button secondary" @click="openNew">新規登録</button>
     </div>
     <p v-if="error" class="notice error" v-text="error" />
     <section class="quality-panel">
@@ -163,18 +161,18 @@ onMounted(load)
                 v-if="rankingIsVisible('driver')"
                 data-label="BonDriver"
                 v-text="
-                  String(rankedDriver(item).driver_name ?? rankedDriver(item).dll_path ?? '—')
+                  shortDriverPath(String(rankedDriver(item).driver_name ?? rankedDriver(item).dll_path ?? '—'))
                 "
               />
               <td
                 v-if="rankingIsVisible('quality_score')"
                 data-label="品質スコア"
-                v-text="String(item.quality_score ?? '—')"
+                v-text="item.quality_score == null ? '—' : Number(item.quality_score).toFixed(2)"
               />
               <td
                 v-if="rankingIsVisible('recent_drop_rate')"
                 data-label="直近Drop率"
-                v-text="item.recent_drop_rate == null ? '—' : `${String(item.recent_drop_rate)}%`"
+                v-text="item.recent_drop_rate == null ? '—' : `${Number(item.recent_drop_rate).toFixed(3)}%`"
               />
               <td
                 v-if="rankingIsVisible('total_sessions')"
@@ -187,7 +185,7 @@ onMounted(load)
         <p v-else class="empty-state">品質データはまだありません</p>
       </div>
     </section>
-    <div class="split">
+    <div :class="{ split: formOpen }">
       <div class="table-region">
         <ColumnPicker
           :columns="listColumns"
@@ -202,7 +200,6 @@ onMounted(load)
               <th v-if="listIsVisible('group')">グループ</th>
               <th v-if="listIsVisible('max_instances')">最大数</th>
               <th v-if="listIsVisible('stream_format')">形式</th>
-              <th v-if="listIsVisible('converter')">4K変換器</th>
               <th v-if="listIsVisible('state')">状態</th>
               <th>操作</th>
             </tr>
@@ -212,7 +209,8 @@ onMounted(load)
               <td
                 v-if="listIsVisible('name')"
                 data-label="名前"
-                v-text="String(row.driver_name ?? row.dll_path ?? '—')"
+                :title="String(row.dll_path ?? '')"
+                v-text="shortDriverPath(String(row.driver_name ?? row.dll_path ?? '—'))"
               />
               <td
                 v-if="listIsVisible('group')"
@@ -225,16 +223,9 @@ onMounted(load)
                 v-text="String(row.max_instances ?? 1)"
               />
               <td v-if="listIsVisible('stream_format')" data-label="形式">
-                <span v-if="row.stream_format === 'mmttlv'" class="badge">4K MMT/TLV</span>
+                <span v-if="row.stream_format === 'mmttlv'" class="badge">MMT/TLV</span>
                 <span v-else>TS</span>
                 <span v-if="row.disable_b25" class="badge muted">B25無効</span>
-              </td>
-              <td v-if="listIsVisible('converter')" data-label="4K変換器">
-                <span v-if="row.stream_format !== 'mmttlv'">—</span>
-                <span v-else-if="converterActive(row)">
-                  {{ converterText(row) }}
-                </span>
-                <span v-else class="badge muted">停止中</span>
               </td>
               <!-- スキャンは視聴と同じくチューナー枠を1つ占有する。
                    占有されている理由が分からないと、視聴できない原因を
@@ -283,7 +274,7 @@ onMounted(load)
           </tbody>
         </table>
       </div>
-      <form class="panel" @submit.prevent="save">
+      <form v-if="formOpen" class="panel" @submit.prevent="save">
         <h3 v-text="editing ? 'BonDriver編集' : 'BonDriver登録'" />
         <label class="field"><span>DLLパス</span><input v-model="form.dll_path" required /></label
         ><label class="field"><span>表示名</span><input v-model="form.driver_name" /></label
@@ -295,13 +286,12 @@ onMounted(load)
           ><span>ストリーム形式</span
           ><select v-model="form.stream_format">
             <option value="ts">MPEG-2 TS（通常）</option>
-            <option value="mmttlv">MMT/TLV（BS4K・要変換器）</option>
+            <option value="mmttlv">MMT/TLV（4K・8K）</option>
           </select></label
         >
         <p class="hint">
-          MMT/TLV を選ぶと、受信した生ストリームを外部変換器（dantto4k）で TS
-          に変換してから配信・スキャンします。変換器のパスと ACAS の設定は設定ファイルの [mmttlv]
-          セクションで行います。
+          MMT/TLV を選ぶと、TLV に対応したクライアントにはそのまま配信し、TS を求めるクライアントと
+          プレビューには映像と音声を TS に詰め直して配ります（再符号化はしません）。
         </p>
         <label class="check"
           ><input
@@ -327,7 +317,10 @@ onMounted(load)
           ><input v-model.number="form.scan_priority" type="number" min="0" max="100" /></label
         ><label class="check"
           ><input v-model="form.passive_scan_enabled" type="checkbox" />パッシブスキャン</label
-        ><button class="button" type="submit">保存</button>
+        ><div class="actions">
+          <button class="button" type="submit">保存</button>
+          <button class="button secondary" type="button" @click="closeForm">閉じる</button>
+        </div>
       </form>
     </div>
     <PhysicalTunerEpgSettings v-if="editing" :tuner-id="editing" :tuner-name="String(form.driver_name || form.dll_path)" />

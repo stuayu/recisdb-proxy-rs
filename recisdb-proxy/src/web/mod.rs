@@ -10,6 +10,7 @@ mod mirakurun_events;
 mod mirakurun_program_stream;
 pub mod state;
 pub mod stream;
+pub(crate) mod tlv_align;
 
 use axum::{
     body::HttpBody,
@@ -467,7 +468,6 @@ pub async fn start_web_server(
     node_listen_addr: Option<String>,
     node_serve_on_web: bool,
     boncaslink_toml: (
-        Option<String>,
         Option<String>,
         std::collections::HashMap<String, String>,
     ),
@@ -1431,6 +1431,23 @@ mod tests {
         let stream_path = &docs["paths"]["/services/{id}/stream"];
         assert_eq!(stream_path["get"]["operationId"], "getServiceStream");
 
+        // `format` は ts|tlv の enum で宣言する (R6)。
+        for path in [
+            "/services/{id}/stream",
+            "/programs/{id}/stream",
+            "/channels/{type}/{channel}/stream",
+        ] {
+            let params = docs["paths"][path]["get"]["parameters"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{path} has no parameters"));
+            let format = params
+                .iter()
+                .find(|p| p["name"] == "format")
+                .unwrap_or_else(|| panic!("{path} does not declare format"));
+            assert_eq!(format["in"], "query", "{path}");
+            assert_eq!(format["enum"], serde_json::json!(["ts", "tlv"]), "{path}");
+        }
+
         // `/events/stream` is now implemented (`mirakurun_events.rs`): it
         // must answer 200 with a JSON content type and never touch the body
         // — the body is an intentionally-unbounded stream (real Mirakurun
@@ -1487,6 +1504,148 @@ mod tests {
             StatusCode::NOT_FOUND,
             "GET /programs/1/stream should be 404 (no such program)"
         );
+    }
+
+    /// `programs/:id/stream?format=tlv` is served (EIT-gated TLV). Before a
+    /// tuner is involved it fails exactly like the TS request.
+    #[tokio::test]
+    async fn mirakurun_tlv_program_stream_keeps_pre_tuner_errors() {
+        let state = test_web_state(AuthConfig {
+            enabled: false,
+            token: String::new(),
+        });
+        let app = build_app(state, true);
+        let ts = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/mirakurun/api/programs/1/stream")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let tlv = app
+            .oneshot(
+                Request::builder()
+                    .uri("/mirakurun/api/programs/1/stream?format=tlv")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tlv.status(), StatusCode::NOT_FOUND);
+        assert_eq!(tlv.status(), ts.status());
+    }
+
+    #[tokio::test]
+    async fn mirakurun_unknown_format_follows_the_ts_error_path() {
+        let state = test_web_state(AuthConfig {
+            enabled: false,
+            token: String::new(),
+        });
+        let app = build_app(state, true);
+        let ts = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/mirakurun/api/services/1/stream")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let unknown = app
+            .oneshot(
+                Request::builder()
+                    .uri("/mirakurun/api/services/1/stream?format=xyz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unknown.status(), ts.status());
+        let ts_body = axum::body::to_bytes(ts.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let unknown_body = axum::body::to_bytes(unknown.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(unknown_body, ts_body);
+    }
+
+    /// Before `format` existed the stream endpoints ignored the query string.
+    /// One the extractor cannot parse (a repeated key) must still take the TS
+    /// path, not become a 400.
+    #[tokio::test]
+    async fn mirakurun_unparsable_query_still_takes_the_ts_path() {
+        let state = test_web_state(AuthConfig {
+            enabled: false,
+            token: String::new(),
+        });
+        let app = build_app(state, true);
+        for path in ["services/1/stream", "programs/1/stream"] {
+            let ts = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/mirakurun/api/{path}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let odd = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!(
+                            "/mirakurun/api/{path}?format=tlv&format=ts&decode=1"
+                        ))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_ne!(odd.status(), StatusCode::BAD_REQUEST, "{path}");
+            assert_eq!(odd.status(), ts.status(), "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn mirakurun_tlv_keeps_pre_tuner_resolution_errors() {
+        let state = test_web_state(AuthConfig {
+            enabled: false,
+            token: String::new(),
+        });
+        let app = build_app(state, true);
+        let ts = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/mirakurun/api/services/1/stream")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let tlv = app
+            .oneshot(
+                Request::builder()
+                    .uri("/mirakurun/api/services/1/stream?format=tlv")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tlv.status(), ts.status());
+        let ts_body = axum::body::to_bytes(ts.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let tlv_body = axum::body::to_bytes(tlv.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(tlv_body, ts_body);
     }
 
     #[tokio::test]

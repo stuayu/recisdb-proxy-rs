@@ -9,6 +9,7 @@ fn main() {
     }
     // aribb24 wrapper is built on all platforms
     build_aribb24_wrapper(&target_os);
+    build_mmt_si_wrapper();
 
     emit_version();
 }
@@ -138,6 +139,26 @@ fn build_bondriver_wrapper() {
         .flag_if_supported("/utf-8") // 文字コード警告(C4819)の抑止に有効
         .flag_if_supported("/EHa") // SEH例外もcatch(...)で捕捉可能にする
         .compile("BonDriver_dynamic_cast_ffi");
+}
+
+/// MMT-SI の解析(同梱の libaribtlv と薄い C ラッパー)。
+fn build_mmt_si_wrapper() {
+    let vendor = std::path::Path::new("vendor/aribtlv");
+    println!("cargo:rerun-if-changed=src/mmt_si_wrap.cpp");
+    println!("cargo:rerun-if-changed={}", vendor.display());
+    let mut b = cc::Build::new();
+    b.cpp(true)
+        .std("c++20")
+        .warnings(false)
+        .include(vendor.join("include"))
+        .include(vendor.join("src"))
+        .flag_if_supported("/utf-8")
+        .flag_if_supported("/EHsc")
+        .file("src/mmt_si_wrap.cpp");
+    for entry in glob::glob("vendor/aribtlv/src/*.cpp").unwrap() {
+        b.file(entry.unwrap());
+    }
+    b.compile("mmt_si_wrap");
 }
 
 fn build_aribb24_wrapper(target_os: &str) {

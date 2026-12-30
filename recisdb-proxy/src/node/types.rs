@@ -56,6 +56,34 @@ pub struct LogicalMuxId {
     pub tsid: u16,
 }
 
+/// What a lease carries: the converted MPEG-TS every consumer understands
+/// (default), or the raw MMT/TLV a 4K reader receives before conversion.
+///
+/// Wire compatibility: the field is `#[serde(default)]` on both request and
+/// reply. An older supplier ignores it in the request and omits it in the
+/// reply, which reads back as `Ts`; the consumer then knows the peer cannot
+/// relay TLV and releases the lease instead of mislabelling TS as TLV.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StreamPayload {
+    #[default]
+    Ts,
+    Tlv,
+}
+
+impl StreamPayload {
+    pub fn is_ts(&self) -> bool {
+        *self == StreamPayload::Ts
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            StreamPayload::Ts => "ts",
+            StreamPayload::Tlv => "tlv",
+        }
+    }
+}
+
 /// Logical broadcast family advertised to clients and used for channel lists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

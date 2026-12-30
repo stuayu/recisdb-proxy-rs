@@ -695,7 +695,23 @@ impl SharedEncoder {
     ) -> std::io::Result<Arc<Self>> {
         let label = format!("{:?}", key.channel_key);
 
-        let (stdin, stdout, children) = match plan_spawn(&cfg, &key.sids)? {
+        let mut plan = plan_spawn(&cfg, &key.sids)?;
+        // 変換は GPU で行う (HLG の色変換もここで足す)。
+        if command_path_matches(&cfg.command_path, "ffmpeg") {
+            if let SpawnPlan::Single { enc_args } | SpawnPlan::TwoStage { enc_args, .. } = &mut plan {
+                let ffmpeg = cfg.command_path.clone();
+                let (mmt, hlg) = (tuner.is_mmt_tlv(), tuner.is_hlg_video());
+                let mut args = enc_args.clone();
+                *enc_args = tokio::task::spawn_blocking(move || {
+                    super::gpu_preview::apply(&ffmpeg, &mut args, mmt, hlg);
+                    args
+                })
+                .await
+                .map_err(std::io::Error::other)?;
+            }
+        }
+
+        let (stdin, stdout, children) = match plan {
             SpawnPlan::Single { enc_args } => spawn_single(&cfg.command_path, &enc_args, &label)?,
             SpawnPlan::TwoStage { pre_args, enc_args } => spawn_two_stage(
                 cfg.preprocessor()

@@ -66,7 +66,7 @@ DLL差し替えモードの「更新元のDLL」は、未指定なら次の順�
 - Mirakurun互換APIは既定でOFFです。EPGStation等から使う場合だけONにします。認証なしAPIのため、信頼できるネットワークでのみ有効にします。地元設定の例には「大阪」を使います。
 - 分散ノード名はOSのホスト名が初期値です。空欄なら自動生成名を使います。
 - ブラウザプレビューはffmpeg + tsreadexを検出または自動取得します。TVTest向けtsreplaceは別チェックです。Linux/macOSはPATH上の実行ファイルを検出します。Windowsで未導入の場合は既存配置またはPATHを案内します。
-- Windowsでは「BS4Kチューナーを使う」を有効にすると、dantto4kのBonDriverラッパーを取得し、選択した基底BonDriverと同じフォルダへ配置してBS4K用として登録します。基底DLLは通常登録から除外され、`stream_format=ts` / `disable_b25=true`になります。4Kはチャンネル一覧の末尾へ追加されるため、完了後にTVTestの`.ch2`を再生成してください。
+- Windowsでは「BS4Kチューナーを使う」を有効にすると、選択したBonDriverをそのままBS4K用として登録します (外部の変換プログラムは不要です)。基底DLLは通常登録から除外され、`stream_format=mmttlv` / `disable_b25=true`になります。4Kはチャンネル一覧の末尾へ追加されるため、完了後にTVTestの`.ch2`を再生成してください。
 - Windows x64のtsreplace未導入時は、`tsreplace_<version>_x64.7z`を自動取得してインストール先の`thirdparty\\tsreplace`へ展開します。取得処理やDB登録中も画面は操作可能で、直近ログを表示します。
 
 設定ファイルを既に持つ場合、詳細設定は既存のTOMLへ反映されます。ただし録画・視聴用の `listen` とデータベースパスは既存値を優先します。

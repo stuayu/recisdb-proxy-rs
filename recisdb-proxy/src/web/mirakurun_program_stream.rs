@@ -36,6 +36,7 @@ use crate::ts_analyzer::{
     table_id, EitTable, PsiSection, SectionCollector, TsPacket, TS_PACKET_SIZE,
 };
 use crate::web::stream::{BodyReceiver, StreamCleanup, TsAligner};
+use crate::web::tlv_align::TlvAligner;
 
 /// How long past `programs.start_at + duration_secs` this gate keeps waiting
 /// for the target event to become present before giving up. Programs
@@ -375,10 +376,9 @@ pub(crate) fn gated_program_stream(
                     continue;
                 }
                 Err(broadcast::error::RecvError::Lagged(n)) => {
-                    warn!(
-                        "[mirakurun program stream] RECORD receiver lagged by {} chunks; terminating rather than silently corrupting the recording",
-                        n
-                    );
+                    state
+                        ._cleanup
+                        .record_lagged(n as u64, true, "program RECORD receiver");
                     state.aligner.on_gap();
                     state._cleanup.set_disconnect_reason("record_broadcast_lag");
                     state.fatal = true;
@@ -397,6 +397,171 @@ pub(crate) fn gated_program_stream(
                 Err(broadcast::error::RecvError::Closed) => {
                     warn!(
                         "[mirakurun program stream] RECORD source closed before sid={} event_id={} ended; failing the response",
+                        state.gate.target_sid, state.gate.target_event_id
+                    );
+                    state._cleanup.set_disconnect_reason("record_source_closed");
+                    state.fatal = true;
+                    let error = std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "record stream source closed",
+                    );
+                    return Some((Err(error), state));
+                }
+            }
+        }
+    })
+}
+
+// ============================================================================
+// gated_tlv_program_stream (format=tlv)
+// ============================================================================
+
+struct GatedTlvStreamState {
+    /// Raw MMT/TLV for the body. Declared before `_cleanup` so the tracked
+    /// subscription is released before the cleanup guard checks for
+    /// subscribers (same drop-order rule as `GatedStreamState`).
+    rx: BodyReceiver,
+    /// Converted TS of the same reception, read only for EIT[p/f]. Untracked
+    /// locally (the TLV subscription is the claim); a companion lease when
+    /// the source is a peer.
+    gate_rx: broadcast::Receiver<Bytes>,
+    shutdown_rx: Option<mpsc::Receiver<()>>,
+    _cleanup: StreamCleanup,
+    collector: EitPfCollector,
+    gate: ProgramGate,
+    deadline: DateTime<Utc>,
+    fatal: bool,
+    /// Fed only once the gate is open, so the first byte out is the first
+    /// whole TLV packet after the target event became present.
+    aligner: TlvAligner,
+}
+
+/// Body stream for `GET /programs/:id/stream?format=tlv`.
+///
+/// The gate is the same [`ProgramGate`] the TS endpoint uses, fed from the
+/// converted TS of the same reception (`gate_rx`): every SI path in this
+/// project reads TS (CLAUDE.md「変換を broadcast の後でやらない」), so the
+/// EIT[p/f] decision is identical to the TS endpoint's. The body is the raw
+/// TLV (`rx`), not filtered to one service — same as
+/// `GET /services/:id/stream?format=tlv`.
+///
+/// Timing: the converter emits TS slightly after the TLV it came from, so
+/// the gate opens and closes a little late relative to the TLV. The
+/// recording therefore starts at or after "present" (what EPGStation needs)
+/// and may carry a short tail of the next programme.
+///
+/// RECORD rules once the gate is open: a lagged or closed TLV receiver fails
+/// the body. While still waiting nothing has been sent, so a TLV lag is
+/// harmless and ignored. A lagged TS receiver only delays the gate (EIT[p/f]
+/// repeats every few seconds); a closed one means the end of the programme
+/// can no longer be seen, which fails the body.
+pub(crate) fn gated_tlv_program_stream(
+    rx: BodyReceiver,
+    gate_rx: broadcast::Receiver<Bytes>,
+    mut cleanup: StreamCleanup,
+    target_sid: u16,
+    target_event_id: u16,
+    deadline: DateTime<Utc>,
+) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static {
+    let shutdown_rx = cleanup.take_shutdown();
+    let state = GatedTlvStreamState {
+        rx,
+        gate_rx,
+        shutdown_rx,
+        _cleanup: cleanup,
+        collector: EitPfCollector::new(),
+        gate: ProgramGate::new(target_sid, target_event_id),
+        deadline,
+        fatal: false,
+        aligner: TlvAligner::new(),
+    };
+
+    stream::unfold(state, |mut state| async move {
+        loop {
+            if state.fatal || state.gate.is_ended() {
+                return None;
+            }
+
+            enum Event {
+                Gate(Result<Bytes, broadcast::error::RecvError>),
+                Body(Result<Bytes, broadcast::error::RecvError>),
+            }
+
+            let event = tokio::select! {
+                _ = async {
+                    match state.shutdown_rx.as_mut() {
+                        Some(rx) => { rx.recv().await; }
+                        None => std::future::pending::<()>().await,
+                    }
+                }, if state.shutdown_rx.is_some() => {
+                    debug!("[mirakurun program stream] disconnect requested from the dashboard");
+                    return None;
+                }
+                _ = tokio::time::sleep_until(deadline_to_instant(state.deadline)), if !state.gate.is_streaming() => {
+                    debug!(
+                        "[mirakurun program stream] gave up waiting for sid={} event_id={} to become present \
+                         (deadline elapsed, tlv)",
+                        state.gate.target_sid, state.gate.target_event_id
+                    );
+                    return None;
+                }
+                received = state.gate_rx.recv() => Event::Gate(received),
+                received = state.rx.recv() => Event::Body(received),
+            };
+
+            match event {
+                Event::Gate(Ok(ts)) => {
+                    state.collector.process_ts_chunk(&ts, &mut state.gate);
+                }
+                Event::Gate(Err(broadcast::error::RecvError::Lagged(n))) => {
+                    state
+                        ._cleanup
+                        .record_lagged(n as u64, false, "TLV gate TS receiver");
+                }
+                Event::Gate(Err(broadcast::error::RecvError::Closed)) => {
+                    warn!(
+                        "[mirakurun program stream] TS source for the TLV gate closed before sid={} event_id={} ended; failing the response",
+                        state.gate.target_sid, state.gate.target_event_id
+                    );
+                    state._cleanup.set_disconnect_reason("record_source_closed");
+                    state.fatal = true;
+                    let error = std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "record stream gate source closed",
+                    );
+                    return Some((Err(error), state));
+                }
+                Event::Body(Ok(data)) => {
+                    if !state.gate.is_streaming() {
+                        continue;
+                    }
+                    let aligned = state.aligner.push_bytes(data);
+                    if aligned.is_empty() {
+                        continue;
+                    }
+                    state._cleanup.record_sent(aligned.len());
+                    return Some((Ok(aligned), state));
+                }
+                Event::Body(Err(broadcast::error::RecvError::Lagged(n))) => {
+                    if !state.gate.is_streaming() {
+                        state._cleanup.record_lagged(
+                            n as u64,
+                            false,
+                            "TLV receiver (gate waiting)",
+                        );
+                        continue;
+                    }
+                    state
+                        ._cleanup
+                        .record_lagged(n as u64, true, "RECORD TLV receiver");
+                    state._cleanup.set_disconnect_reason("record_broadcast_lag");
+                    state.fatal = true;
+                    let error = std::io::Error::other(format!("tlv stream lagged by {n} chunks"));
+                    return Some((Err(error), state));
+                }
+                Event::Body(Err(broadcast::error::RecvError::Closed)) => {
+                    warn!(
+                        "[mirakurun program stream] RECORD TLV source closed before sid={} event_id={} ended; failing the response",
                         state.gate.target_sid, state.gate.target_event_id
                     );
                     state._cleanup.set_disconnect_reason("record_source_closed");
@@ -448,6 +613,199 @@ mod tests {
             stream.next().await.is_none(),
             "the stream must end after the fatal error"
         );
+    }
+
+    fn crc32_mpeg2(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &byte in data {
+            crc ^= (byte as u32) << 24;
+            for _ in 0..8 {
+                crc = if crc & 0x8000_0000 != 0 {
+                    (crc << 1) ^ 0x04C1_1DB7
+                } else {
+                    crc << 1
+                };
+            }
+        }
+        crc
+    }
+
+    /// One TS packet carrying an EIT[p/f] actual section (0x4E) whose first
+    /// event is `event_id` on `sid`.
+    fn eit_pf_packet(sid: u16, section_number: u8, event_id: u16, cc: u8) -> bytes::Bytes {
+        let mut body = Vec::new();
+        body.extend_from_slice(&0x0001u16.to_be_bytes()); // transport_stream_id
+        body.extend_from_slice(&0x0004u16.to_be_bytes()); // original_network_id
+        body.extend_from_slice(&[section_number, 0x4E]); // segment_last_section_number, last_table_id
+        body.extend_from_slice(&event_id.to_be_bytes());
+        body.extend_from_slice(&[0xE0, 0x00, 0x00, 0x00, 0x00]); // start_time (MJD+BCD)
+        body.extend_from_slice(&[0x00, 0x30, 0x00]); // duration 30 min
+        body.extend_from_slice(&[0x80, 0x00]); // running_status=4, no descriptors
+        let section_length = 5 + body.len() + 4;
+        let mut section = vec![
+            table_id::EIT_PF_ACTUAL,
+            0xF0 | ((section_length >> 8) as u8 & 0x0F),
+            section_length as u8,
+        ];
+        section.extend_from_slice(&sid.to_be_bytes());
+        section.extend_from_slice(&[0xC1, section_number, 0x01]);
+        section.extend_from_slice(&body);
+        let crc = crc32_mpeg2(&section);
+        section.extend_from_slice(&crc.to_be_bytes());
+
+        let mut packet = vec![0xFF; TS_PACKET_SIZE];
+        packet[0] = 0x47;
+        packet[1] = 0x40; // PUSI, PID 0x0012
+        packet[2] = crate::ts_analyzer::pid::EIT as u8;
+        packet[3] = 0x10 | (cc & 0x0F);
+        packet[4] = 0x00;
+        packet[5..5 + section.len()].copy_from_slice(&section);
+        bytes::Bytes::from(packet)
+    }
+
+    fn tlv_packet(payload: &[u8]) -> Vec<u8> {
+        let mut packet = vec![0x7F, 0x02];
+        packet.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        packet.extend_from_slice(payload);
+        packet
+    }
+
+    fn test_cleanup() -> StreamCleanup {
+        StreamCleanup::tuner_only(
+            crate::tuner::SharedTuner::new(crate::tuner::ChannelKey::simple("/dev/test", 1), 2),
+            std::sync::Arc::new(crate::tuner::TunerPool::new(4)),
+        )
+    }
+
+    #[test]
+    fn the_test_eit_packet_reaches_the_gate() {
+        let mut collector = EitPfCollector::new();
+        let mut gate = ProgramGate::new(100, 5);
+        collector.process_ts_chunk(&eit_pf_packet(100, 0, 5, 0), &mut gate);
+        assert!(gate.is_streaming());
+    }
+
+    /// `format=tlv`: the body withholds TLV until the TS EIT says the target
+    /// event is present, starts on a TLV packet boundary, and ends when a
+    /// different event becomes present.
+    #[tokio::test]
+    async fn tlv_program_stream_is_gated_by_the_ts_eit() {
+        use futures::StreamExt;
+        use tokio::sync::broadcast;
+
+        let (body_tx, body_rx) = broadcast::channel::<bytes::Bytes>(16);
+        let (gate_tx, gate_rx) = broadcast::channel::<bytes::Bytes>(16);
+        let deadline = Utc::now() + chrono::Duration::hours(1);
+        let stream = gated_tlv_program_stream(
+            BodyReceiver::Remote(body_rx),
+            gate_rx,
+            test_cleanup(),
+            100,
+            5,
+            deadline,
+        );
+        futures::pin_mut!(stream);
+        let quiet = Duration::from_millis(50);
+
+        // Before the target is present: TLV is withheld.
+        let _ = gate_tx.send(eit_pf_packet(100, 0, 4, 0));
+        let _ = body_tx.send(bytes::Bytes::from(tlv_packet(&[0xAA; 8])));
+        assert!(tokio::time::timeout(quiet, stream.next()).await.is_err());
+
+        // Target becomes present.
+        let _ = gate_tx.send(eit_pf_packet(100, 0, 5, 1));
+        assert!(tokio::time::timeout(quiet, stream.next()).await.is_err());
+
+        // The first chunk after opening starts mid-packet; output starts at
+        // the next packet boundary.
+        let p1 = tlv_packet(&[1; 6]);
+        let p2 = tlv_packet(&[2; 6]);
+        let p3 = tlv_packet(&[3; 2]);
+        let mut chunk = vec![0x33, 0x44];
+        chunk.extend_from_slice(&p1);
+        chunk.extend_from_slice(&p2);
+        chunk.extend_from_slice(&p3);
+        let _ = body_tx.send(bytes::Bytes::from(chunk));
+        let out = tokio::time::timeout(Duration::from_secs(1), stream.next())
+            .await
+            .expect("the open gate must forward TLV")
+            .unwrap()
+            .unwrap();
+        let mut expected = p1.clone();
+        expected.extend_from_slice(&p2);
+        expected.extend_from_slice(&p3);
+        assert_eq!(out.as_ref(), expected.as_slice());
+
+        // A different event becomes present: the stream ends cleanly.
+        let _ = gate_tx.send(eit_pf_packet(100, 0, 6, 2));
+        let end = tokio::time::timeout(Duration::from_secs(1), stream.next())
+            .await
+            .expect("the gate must end the stream");
+        assert!(end.is_none());
+    }
+
+    #[tokio::test]
+    async fn tlv_program_stream_fails_when_the_gate_source_closes() {
+        use futures::StreamExt;
+        use tokio::sync::broadcast;
+
+        let (_body_tx, body_rx) = broadcast::channel::<bytes::Bytes>(4);
+        let (gate_tx, gate_rx) = broadcast::channel::<bytes::Bytes>(4);
+        let deadline = Utc::now() + chrono::Duration::hours(1);
+        let stream = gated_tlv_program_stream(
+            BodyReceiver::Remote(body_rx),
+            gate_rx,
+            test_cleanup(),
+            100,
+            5,
+            deadline,
+        );
+        futures::pin_mut!(stream);
+        drop(gate_tx);
+        let err = stream.next().await.unwrap().unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn tlv_program_stream_lag_is_fatal_only_after_the_gate_opens() {
+        use futures::StreamExt;
+        use tokio::sync::broadcast;
+
+        let (body_tx, body_rx) = broadcast::channel::<bytes::Bytes>(2);
+        let (gate_tx, gate_rx) = broadcast::channel::<bytes::Bytes>(4);
+        let deadline = Utc::now() + chrono::Duration::hours(1);
+        let stream = gated_tlv_program_stream(
+            BodyReceiver::Remote(body_rx),
+            gate_rx,
+            test_cleanup(),
+            100,
+            5,
+            deadline,
+        );
+        futures::pin_mut!(stream);
+        let quiet = Duration::from_millis(50);
+
+        // Lag while waiting: ignored.
+        for _ in 0..5 {
+            let _ = body_tx.send(bytes::Bytes::from(tlv_packet(&[0])));
+        }
+        assert!(tokio::time::timeout(quiet, stream.next()).await.is_err());
+
+        let _ = gate_tx.send(eit_pf_packet(100, 0, 5, 0));
+        assert!(tokio::time::timeout(quiet, stream.next()).await.is_err());
+
+        // Lag while streaming: RECORD fails.
+        for _ in 0..5 {
+            let _ = body_tx.send(bytes::Bytes::from(tlv_packet(&[1])));
+        }
+        let err = tokio::time::timeout(Duration::from_secs(1), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(err.to_string().contains("lagged"), "{err}");
+        assert!(stream.next().await.is_none());
     }
 
     // ------------------------------------------------------------------

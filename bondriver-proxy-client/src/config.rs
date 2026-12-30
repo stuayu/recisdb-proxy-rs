@@ -312,6 +312,11 @@ fn load_from_ini(path: &PathBuf) -> Option<ConnectionConfig> {
         .map(|s| parse_stream_class(s))
         .unwrap_or(StreamClass::View);
 
+    let raw_tlv = section
+        .get("RawTlv")
+        .map(|s| parse_bool(s))
+        .unwrap_or(false);
+
     debug!(
         "Configuration loaded: server={}, tuner={}",
         server_addr, tuner_path
@@ -330,7 +335,16 @@ fn load_from_ini(path: &PathBuf) -> Option<ConnectionConfig> {
         tls_ca_cert,
         single_service,
         stream_class,
+        raw_tlv,
     })
+}
+
+/// `1` / `true` / `yes` / `on` (case-insensitive) are true; anything else false.
+fn parse_bool(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
 }
 
 /// Load configuration from environment variables.
@@ -391,6 +405,9 @@ fn load_from_env() -> ConnectionConfig {
             .ok()
             .map(|s| parse_stream_class(&s))
             .unwrap_or(StreamClass::View),
+        raw_tlv: std::env::var("BONDRIVER_PROXY_RAW_TLV")
+            .map(|s| parse_bool(&s))
+            .unwrap_or(false),
     }
 }
 
@@ -421,5 +438,16 @@ Key = Value
         let server = sections.get("Server").unwrap();
         assert_eq!(server.get("Address").unwrap(), "192.168.1.1:12345");
         assert_eq!(server.get("Tuner").unwrap(), "/dev/pt3video0");
+    }
+
+    #[test]
+    fn raw_tlv_is_opt_in() {
+        assert!(!ConnectionConfig::default().raw_tlv);
+        for on in ["1", "true", "Yes", " on "] {
+            assert!(parse_bool(on), "{on}");
+        }
+        for off in ["0", "false", "", "2"] {
+            assert!(!parse_bool(off), "{off}");
+        }
     }
 }

@@ -36,7 +36,7 @@ use super::path::{score_path, PathHealth, PathPolicy, TransportPath};
 use super::route::{rank_remote_routes, RemoteRouteCandidate};
 use super::store::NodeStore;
 use super::transport::{LeaseStreamError, NodeTransportClient, OpenLeaseReply, OpenLeaseRequest};
-use super::types::{EndpointKind, LogicalMuxId, NodeEndpoint, RequestContext};
+use super::types::{EndpointKind, LogicalMuxId, NodeEndpoint, RequestContext, StreamPayload};
 
 /// Capacity of the local republish channel. Matches the local tuner fanout
 /// (`STREAMING_DESIGN.md`) so a slow consumer behaves identically whether the
@@ -63,12 +63,22 @@ pub enum ConsumeError {
     RecordGap,
     #[error("the peer released the lease")]
     LeaseGone,
+    /// The peer cannot relay the requested payload (TLV): it answered 406, or
+    /// it is an older node that ignored the request and opened a TS lease.
+    #[error("requested stream format unavailable: {0}")]
+    FormatUnavailable(String),
 }
 
 /// A live remote mux, republished locally.
 pub struct RemoteMuxStream {
     lease: OpenLeaseReply,
     base_url: String,
+    /// Kept so [`Self::open_companion`] can open a second lease on the same
+    /// peer (the TLV program stream needs that peer's TS for its EIT gate).
+    /// `None` only in unit tests that build the struct by hand.
+    client: Option<Arc<NodeTransportClient>>,
+    /// The lease request as sent (context before the peer charged its hop).
+    request: Option<OpenLeaseRequest>,
     sender: Arc<StdMutex<Option<broadcast::Sender<Bytes>>>>,
     /// Highest source sequence handed downstream, used for resume.
     last_sequence: Arc<AtomicU64>,
@@ -130,16 +140,54 @@ impl RemoteMuxStream {
         sid: Option<u16>,
         spent_ms: u64,
     ) -> Result<Self, ConsumeError> {
+        Self::open_with_payload(
+            client,
+            base_url,
+            context,
+            mux,
+            sid,
+            spent_ms,
+            StreamPayload::Ts,
+        )
+        .await
+    }
+
+    /// [`Self::open`] for an explicit payload. A TLV request that the peer
+    /// answers with a TS lease (an older node) is released at once and
+    /// reported as [`ConsumeError::FormatUnavailable`]; TS bytes are never
+    /// handed out as TLV.
+    pub async fn open_with_payload(
+        client: Arc<NodeTransportClient>,
+        base_url: String,
+        context: RequestContext,
+        mux: LogicalMuxId,
+        sid: Option<u16>,
+        spent_ms: u64,
+        payload: StreamPayload,
+    ) -> Result<Self, ConsumeError> {
         let request = OpenLeaseRequest {
             context,
             mux,
             sid,
             spent_ms,
+            payload,
         };
-        let lease = client
-            .open_lease(&base_url, &request)
-            .await
-            .map_err(|e| ConsumeError::Refused(e.to_string()))?;
+        let lease = client.open_lease(&base_url, &request).await.map_err(|e| {
+            if e.status() == Some(reqwest::StatusCode::NOT_ACCEPTABLE) {
+                ConsumeError::FormatUnavailable(e.to_string())
+            } else {
+                ConsumeError::Refused(e.to_string())
+            }
+        })?;
+        if lease.payload != payload {
+            let _ = client.release_lease(&base_url, &lease.lease_id).await;
+            return Err(ConsumeError::FormatUnavailable(format!(
+                "peer {} opened a {} lease for a {} request (older node?)",
+                base_url,
+                lease.payload.as_str(),
+                payload.as_str()
+            )));
+        }
 
         let (tx, _) = broadcast::channel(REPUBLISH_CAPACITY);
         let last_sequence = Arc::new(AtomicU64::new(0));
@@ -150,6 +198,8 @@ impl RemoteMuxStream {
         let stream = Self {
             lease: lease.clone(),
             base_url: base_url.clone(),
+            client: Some(Arc::clone(&client)),
+            request: Some(request),
             sender: Arc::clone(&sender),
             last_sequence: Arc::clone(&last_sequence),
             last_data_at_ms: Arc::clone(&last_data_at_ms),
@@ -192,6 +242,34 @@ impl RemoteMuxStream {
         class: StreamClass,
         claim: EffectiveClaim,
         budget_ms: u64,
+    ) -> Result<Self, ConsumeError> {
+        Self::open_best_with_payload(
+            database,
+            local,
+            mux,
+            sid,
+            class,
+            claim,
+            budget_ms,
+            StreamPayload::Ts,
+        )
+        .await
+    }
+
+    /// [`Self::open_best`] for an explicit payload. Peers that cannot relay
+    /// it are skipped like any other refusal; if no peer succeeded and at
+    /// least one refused because of the format, the result is
+    /// [`ConsumeError::FormatUnavailable`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn open_best_with_payload(
+        database: &DatabaseHandle,
+        local: &NodeIdentity,
+        mux: LogicalMuxId,
+        sid: Option<u16>,
+        class: StreamClass,
+        claim: EffectiveClaim,
+        budget_ms: u64,
+        payload: StreamPayload,
     ) -> Result<Self, ConsumeError> {
         let started = std::time::Instant::now();
 
@@ -254,6 +332,10 @@ impl RemoteMuxStream {
         }
 
         let mut last_error = None;
+        // A peer that could take the mux but not the payload. Reported in
+        // preference to the last error so the HTTP layer can answer 406 (and
+        // EPGStation retry as TS) instead of a misleading "busy".
+        let mut format_error: Option<String> = None;
         for (node_id, endpoints, health) in peers {
             let credential = {
                 let db = database.lock().await;
@@ -302,13 +384,14 @@ impl RemoteMuxStream {
                 let attempt_budget = Duration::from_millis(budget_ms.saturating_sub(spent_ms));
                 let open = tokio::time::timeout(
                     attempt_budget,
-                    Self::open(
+                    Self::open_with_payload(
                         Arc::clone(&client),
                         endpoint.address.clone(),
                         context,
                         mux,
                         sid,
                         spent_ms,
+                        payload,
                     ),
                 )
                 .await;
@@ -339,10 +422,22 @@ impl RemoteMuxStream {
                             endpoint.address,
                             e
                         );
+                        let format_refusal = matches!(e, ConsumeError::FormatUnavailable(_));
+                        if format_refusal {
+                            format_error.get_or_insert_with(|| e.to_string());
+                        }
                         last_error = Some(e);
+                        if format_refusal {
+                            // The peer itself cannot relay this payload; other
+                            // endpoints of the same peer would answer the same.
+                            break;
+                        }
                     }
                 }
             }
+        }
+        if let Some(reason) = format_error {
+            return Err(ConsumeError::FormatUnavailable(reason));
         }
         Err(last_error.unwrap_or(ConsumeError::NoPath))
     }
@@ -361,6 +456,34 @@ impl RemoteMuxStream {
 
     pub fn lease(&self) -> &OpenLeaseReply {
         &self.lease
+    }
+
+    /// What this lease carries (TS or raw MMT/TLV).
+    pub fn payload(&self) -> StreamPayload {
+        self.lease.payload
+    }
+
+    /// Open a second lease for the same mux on the same peer and endpoint,
+    /// with another payload. Used by the TLV program stream, which needs the
+    /// peer's TS for its EIT gate alongside the TLV body. The peer's ordinary
+    /// arbitration decides the tuner; normally it joins the reader that
+    /// already serves this lease.
+    pub async fn open_companion(&self, payload: StreamPayload) -> Result<Self, ConsumeError> {
+        let (Some(client), Some(request)) = (self.client.as_ref(), self.request.as_ref()) else {
+            return Err(ConsumeError::NoPath);
+        };
+        let mut context = request.context.clone();
+        context.request_id = format!("{}-{}", context.request_id, payload.as_str());
+        Self::open_with_payload(
+            Arc::clone(client),
+            self.base_url.clone(),
+            context,
+            request.mux,
+            request.sid,
+            request.spent_ms,
+            payload,
+        )
+        .await
     }
 
     pub fn base_url(&self) -> &str {
@@ -810,8 +933,11 @@ mod tests {
                     hop_count: 0,
                     max_hops: 3,
                 },
+                payload: StreamPayload::Ts,
             },
             base_url: "http://127.0.0.1".into(),
+            client: None,
+            request: None,
             sender: Arc::new(StdMutex::new(Some(tx))),
             last_sequence: Arc::new(AtomicU64::new(0)),
             last_data_at_ms: Arc::new(AtomicU64::new(0)),
@@ -866,8 +992,11 @@ mod tests {
             },
             sid: Some(1024),
             spent_ms: 120,
+            payload: StreamPayload::Ts,
         };
         let json = serde_json::to_value(&request).unwrap();
+        // A TS request stays byte-identical to what older nodes send.
+        assert!(json.get("payload").is_none());
         assert_eq!(json["context"]["claim"]["priority"], 2);
         assert_eq!(json["context"]["claim"]["exclusive"], false);
         assert_eq!(json["context"]["stream_class"], "Record");
@@ -878,6 +1007,42 @@ mod tests {
         assert_eq!(decoded.context.claim.priority, ctx.claim.priority);
         assert_eq!(decoded.context.claim.exclusive, ctx.claim.exclusive);
         assert_eq!(decoded.context.remaining_ms, ctx.remaining_ms);
+    }
+
+    /// Mixed-version fabric: a TLV request names its payload, and a reply
+    /// from an older supplier (no `payload` field) reads back as TS, which
+    /// is what lets the consumer refuse to label TS as TLV.
+    #[test]
+    fn tlv_payload_is_explicit_and_older_replies_read_as_ts() {
+        let request = OpenLeaseRequest {
+            context: context(StreamClass::Record),
+            mux: LogicalMuxId { nid: 0xB, tsid: 1 },
+            sid: Some(101),
+            spent_ms: 0,
+            payload: StreamPayload::Tlv,
+        };
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(json["payload"], "tlv");
+        let decoded: OpenLeaseRequest = serde_json::from_value(json).unwrap();
+        assert_eq!(decoded.payload, StreamPayload::Tlv);
+
+        // What an older node's request looks like: no payload field.
+        let mut legacy = serde_json::to_value(&request).unwrap();
+        legacy.as_object_mut().unwrap().remove("payload");
+        let decoded: OpenLeaseRequest = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded.payload, StreamPayload::Ts);
+
+        let legacy_reply = serde_json::json!({
+            "lease_id": "lease",
+            "generation": 1,
+            "owner_node": "site-b",
+            "route_id": "route",
+            "stream_class": "Record",
+            "ttl_ms": 8000,
+            "context": serde_json::to_value(context(StreamClass::Record)).unwrap(),
+        });
+        let reply: OpenLeaseReply = serde_json::from_value(legacy_reply).unwrap();
+        assert_eq!(reply.payload, StreamPayload::Ts);
     }
 
     /// Reconnects must not restart the budget: the deadline is end-to-end.

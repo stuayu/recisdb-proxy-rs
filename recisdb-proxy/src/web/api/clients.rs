@@ -105,6 +105,7 @@ pub async fn get_clients(State(web_state): State<Arc<WebState>>) -> impl IntoRes
                 "locked": s.locked,
                 "lock_override": s.override_exclusive == Some(false),
                 "stream_class": s.stream_class,
+                "stream_format": s.stream_format,
                 "prefilling": s.prefilling
             })
         })

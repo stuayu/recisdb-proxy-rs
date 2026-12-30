@@ -190,7 +190,18 @@ preprocessor_path = "C:\\DTV\\KonomiTV\\server\\thirdparty\\tsreadex\\tsreadex.e
 # require_client_cert = false
 
 # =====================================================
-# BS4K (MMT/TLV) 変換設定
+# 4K/8K (MMT/TLV)
+# =====================================================
+# 4K/8K のチューナーは MMT/TLV を出力します。番組情報の解析と TS への詰め直しは
+# サーバー自身が行うので、追加のプログラムは要りません。対象の BonDriver は
+# ストリーム形式 MMT/TLV で登録します。
+#
+# 3 搬送波を合成する受信 (tsmfbond:) で TLV がスクランブルされたままの場合だけ、
+# 復号プログラム (stdin → stdout) を指定します。
+# [mmttlv]
+# bond_descrambler_command = "C:\\DTV\\b61pipe\\b61pipe.exe"
+# bond_descrambler_args = []
+
 # =====================================================
 # 4Kチューナーは MPEG-2 TS ではなく MMT/TLV を出力します。本体が生の
 # MMT/TLV を読み出し、この設定の変換器 (dantto4k) にパイプで渡して TS へ
@@ -230,8 +241,21 @@ preprocessor_path = "C:\\DTV\\KonomiTV\\server\\thirdparty\\tsreadex\\tsreadex.e
 # TS が出力されます
 # frontend_descrambled = false
 #
+# 上流で復号済みの TLV を受ける場合 (BonDriverProxyEx の B61=1、B25=0) に true にします。
+# CAS 引数と --frontend-descrambled を変換器に渡さなくなります。
+# この設定が true のとき boncaslink_server / cas_proxy_server / smart_card_reader_name は使われません。
+# upstream_descrambled = false
+#
 # その他の引数をそのまま渡します
 # extra_args = ["--disableADTSConversion"]
+#
+# BS8K を BonDriver で合成するドライバ (tsmfbond:) の復号器。
+# 標準入力のスクランブルされた TLV を復号して標準出力へ書くプログラムを指定します
+# (例: B61Decoder.dll を使う b61pipe.exe)。指定すると、合成した TLV を復号してから
+# 生 TLV のクライアントと変換器に渡します。指定しないときは変換器が上の CAS 設定で
+# 復号し、生 TLV (format=tlv / RawTlv=1) は渡しません。詳細は docs/FOURK_SETUP.md。
+# bond_descrambler_command = "C:\\DTV\\b61pipe\\b61pipe.exe"
+# bond_descrambler_args = []
 
 # B25 (地デジ/BS/CS) のカードリーダー共有。
 # BonCasLink の仮想リーダーがリーダー一覧の先頭に追加されます。

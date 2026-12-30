@@ -16,8 +16,16 @@ pub fn decode_arib_b24(bytes: &[u8]) -> String {
     if bytes.is_empty() {
         return String::new();
     }
+    // `mmt_si` が MMT-SI (文字列は UTF-8) から組み立てたセクションの目印。
+    // 0x15 は ARIB STD-B24 では使わない。
+    if let Some((&UTF8_MARKER, rest)) = bytes.split_first() {
+        return String::from_utf8_lossy(rest).into_owned();
+    }
     decode_arib_lines(bytes)
 }
+
+/// 先頭にこのバイトがある文字列は UTF-8。
+pub(crate) const UTF8_MARKER: u8 = 0x15;
 
 fn decode_arib_lines(bytes: &[u8]) -> String {
     let capacity = bytes.len().saturating_mul(8).saturating_add(32);

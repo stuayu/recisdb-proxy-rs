@@ -25,7 +25,7 @@ use recisdb_proxy::config_file::{self, TomlValue};
 use recisdb_proxy::database::Database;
 use recisdb_proxy::database::StreamFormat;
 use recisdb_proxy::encoder_probe::{self, TsreplaceQuality};
-use recisdb_proxy::fourk_setup::{self, AcasSelection};
+use recisdb_proxy::fourk_setup;
 use recisdb_proxy::px4_installer;
 use recisdb_proxy::setup_helpers::{
     self, bulk_update_bondriver_dlls, generate_config, register_manual_tuner,
@@ -40,7 +40,6 @@ enum InstallEvent {
 
 enum SetupEvent {
     Progress(String),
-    SmartCardReaders(Vec<String>),
     Done(Result<SetupResult, String>),
 }
 
@@ -65,7 +64,6 @@ struct SetupJob {
     tsreplace_quality: TsreplaceQuality,
     setup_4k: bool,
     fourk_paths: Vec<PathBuf>,
-    fourk_acas: AcasSelection,
     listen_addr: String,
     web_listen_addr: String,
     lan_access: bool,
@@ -566,14 +564,11 @@ struct SetupApp {
     /// TVTest向けtsreplaceを検出・準備する。
     setup_tsreplace: bool,
     tsreplace_quality: TsreplaceQuality,
-    /// Windows BS4Kラッパーを構成する。
+    /// 4K/8Kとして扱うBonDriverを選択する。
     setup_4k: bool,
-    /// BS4Kラッパー化する基底BonDriverの候補と選択状態。
+    /// 4K/8Kとして登録するBonDriverの候補と選択状態。
     fourk_paths: Vec<String>,
     fourk_selected: Vec<bool>,
-    fourk_acas: AcasSelection,
-    fourk_reader_candidates: Vec<String>,
-    fourk_probe_rx: Option<mpsc::Receiver<Result<Vec<String>, String>>>,
     /// Windowsでプログラム単位の受信許可ルールを追加する。
     firewall_allow: bool,
     /// Mirakurun互換APIを有効にする。
@@ -637,9 +632,6 @@ impl SetupApp {
             setup_4k: false,
             fourk_paths: Vec::new(),
             fourk_selected: Vec::new(),
-            fourk_acas: AcasSelection::Automatic,
-            fourk_reader_candidates: Vec::new(),
-            fourk_probe_rx: None,
             firewall_allow: true,
             mirakurun_enabled: false,
             home_region: String::new(),
@@ -761,7 +753,6 @@ impl SetupApp {
                 .zip(self.fourk_selected.iter())
                 .filter_map(|(path, selected)| selected.then(|| PathBuf::from(path)))
                 .collect(),
-            fourk_acas: self.fourk_acas.clone(),
             listen_addr: self.listen_addr.clone(),
             web_listen_addr: self.web_listen_addr.clone(),
             lan_access: self.lan_access,
@@ -991,9 +982,6 @@ impl SetupApp {
         loop {
             match rx.try_recv() {
                 Ok(SetupEvent::Progress(message)) => self.log_lines.push(message),
-                Ok(SetupEvent::SmartCardReaders(readers)) => {
-                    self.fourk_reader_candidates = readers;
-                }
                 Ok(SetupEvent::Done(result)) => {
                     self.setup_rx = None;
                     match result {
@@ -1019,52 +1007,6 @@ impl SetupApp {
         }
     }
 
-    fn start_fourk_probe(&mut self) {
-        if self.fourk_probe_rx.is_some() {
-            return;
-        }
-        let install_dir = self.install_dir();
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let result = {
-                let mut ignored_progress = |_message: &str| {};
-                fourk_setup::ensure_dantto_package_for_setup(&install_dir, &mut ignored_progress)
-                    .and_then(|_| {
-                        let exe =
-                            fourk_setup::find_dantto_executable(&install_dir).ok_or_else(|| {
-                                "展開後にdantto4k.exeが見つかりませんでした".to_owned()
-                            })?;
-                        fourk_setup::list_smart_card_readers(&exe)
-                    })
-            };
-            let _ = tx.send(result);
-        });
-        self.fourk_probe_rx = Some(rx);
-    }
-
-    fn poll_fourk_probe(&mut self, ctx: &egui::Context) {
-        let Some(rx) = &self.fourk_probe_rx else {
-            return;
-        };
-        match rx.try_recv() {
-            Ok(result) => {
-                self.fourk_probe_rx = None;
-                match result {
-                    Ok(readers) => self.fourk_reader_candidates = readers,
-                    Err(error) => self.log_lines.push(format!(
-                        "カードリーダー候補を取得できませんでした。手入力できます: {error}"
-                    )),
-                }
-            }
-            Err(mpsc::TryRecvError::Empty) => {
-                ctx.request_repaint_after(Duration::from_millis(100));
-            }
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.fourk_probe_rx = None;
-            }
-        }
-    }
-
     fn run_setup(&mut self) {
         if self.setup_rx.is_some() {
             return;
@@ -1075,15 +1017,9 @@ impl SetupApp {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let progress_tx = tx.clone();
-            let reader_tx = tx.clone();
-            let result = job.run(
-                |message| {
-                    let _ = progress_tx.send(SetupEvent::Progress(message.to_owned()));
-                },
-                |readers| {
-                    let _ = reader_tx.send(SetupEvent::SmartCardReaders(readers));
-                },
-            );
+            let result = job.run(|message| {
+                let _ = progress_tx.send(SetupEvent::Progress(message.to_owned()));
+            });
             let _ = tx.send(SetupEvent::Done(result));
         });
         self.setup_rx = Some(rx);
@@ -1125,15 +1061,7 @@ impl SetupApp {
 }
 
 impl SetupJob {
-    fn run(
-        mut self,
-        progress: impl FnMut(&str),
-        smart_card_readers: impl FnMut(Vec<String>),
-    ) -> Result<SetupResult, String> {
-        #[cfg(windows)]
-        let mut smart_card_readers = smart_card_readers;
-        #[cfg(not(windows))]
-        let _ = &smart_card_readers;
+    fn run(mut self, progress: impl FnMut(&str)) -> Result<SetupResult, String> {
         std::fs::create_dir_all(&self.install_dir)
             .map_err(|e| format!("インストール先フォルダの作成に失敗しました: {e}"))?;
         let logs = std::cell::RefCell::new(Vec::new());
@@ -1348,51 +1276,33 @@ impl SetupJob {
         }
 
         if self.setup_4k && !self.fourk_paths.is_empty() {
-            emit("dantto4kラッパーを準備しています…".to_owned());
-            let wrappers_result = fourk_setup::prepare_wrappers(
-                &self.install_dir,
-                &self.fourk_paths,
-                &self.fourk_acas,
-                &mut |message: &str| {
-                    progress.borrow_mut()(message);
-                    logs.borrow_mut().push(message.to_owned());
-                },
-            );
-            let wrappers = wrappers_result?;
-            #[cfg(windows)]
-            if let Some(exe) = fourk_setup::find_dantto_executable(&self.install_dir) {
-                match fourk_setup::list_smart_card_readers(&exe) {
-                    Ok(readers) => smart_card_readers(readers),
-                    Err(error) => emit(format!(
-                        "カードリーダー候補の取得に失敗しました。手入力できます: {error}"
-                    )),
-                }
-            }
-            for wrapper in wrappers {
+            // 変換器なし: 元のBonDriverをそのまま登録し、MMT/TLVとして扱う。
+            // 通常チューナー登録からは上で除外済み(上記 fourk_set の処理)。
+            for base_path in &self.fourk_paths {
                 // 検出済みチューナーの本数(地デジ+衛星)はユニット全体の値で、
-                // ラッパー1個(=基底DLL1個)の同時オープン数ではない。
+                // DLL 1個の同時オープン数ではない。
                 // 手動追加で明示された場合だけその値を使い、他は1とする。
                 let max_instances = self
                     .manual_entries
                     .iter()
-                    .find(|entry| entry.path == wrapper.base_path.to_string_lossy())
+                    .find(|entry| entry.path == base_path.to_string_lossy())
                     .map(|entry| entry.max_instances.max(1))
                     .unwrap_or(1);
-                let wrapper_path = wrapper.wrapper_path.to_string_lossy().to_string();
-                match register_manual_tuner(&db, &wrapper_path, "BS4K", max_instances) {
+                let original_path = base_path.to_string_lossy().to_string();
+                match register_manual_tuner(&db, &original_path, "BS4K", max_instances) {
                     Ok(id) => {
-                        db.set_driver_stream_format(&wrapper_path, StreamFormat::Ts)
+                        db.set_driver_stream_format(&original_path, StreamFormat::MmtTlv)
                             .map_err(|e| format!("4Kストリーム形式の保存に失敗しました: {e}"))?;
-                        db.set_driver_disable_b25(&wrapper_path, true)
+                        db.set_driver_disable_b25(&original_path, true)
                             .map_err(|e| format!("4K B25無効化の保存に失敗しました: {e}"))?;
-                        emit(format!("BS4Kラッパーを登録しました: {} (ID: {id}, stream_format=ts, disable_b25=true)", wrapper_path));
+                        emit(format!("4K/8K BonDriverを登録しました: {} (ID: {id}, stream_format=mmttlv, disable_b25=true)", original_path));
                     }
                     Err(error) => emit(format!(
-                        "BS4Kラッパーの登録に失敗しました: {wrapper_path} ({error})"
+                        "4K/8K BonDriverの登録に失敗しました: {original_path} ({error})"
                     )),
                 }
             }
-            emit("4Kチャンネルはスキャン後に番組表/チャンネル一覧の末尾(BS4K)に追加されます。TVTestの.ch2は再生成してください。".to_owned());
+            emit("4K/8Kチャンネルはスキャン後に番組表/チャンネル一覧の末尾(BS4K)に追加されます。TVTestの.ch2は再生成してください。".to_owned());
         }
 
         let tuner_hint = db
@@ -1715,7 +1625,6 @@ impl eframe::App for SetupApp {
         }
 
         self.poll_px4_install(&ctx);
-        self.poll_fourk_probe(&ctx);
         self.poll_setup(&ctx);
 
         // recisdb-proxy 起動後、少し待ってからダッシュボードを開く
@@ -2380,15 +2289,15 @@ impl SetupApp {
         if cfg!(windows) {
             ui.add_space(10.0);
             card(ui, |ui| {
-                ui.label(egui::RichText::new("BS4Kチューナー (Windows)").size(19.0));
-                ui.checkbox(&mut self.setup_4k, "BS4Kチューナーを使う");
+                ui.label(egui::RichText::new("4K/8Kチューナー (Windows)").size(19.0));
+                ui.checkbox(&mut self.setup_4k, "4K/8Kチューナーを使う");
                 hint(
                     ui,
-                    "4K放送を復号してTSへ変換するBonDriver_dantto4kラッパーを自動構成します。既定はOFFです。",
+                    "4K/8K放送はMMT/TLVのまま記録・配信します。対応する生TLVクライアントが必要です。変換器は使いません。既定はOFFです。",
                 );
                 if self.setup_4k {
                     ui.add_space(6.0);
-                    ui.label("4KチューナーのBonDriver (複数選択可)");
+                    ui.label("4K/8Kとして扱うBonDriver (複数選択可)");
                     if self.fourk_paths.is_empty() {
                         hint(ui, "選択可能なDLLがありません。「チューナー選択」で検出または手動追加してください。");
                     }
@@ -2408,79 +2317,10 @@ impl SetupApp {
                             }
                         }
                     }
-                    ui.add_space(6.0);
-                    ui.label("B-CAS/A-CASカードの読み方");
-                    if self.fourk_probe_rx.is_some() {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label("dantto4kを準備してカードリーダー候補を取得しています…");
-                        });
-                    }
-                    let automatic = matches!(self.fourk_acas, AcasSelection::Automatic);
-                    if ui
-                        .radio(automatic, "このPCのカードリーダーを使う (自動)")
-                        .clicked()
-                    {
-                        self.fourk_acas = AcasSelection::Automatic;
-                    }
                     hint(
                         ui,
-                        "ACASは4K放送の復号に使うカードです。自動で利用可能なリーダーを探します。",
+                        "選んだDLLは4K/8Kとして登録します。通常チューナー(TS向け)として登録しません。",
                     );
-                    let reader_mode = matches!(self.fourk_acas, AcasSelection::SmartCardReader(_));
-                    if ui.radio(reader_mode, "カードリーダーを指定する").clicked() && !reader_mode
-                    {
-                        self.fourk_acas = AcasSelection::SmartCardReader(String::new());
-                    }
-                    if let AcasSelection::SmartCardReader(reader) = &mut self.fourk_acas {
-                        let candidates = self.fourk_reader_candidates.clone();
-                        if !self.fourk_reader_candidates.is_empty() {
-                            let selected_text = if reader.is_empty() {
-                                "候補を選択".to_owned()
-                            } else {
-                                reader.clone()
-                            };
-                            egui::ComboBox::from_id_salt("fourk_card_reader")
-                                .selected_text(selected_text)
-                                .show_ui(ui, |ui| {
-                                    for candidate in &candidates {
-                                        ui.selectable_value(
-                                            &mut *reader,
-                                            candidate.clone(),
-                                            candidate,
-                                        );
-                                    }
-                                });
-                        }
-                        ui.text_edit_singleline(reader);
-                        hint(
-                            ui,
-                            "候補を取得できない場合は、カードリーダー名を直接入力します。",
-                        );
-                    }
-                    let proxy_mode = matches!(self.fourk_acas, AcasSelection::CasProxyServer(_));
-                    if ui.radio(proxy_mode, "CasProxyServerを使う").clicked() && !proxy_mode {
-                        self.fourk_acas =
-                            AcasSelection::CasProxyServer("127.0.0.1:24000".to_owned());
-                    }
-                    if let AcasSelection::CasProxyServer(address) = &mut self.fourk_acas {
-                        ui.text_edit_singleline(address);
-                        hint(ui, "別PCまたは同じPCのCasProxyServerへ接続します。既定は127.0.0.1:24000です。");
-                    }
-                    let boncas_mode = matches!(self.fourk_acas, AcasSelection::BonCasLinkServer(_));
-                    if ui.radio(boncas_mode, "BonCasLinkサーバーを使う").clicked() && !boncas_mode
-                    {
-                        self.fourk_acas =
-                            AcasSelection::BonCasLinkServer("127.0.0.1:6900".to_owned());
-                    }
-                    if let AcasSelection::BonCasLinkServer(address) = &mut self.fourk_acas {
-                        ui.text_edit_singleline(address);
-                        hint(
-                            ui,
-                            "BonCasLinkサーバーの host:port を指定します。既定ポートは6900です。",
-                        );
-                    }
-                    hint(ui, "選んだDLLは通常チューナーとして登録せず、ラッパーだけをBS4K用に登録します。");
                 }
             });
         }
@@ -2510,15 +2350,7 @@ impl SetupApp {
                 self.step = Step::SelectTuners;
             }
             if primary_button(ui, "次へ  ▶").clicked() {
-                let needs_reader_probe = cfg!(windows)
-                    && self.setup_4k
-                    && matches!(self.fourk_acas, AcasSelection::SmartCardReader(ref name) if name.trim().is_empty())
-                    && self.fourk_reader_candidates.is_empty();
-                if needs_reader_probe {
-                    self.start_fourk_probe();
-                } else {
-                    self.step = Step::Confirm;
-                }
+                self.step = Step::Confirm;
             }
         });
     }

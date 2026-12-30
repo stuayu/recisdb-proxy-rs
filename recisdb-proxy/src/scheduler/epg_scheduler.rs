@@ -1296,7 +1296,7 @@ fn rank_targets(targets: &[EpgTarget], now: i64, config: &EpgGlobalSettings) -> 
         .collect::<Vec<_>>();
 
     // BS/CS Other-TS EIT can fill every TS in one network from one tuned mux.
-    // FourK is excluded: dantto4k-converted TS EIT does not carry other-TS data.
+    // FourK is excluded: the TS built from MMT-SI does not carry other-TS EIT.
     let mut representatives = Vec::new();
     for network_id in candidates
         .iter()
