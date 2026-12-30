@@ -29,13 +29,12 @@ const tabs = [
   ['alerts', 'アラート'], ['settings', '設定'], ['encode-profiles', 'エンコード'], ['logs', 'ログ'],
 ]
 const settings = [
-  ['EPG自動取得', '/settings/epg'], ['スキャンスケジューラー', '/scan-config'],
-  ['チューナー最適化', '/tuner-config'], ['BNDP外部エンコード（tsreplace）', '/tsreplace-config'],
-  ['ブラウザプレビュー', '/preview-config'], ['番組表', '/guide-config'], ['ログ出力', '/log-config'],
+  ['番組表', 'epg'], ['ブラウザー視聴', 'preview'], ['選局と録画', 'tuner'], ['チャンネルスキャン', 'scan'],
+  ['B-CAS', 'bcas'], ['再エンコード', 'encode'], ['ログ', 'log'], ['サーバーと更新', 'server'],
 ]
 
 const report = { base_url: base.href, generated_at: new Date().toISOString(), sources: {
-  tabs: 'web-ui/src/App.vue:17-29', settings: 'web-ui/src/components/SettingsView.vue:5-12',
+  tabs: 'web-ui/src/App.vue:17-29', settings: 'web-ui/src/components/SettingsView.vue (tabs)',
   preview_stream: 'web-ui/src/components/PreviewPlayer.vue:70-73',
   epg_sse: 'web-ui/src/composables/useEpgEvents.ts:185-191', dashboard_sse: 'web-ui/src/stores/dashboard.ts:46-50',
 }, screens: [], aborted_writes: [], issues: [] }
@@ -193,15 +192,13 @@ async function guideInteractions(page, screen) {
 }
 
 async function settingsInteractions(page, screen) {
-  const select = page.locator('main select').first()
-  if (!await select.count()) return
   for (const [label, value] of settings) {
     currentScreen = `${screen}-${label}`
-    await doAction(page, `${screen}-${label}`, `設定カテゴリ-${label}`, async () => { await select.selectOption(value); await waitForScreen(page) })
+    await doAction(page, `${screen}-${label}`, `設定タブ-${label}`, async () => { await page.locator(`main [data-tab="${value}"]`).click(); await waitForScreen(page) })
     const sub = `${screen}-${label}`
     await tableInteractions(page, sub)
-    if (value === '/settings/epg') {
-      const input = page.locator('main input[type="number"]').first()
+    if (value === 'epg') {
+      const input = page.locator('main input[type="number"]:visible').first()
       if (await input.count()) {
         await doAction(page, sub, 'EPG値変更保存', async () => { const old = await input.inputValue(); await input.fill(old || '90'); await page.getByRole('button', { name: '保存', exact: true }).last().click() })
         const error = page.locator('main [role="alert"], main .notice.error')

@@ -270,7 +270,7 @@ pub fn resolve_database_path(args: &Args, file_config: &ConfigFile) -> PathBuf {
 /// only source. Log **level** and **retention** are no longer read from the
 /// TOML file at all (the `[logging]` section is gone); they live in the
 /// database's `log_config` table and are managed from the Web dashboard
-/// ("設定 > ログ出力"), applied by `main.rs` once the database is open. A
+/// ("設定 > ログ"), applied by `main.rs` once the database is open. A
 /// stray `[logging]` section left over in an old `recisdb-proxy.toml` is
 /// harmless — serde silently ignores unknown TOML sections.
 pub fn resolve_log_dir(args: &Args) -> PathBuf {

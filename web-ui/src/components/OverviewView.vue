@@ -19,7 +19,6 @@ const previewNid = computed<string | number | null>(() => {
 const systemMetrics = ref<JsonRecord>({})
 const systemHistory = ref<JsonRecord>({})
 let systemTimer = 0
-let systemChartWidth = 320
 
 function record(value: unknown): JsonRecord {
   return value && typeof value === 'object' ? (value as JsonRecord) : {}
@@ -288,13 +287,13 @@ onUnmounted(() => {
             {{ Number.isFinite(Number(systemCpu.usage_percent)) ? `${Number(systemCpu.usage_percent).toFixed(1)}%` : '—' }}
           </div>
           <span class="muted">{{ systemCpu.cores ?? '—' }} コア / load {{ systemCpu.load_average_1 ?? '—' }}</span>
-          <MetricSparkline :source="systemHistory.cpu_usage" unit="%" label="CPU使用率推移" :width="systemChartWidth" :height="90" />
+          <MetricSparkline :source="systemHistory.cpu_usage" unit="%" label="CPU使用率推移" :height="150" />
         </article>
         <article>
           <strong>メモリ</strong>
           <div class="system-metric-value">{{ formatBytes(systemMemory.used_bytes) }}</div>
           <span class="muted">/ {{ formatBytes(systemMemory.total_bytes) }}</span>
-          <MetricSparkline :source="systemHistory.memory_used" unit="bytes" label="メモリ使用量推移" :width="systemChartWidth" :height="90" />
+          <MetricSparkline :source="systemHistory.memory_used" unit="bytes" label="メモリ使用量推移" :height="150" />
         </article>
         <template v-if="systemGpus.length">
           <article v-for="gpu in systemGpus" :key="`${gpu.vendor}-${gpu.index}`">
@@ -307,22 +306,22 @@ onUnmounted(() => {
             </span>
             <details v-if="systemGpus.length >= 3" class="gpu-chart-details">
               <summary>グラフを表示</summary>
-              <MetricSparkline :source="gpuHistory(gpu)" unit="%" :label="`${gpu.vendor} #${gpu.index} 使用率推移`" :width="systemChartWidth" :height="90" />
+              <MetricSparkline :source="gpuHistory(gpu)" unit="%" :label="`${gpu.vendor} #${gpu.index} 使用率推移`" :height="150" />
             </details>
-            <MetricSparkline v-else :source="gpuHistory(gpu)" unit="%" :label="`${gpu.vendor} #${gpu.index} 使用率推移`" :width="systemChartWidth" :height="90" />
+            <MetricSparkline v-else :source="gpuHistory(gpu)" unit="%" :label="`${gpu.vendor} #${gpu.index} 使用率推移`" :height="150" />
           </article>
         </template>
         <article>
           <strong>ネットワーク受信</strong>
           <div class="system-metric-value">{{ formatRate(systemNetwork.receive_bps) }}</div>
           <span class="muted">累計 {{ formatBytes(systemNetwork.received_bytes) }}</span>
-          <MetricSparkline :source="systemHistory.network_receive_bps" unit="bps" label="ネットワーク受信速度推移" :width="systemChartWidth" :height="90" />
+          <MetricSparkline :source="systemHistory.network_receive_bps" unit="bps" label="ネットワーク受信速度推移" :height="150" />
         </article>
         <article>
           <strong>ネットワーク送信</strong>
           <div class="system-metric-value">{{ formatRate(systemNetwork.transmit_bps) }}</div>
           <span class="muted">累計 {{ formatBytes(systemNetwork.transmitted_bytes) }}</span>
-          <MetricSparkline :source="systemHistory.network_transmit_bps" unit="bps" label="ネットワーク送信速度推移" :width="systemChartWidth" :height="90" />
+          <MetricSparkline :source="systemHistory.network_transmit_bps" unit="bps" label="ネットワーク送信速度推移" :height="150" />
         </article>
       </div>
     </section>

@@ -209,6 +209,16 @@ pub async fn get_bondriver(
     }
 }
 
+/// A bonded BS8K driver is described entirely by its path, so a typo would
+/// only surface at tune time. Reject it when it is saved instead.
+fn validate_dll_path(path: &str) -> Result<(), ApiError> {
+    if crate::bondriver::bonded::is_bond_path(path) {
+        crate::bondriver::bonded::parse_path(path)
+            .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    }
+    Ok(())
+}
+
 /// Create BonDriver.
 pub async fn create_bondriver(
     State(web_state): State<Arc<WebState>>,
@@ -220,6 +230,7 @@ pub async fn create_bondriver(
     if dll_path.is_empty() {
         return Err(ApiError::bad_request("dll_path is required"));
     }
+    validate_dll_path(dll_path)?;
 
     if db.get_bon_driver_by_path(dll_path)?.is_some() {
         return Err(ApiError::bad_request("BonDriver already exists"));
@@ -305,6 +316,7 @@ pub async fn update_bondriver(
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
     {
+        validate_dll_path(path)?;
         let old_path = db
             .get_bon_driver(id)
             .map_err(|e| ApiError::internal(format!("Failed to read BonDriver: {}", e)))?
@@ -479,4 +491,16 @@ pub async fn get_scan_history(
         "history": history_infos,
         "count": history_infos.len()
     })))
+}
+
+#[cfg(test)]
+mod path_validation_tests {
+    use super::validate_dll_path;
+
+    #[test]
+    fn rejects_a_malformed_bond_path_and_leaves_ordinary_paths_alone() {
+        assert!(validate_dll_path(r"C:\BonDriver\a.dll").is_ok());
+        assert!(validate_dll_path("tsmfbond:3/452,453|a.dll|b.dll").is_ok());
+        assert!(validate_dll_path("tsmfbond:3/452,453|a.dll").is_err());
+    }
 }

@@ -6,7 +6,7 @@ export type GuideServiceGroupFields = {
 }
 
 export type GuideServiceForNumber = GuideServiceGroupFields & {
-  band: '地上' | 'BS' | 'CS' | 'その他'
+  band: '地上' | 'BS' | 'CS' | 'BS4K' | 'その他'
   prefectureCode?: number | null
 }
 

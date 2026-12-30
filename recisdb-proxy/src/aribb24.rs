@@ -71,6 +71,20 @@ mod tests {
         let _ = decode_arib_b24(&additional_symbol);
     }
 
+    /// Captured from BS (NID 4 SID 201): SS2 invoking a two-byte additional
+    /// symbol used to consume one byte, garbling everything after it.
+    #[test]
+    fn single_shift_consumes_a_whole_two_byte_character() {
+        let h = "1b242a3b1b7dfae4fadd0e3030372f1b7cb4f9ebc7f3a2a4197a710f215a472f4b76472f3b4f306c35734a7c417746433d38215b";
+        let bytes: Vec<u8> = (0..h.len() / 2)
+            .map(|i| u8::from_str_radix(&h[i * 2..i * 2 + 2], 16).unwrap())
+            .collect();
+        let text = super::decode_arib_string(&bytes);
+        assert!(text.starts_with("🈙🅍００７／ゴールデンアイ"), "{text}");
+        assert!(!text.contains('\u{26cc}'), "{text}");
+        assert!(text.ends_with('】'), "{text}");
+    }
+
     #[test]
     fn preserves_arib_line_controls_and_ignores_malformed_bytes() {
         let bytes = [0x1B, 0x28, 0x4A, b'A', 0x0D, b'B', 0x0A, b'C', 0xFF];

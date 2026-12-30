@@ -3281,6 +3281,7 @@ impl Session {
                 return Ok(true);
             }
         }
+        self.publish_stats_if_due().await;
         Ok(false)
     }
 
@@ -3441,13 +3442,22 @@ impl Session {
         self.interval_packets_total += delta.packets_total;
         self.interval_packets_dropped += delta.packets_dropped;
 
+        self.publish_stats_if_due().await;
+
+        self.send_ts_data_raw(send_data).await
+    }
+
+    /// Publish this session's send counters, bitrate and signal level to the
+    /// registry (at most once a second). Both stream formats call it: a TLV
+    /// session that skipped it showed 0 bytes and 0 Mbps while streaming.
+    async fn publish_stats_if_due(&mut self) {
         if self.last_ts_log.elapsed().as_secs_f32() >= 1.0 {
             // 視聴中のセッション1本につき毎秒1行。同じ数字はダッシュボードの
             // クライアント一覧(直下でsession registryへ反映している)から常に
             // 見えるので、ログは DEBUG で十分。INFO のままだと視聴が続く限り
             // 積み上がる(本番ログ2026-08-10: 79358行/日)。
             debug!(
-                "[Session {}] TsData sending: msgs={} bytes={}",
+                "[Session {}] stream sending: msgs={} bytes={}",
                 self.id, self.ts_msgs_sent, self.ts_bytes_sent
             );
             let elapsed = self.last_ts_log.elapsed().as_secs_f64().max(0.001);
@@ -3528,8 +3538,6 @@ impl Session {
                 }
             }
         }
-
-        self.send_ts_data_raw(send_data).await
     }
 
     /// Send raw TS data directly to the client via the writer task.

@@ -1,33 +1,43 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
+import { vAutosize } from '../composables/autosize'
 import { api, type JsonRecord } from '../api'
 import { boncaslinkNetworkReaderPayload } from '../composables/boncaslinkSettings'
 import { latestScanCompletedAt } from '../composables/useEpgEvents'
 
-const endpoints = [
-  ['サーバー', '/__server'],
-  ['開発版に更新', '/__development'],
-  ['ブラウザプレビュー', '/__preview'],
-  ['B-CASカードリーダー', '/__card-reader'],
-  ['BonCasLink', '/__boncaslink'],
-  ['EPG自動取得', '/settings/epg'],
-  ['スキャンスケジューラー', '/scan-config'],
-  ['チューナー最適化', '/tuner-config'],
-  ['BNDP外部エンコード（tsreplace）', '/tsreplace-config'],
-  ['ブラウザプレビュー', '/preview-config'],
-  ['番組表', '/guide-config'],
-  ['ログ出力', '/log-config'],
+const tabs = [
+  { id: 'epg', label: '番組表', short: '番組表' },
+  { id: 'preview', label: 'ブラウザー視聴', short: '視聴' },
+  { id: 'tuner', label: '選局と録画', short: '選局' },
+  { id: 'scan', label: 'チャンネルスキャン', short: 'スキャン' },
+  { id: 'bcas', label: 'B-CAS', short: 'B-CAS' },
+  { id: 'encode', label: '再エンコード', short: '再エンコード' },
+  { id: 'log', label: 'ログ', short: 'ログ' },
+  { id: 'server', label: 'サーバーと更新', short: 'サーバー' },
 ] as const
-const selected = ref<string>('/settings/epg')
-const config = ref<JsonRecord>({})
+type TabId = (typeof tabs)[number]['id']
+const EPG = '/settings/epg'
+/** 共通の読み込み・保存を使うタブと、その API。 */
+const tabEndpoint: Partial<Record<TabId, string>> = {
+  epg: EPG,
+  preview: '/preview-config',
+  tuner: '/tuner-config',
+  scan: '/scan-config',
+  encode: '/tsreplace-config',
+  log: '/log-config',
+}
+const tab = ref<TabId>('epg')
+const configs = reactive<Record<string, JsonRecord>>({})
+/** 読み込んだ時点の内容。変更の有無と、未保存の入力を上書きしないために使う。 */
+const snapshots = reactive<Record<string, string>>({})
+const epg = computed<JsonRecord>(() => configs[EPG] ?? {})
 const message = ref('')
 const error = ref('')
-const label = computed(() => endpoints.find((item) => item[1] === selected.value)?.[0] ?? '設定')
-const isEpg = computed(() => selected.value === '/settings/epg')
-const isGuide = computed(() => selected.value === '/guide-config')
-const isStandaloneCategory = computed(() => selected.value.startsWith('/__'))
+const saving = ref(false)
 const guideDefaultRegion = ref<string | null>(null)
 const guideRegions = ref<JsonRecord[]>([])
+const guideSnapshot = ref<string | null>(null)
+const presetSnapshot = ref<number | null>(null)
 const epgPresets = ref<JsonRecord[]>([])
 const selectedEpgPreset = ref<number | null>(null)
 const epgEffective = ref<JsonRecord | null>(null)
@@ -108,7 +118,6 @@ function epgStateValue(key: string): unknown {
   const state = epgStatus.value?.state
   return state && typeof state === 'object' ? (state as JsonRecord)[key] : null
 }
-const entries = computed(() => Object.entries(config.value))
 const protectedKeys = new Set([
   'command_path',
   'preprocessor_path',
@@ -138,53 +147,138 @@ function displayName(key: string) {
     prefill_record_ms: '録画プリフィル（ms）',
     jitter_safety_factor: 'ジッター安全係数',
     enabled: '有効にする',
-    arguments: 'エンコーダー引数',
-    read_timeout_ms: '読み取りタイムアウト（ms）',
-    passthrough_on_error: '失敗時は無変換で継続',
-    max_concurrent_encoders: '同時エンコード数',
-    preprocessor_arguments: '前処理プログラム引数',
-    command_path: '実行ファイル（TOMLで設定）',
-    preprocessor_path: '前処理プログラム（TOMLで設定）',
+    arguments: 'エンコーダーの引数',
+    read_timeout_ms: '読み取りの待ち時間（ms）',
+    passthrough_on_error: '失敗したら無変換で続ける',
+    max_concurrent_encoders: '同時にエンコードする数',
+    preprocessor_arguments: '前処理の引数',
+    command_path: '実行ファイル',
+    preprocessor_path: '前処理プログラム',
     level: 'ログレベル',
-    retention_days: 'ログ保持日数（日）',
-    effective_level: '現在適用中のレベル（変更不可）',
-    env_override: 'RUST_LOG による上書き（変更不可）',
+    retention_days: 'ログを残す日数',
+    effective_level: '現在適用中のレベル',
+    env_override: 'RUST_LOG による上書き',
+    ts_queue_record_ms: '送信バッファ 録画（ms）',
+    ts_queue_view_ms: '送信バッファ 視聴（ms）',
+    ts_queue_preview_ms: '送信バッファ ブラウザー（ms）',
   }
   return names[key] ?? key
 }
+
+type Field = { key: string; label: string; unit?: string; scale?: number }
+const tunerBasics: Field[] = [
+  { key: 'keep_alive_secs', label: '使い終わった後も開けておく', unit: '秒' },
+  { key: 'prewarm_enabled', label: '次の局を先に準備する' },
+  { key: 'prewarm_timeout_secs', label: '準備しておく時間', unit: '秒' },
+  { key: 'no_data_timeout_secs', label: '映像が来ないとき切断', unit: '秒' },
+]
+const tunerBuffers: Field[] = [
+  { key: 'prefill_record_ms', label: '録画', unit: '秒', scale: 1000 },
+  { key: 'prefill_view_ms', label: '視聴', unit: '秒', scale: 1000 },
+  { key: 'prefill_preview_ms', label: 'ブラウザー', unit: '秒', scale: 1000 },
+]
+const scanFields: Field[] = [
+  { key: 'check_interval_secs', label: '確認間隔', unit: '秒' },
+  { key: 'max_concurrent_scans', label: '同時スキャン数' },
+  { key: 'scan_timeout_secs', label: 'スキャンの打ち切り', unit: '秒' },
+  { key: 'signal_lock_wait_ms', label: '信号ロックの待ち時間', unit: 'ms' },
+  { key: 'ts_read_timeout_ms', label: 'TS 読み取りの待ち時間', unit: '秒', scale: 1000 },
+]
+const encodeSwitches: Field[] = [
+  { key: 'enabled', label: '配信を再エンコードする' },
+  { key: 'passthrough_on_error', label: '失敗したら無変換で続ける' },
+]
+const encodeNumbers: Field[] = [
+  { key: 'max_concurrent_encoders', label: '同時にエンコードする数' },
+  { key: 'read_timeout_ms', label: '読み取りの待ち時間', unit: '秒', scale: 1000 },
+]
+const previewFields: Field[] = [
+  { key: 'enabled', label: 'ブラウザーで視聴できるようにする' },
+  { key: 'read_timeout_ms', label: '読み取りの待ち時間', unit: '秒', scale: 1000 },
+]
+const logFields: Field[] = [{ key: 'retention_days', label: 'ログを残す日数', unit: '日' }]
+const argumentKeys = ['arguments', 'preprocessor_arguments']
+const programKeys = ['command_path', 'preprocessor_path']
+
+function values(endpoint: string): JsonRecord {
+  return configs[endpoint] ?? {}
+}
+/** サーバーが返した項目だけを出す。 */
+function present(endpoint: string, fields: Field[]): Field[] {
+  return fields.filter((field) => field.key in values(endpoint))
+}
+/** 主な欄に出していない項目。増えた設定が画面から消えないようにする。 */
+function others(endpoint: string, shown: Field[]): string[] {
+  const done = new Set([...shown.map((field) => field.key), ...argumentKeys, ...programKeys])
+  return Object.keys(values(endpoint)).filter((key) => !done.has(key) && !protectedKeys.has(key))
+}
+function numberValue(endpoint: string, field: Field): number {
+  return Number(values(endpoint)[field.key]) / (field.scale ?? 1)
+}
+function setNumber(endpoint: string, key: string, event: Event, scale = 1) {
+  const value = Number((event.target as HTMLInputElement).value) * scale
+  configs[endpoint]![key] = scale === 1 ? value : Math.round(value)
+}
+
+function isDirty(endpoint: string): boolean {
+  return endpoint in configs && JSON.stringify(configs[endpoint]) !== snapshots[endpoint]
+}
+const dirty = computed(() => {
+  if (tab.value === 'bcas') return cardDirty.value || boncaslinkDirty.value
+  const endpoint = tabEndpoint[tab.value]
+  if (!endpoint) return false
+  if (tab.value === 'epg')
+    return (
+      isDirty(EPG) ||
+      selectedEpgPreset.value !== presetSnapshot.value ||
+      guideDefaultRegion.value !== guideSnapshot.value
+    )
+  return isDirty(endpoint)
+})
+
+async function fetchConfig(endpoint: string) {
+  const response = await api<JsonRecord>(endpoint)
+  const value = response.config
+  configs[endpoint] =
+    value && typeof value === 'object' && !Array.isArray(value)
+      ? { ...(value as JsonRecord) }
+      : { ...response }
+  snapshots[endpoint] = JSON.stringify(configs[endpoint])
+}
+async function loadEpg() {
+  await fetchConfig(EPG)
+  const [presets, status, effective, guide] = await Promise.all([
+    api<JsonRecord>('/epg-presets'),
+    api<JsonRecord>('/epg/status'),
+    api<JsonRecord>('/epg-effective'),
+    api<JsonRecord>('/guide-config'),
+  ])
+  epgPresets.value = Array.isArray(presets.presets) ? (presets.presets as JsonRecord[]) : []
+  const chosen = configs[EPG]!.selected_preset_id
+  selectedEpgPreset.value = typeof chosen === 'number' ? chosen : null
+  presetSnapshot.value = selectedEpgPreset.value
+  epgStatus.value = status
+  epgEffective.value = effective
+  guideDefaultRegion.value = guide.default_region == null ? null : String(guide.default_region)
+  guideSnapshot.value = guideDefaultRegion.value
+  guideRegions.value = Array.isArray(guide.regions) ? (guide.regions as JsonRecord[]) : []
+}
 async function load() {
-  if (isStandaloneCategory.value) {
-    message.value = ''
-    error.value = ''
-    return
-  }
+  message.value = ''
+  error.value = ''
   try {
-    const response = await api<JsonRecord>(selected.value)
-    const value = response.config
-    config.value =
-      value && typeof value === 'object' && !Array.isArray(value)
-        ? { ...(value as JsonRecord) }
-        : { ...response }
-    if (isEpg.value) {
-      const presets = await api<JsonRecord>('/epg-presets')
-      epgPresets.value = Array.isArray(presets.presets) ? (presets.presets as JsonRecord[]) : []
-      selectedEpgPreset.value = typeof config.value.selected_preset_id === 'number' ? Number(config.value.selected_preset_id) : null
-      const [status, effective] = await Promise.all([
-        api<JsonRecord>('/epg/status'),
-        api<JsonRecord>('/epg-effective'),
-      ])
-      epgStatus.value = status
-      epgEffective.value = effective
-    }
-    if (isGuide.value) {
-      guideDefaultRegion.value = response.default_region == null ? null : String(response.default_region)
-      guideRegions.value = Array.isArray(response.regions) ? response.regions as JsonRecord[] : []
-    }
-    message.value = ''
-    error.value = ''
+    if (tab.value === 'bcas') await Promise.all([loadCardReaders(), loadBonCaslink()])
+    else if (tab.value === 'server') await Promise.all([loadService(), loadTokenStatus()])
+    else if (tab.value === 'epg') await loadEpg()
+    else await fetchConfig(tabEndpoint[tab.value]!)
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : String(cause)
   }
+}
+function selectTab(id: TabId) {
+  tab.value = id
+  // 未保存の入力があるタブは読み直さない。
+  if (!dirty.value) void load()
 }
 function toggleEpgPreset(id: number, enabled: boolean) {
   selectedEpgPreset.value = enabled ? id : null
@@ -193,26 +287,32 @@ function onEpgPresetToggle(id: number, event: Event) {
   toggleEpgPreset(id, (event.target as HTMLInputElement).checked)
 }
 async function save() {
-  if (isStandaloneCategory.value) return
+  saving.value = true
+  message.value = ''
+  error.value = ''
   try {
-    if (isGuide.value) {
-      await api('/guide-config', { method: 'POST', body: JSON.stringify({ default_region: guideDefaultRegion.value }) })
-      message.value = '番組表の設定を保存しました。'
-      error.value = ''
-      await load()
+    if (tab.value === 'bcas') {
+      if (cardDirty.value) await saveCardReader()
+      if (boncaslinkDirty.value) await saveBonCaslink()
       return
     }
-    if (isEpg.value) config.value.selected_preset_id = selectedEpgPreset.value
-    const payload = Object.fromEntries(entries.value.filter(([key]) => !protectedKeys.has(key)))
-    await api(selected.value, {
-      method: isEpg.value ? 'PUT' : 'POST',
-      body: JSON.stringify(isEpg.value ? config.value : payload),
-    })
-    message.value = `${label.value}を保存しました。`
-    error.value = ''
+    const endpoint = tabEndpoint[tab.value]
+    if (!endpoint) return
+    if (tab.value === 'epg') {
+      if (guideDefaultRegion.value !== guideSnapshot.value)
+        await api('/guide-config', { method: 'POST', body: JSON.stringify({ default_region: guideDefaultRegion.value }) })
+      configs[EPG]!.selected_preset_id = selectedEpgPreset.value
+      await api(EPG, { method: 'PUT', body: JSON.stringify(configs[EPG]) })
+    } else {
+      const payload = Object.fromEntries(Object.entries(values(endpoint)).filter(([key]) => !protectedKeys.has(key)))
+      await api(endpoint, { method: 'POST', body: JSON.stringify(payload) })
+    }
     await load()
+    message.value = '保存しました。'
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : String(cause)
+  } finally {
+    saving.value = false
   }
 }
 async function duplicateEpgPreset(preset: JsonRecord) {
@@ -223,7 +323,7 @@ async function duplicateEpgPreset(preset: JsonRecord) {
       description: preset.description ?? '',
       ...copy,
     }) })
-    await load()
+    await loadEpg()
     message.value = 'プリセットを複製しました。'
   } catch (cause) { error.value = cause instanceof Error ? cause.message : String(cause) }
 }
@@ -286,7 +386,7 @@ async function saveEpgPreset() {
     await api(isNew ? '/epg-presets' : `/epg-presets/${String(editingPreset.value.id)}`, { method: isNew ? 'POST' : 'PUT', body: JSON.stringify(editingPreset.value) })
     creatingPreset.value = false
     editingPreset.value = null
-    await load()
+    await loadEpg()
     message.value = 'プリセットを保存しました。'
   } catch (cause) { error.value = cause instanceof Error ? cause.message : String(cause) }
 }
@@ -294,7 +394,7 @@ async function deleteEpgPreset(preset: JsonRecord) {
   if (preset.is_system || !window.confirm(`「${String(preset.name)}」を削除しますか？`)) return
   try {
     await api(`/epg-presets/${String(preset.id)}`, { method: 'DELETE' })
-    await load()
+    await loadEpg()
     message.value = 'プリセットを削除しました。'
   } catch (cause) { error.value = cause instanceof Error ? cause.message : String(cause) }
 }
@@ -558,8 +658,8 @@ async function runPreviewAutoSetup() {
       method: 'POST',
     })
     previewSetup.value = response.report
-    // 「ブラウザプレビュー」を表示中なら、有効化された結果を反映する。
-    if (selected.value === '/preview-config') await load()
+    // 有効化された結果を反映する。
+    await fetchConfig('/preview-config')
   } catch (cause) {
     previewSetupError.value = cause instanceof Error ? cause.message : String(cause)
   } finally {
@@ -582,6 +682,7 @@ const cardReaderChoice = ref('')
 const cardReaderMessage = ref('')
 const cardReaderError = ref('')
 const cardReaderBusy = ref(false)
+const cardDirty = computed(() => cardReaders.value !== null && cardReaderChoice.value !== cardReaders.value.selected)
 
 // BonCasLink設定は有効値と出所をAPIから受け取り、継承判断はサーバーに任せる。
 type BonCaslinkEntry = { nid: number; value: string; source: 'db' | 'toml' | 'none' }
@@ -595,6 +696,9 @@ const boncaslink = ref<BonCaslinkResponse | null>(null)
 const boncaslinkB25 = ref('')
 const boncaslinkRows = ref<BonCaslinkEdit[]>([])
 const boncaslinkBusy = ref(false)
+const boncaslinkSnapshot = ref('')
+const boncaslinkState = () => JSON.stringify([boncaslinkB25.value, boncaslinkRows.value])
+const boncaslinkDirty = computed(() => boncaslink.value !== null && boncaslinkState() !== boncaslinkSnapshot.value)
 const boncaslinkMessage = ref('')
 const boncaslinkError = ref('')
 const boncaslinkTestMessage = ref<Record<string, string>>({})
@@ -615,6 +719,7 @@ async function loadBonCaslink() {
     boncaslink.value = response
     boncaslinkB25.value = response.b25.value ?? ''
     boncaslinkRows.value = response.network_readers.map(editBonCaslinkRow)
+    boncaslinkSnapshot.value = boncaslinkState()
     boncaslinkError.value = ''
   } catch (cause) {
     boncaslinkError.value = cause instanceof Error ? cause.message : String(cause)
@@ -703,42 +808,420 @@ async function saveCardReader() {
   }
 }
 
-function updateNumber(key: string, event: Event) {
-  config.value[key] = Number((event.target as HTMLInputElement).value)
-}
-onMounted(() => {
-  void load()
-  void loadService()
-  void loadCardReaders()
-  void loadBonCaslink()
-  void loadTokenStatus()
-})
+onMounted(load)
 </script>
 <template>
-  <section class="view">
-    <div class="view-heading">
-      <div>
-        <h2>設定</h2>
-        <p>
-          旧ダッシュボードのスキャン・チューナー・BNDPエンコード・ブラウザプレビュー設定を編集します。
-        </p>
-      </div>
-      <div class="actions">
-        <button class="button secondary" @click="load">再読み込み</button
-        ><button v-if="!isStandaloneCategory" class="button" @click="save">保存</button>
-      </div>
+  <section class="view settings-view">
+    <h2>設定</h2>
+    <div class="set-tabs" role="tablist" aria-label="設定の項目">
+      <button v-for="item in tabs" :key="item.id" type="button" role="tab" :data-tab="item.id" :aria-selected="tab === item.id" :aria-label="item.label" @click="selectTab(item.id)">
+        <span class="set-tab-long">{{ item.label }}</span><span class="set-tab-short">{{ item.short }}</span>
+      </button>
     </div>
-    <label class="field"
-      ><span>設定カテゴリ</span
-      ><select v-model="selected" @change="load">
-        <option
-          v-for="item in endpoints"
-          :key="item[1]"
-          :value="item[1]"
-          v-text="item[0]"
-        /></select
-    ></label>
-    <div v-if="selected === '/__server'" class="panel">
+    <p v-if="error" class="notice error" role="alert" v-text="error" />
+
+    <form class="set-panel" role="tabpanel" novalidate @submit.prevent="save">
+      <template v-if="tab === 'epg' && configs[EPG]">
+        <div class="set-card epg-status">
+          <strong>{{ epgStatus?.active ? '● 取得中' : '● 待機中' }}</strong>
+          <span>最終取得 {{ formatEpoch(latestScanCompletedAt(epgStatus?.states)) }}</span>
+          <span class="muted">番組情報 {{ formatEpoch(epgStateValue('coverageUntil')) }} まで</span>
+          <details v-if="epgReasonGroups.length">
+            <summary>延期・終了した理由</summary>
+          <div v-if="epgReasonGroups.length" class="muted" role="status"><p>取得を延期・終了した理由</p><ul><li v-for="group in epgReasonGroups" :key="group.code"><span class="epg-reason-main">{{ epgReasonLabel(group.reasons[0]) }}</span><span class="epg-reason-networks"><span v-for="(reason, index) in group.reasons" :key="index">{{ epgReasonNetworkText(reason) }}</span><span v-if="group.count > group.reasons.length">ほか{{ group.count - group.reasons.length }}系統</span></span></li></ul></div>
+          </details>
+        </div>
+        <div class="set-columns">
+          <div class="set-card">
+            <h3>自動取得</h3>
+            <label class="set-row"><span>番組表を自動で取得する<small>録画と視聴を優先します</small></span><input v-model="configs[EPG]!.enabled" type="checkbox" role="switch" class="set-switch" /></label>
+            <label class="set-row"><span>取得のためにチューナーを起動する<small>切ると、使用中のチューナーから取り込みます</small></span><input v-model="configs[EPG]!.autoTunerScanEnabled" type="checkbox" role="switch" class="set-switch" /></label>
+            <label class="set-row"><span>ローカルのチューナーを優先</span><input v-model="configs[EPG]!.prefer_local" type="checkbox" role="switch" class="set-switch" /></label>
+          </div>
+          <div class="set-card">
+            <h3>内容</h3>
+            <label class="set-row"><span>おすすめの組み合わせ</span><select v-model="selectedEpgPreset"><option :value="null">指定なし</option><option v-for="preset in epgPresets" :key="String(preset.id)" :value="Number(preset.id)">{{ preset.name }}</option></select></label>
+            <label class="set-row"><span>更新の間隔</span><select v-model.number="configs[EPG]!.target_refresh_secs"><option :value="3600">約1時間</option><option :value="21600">約6時間</option><option :value="43200">約12時間</option><option v-if="![3600, 21600, 43200].includes(Number(epg.target_refresh_secs))" :value="epg.target_refresh_secs">{{ presetValue(epg.target_refresh_secs, 'seconds') }}</option></select></label>
+            <label class="set-row"><span>何日先まで残すか</span><select v-model.number="configs[EPG]!.target_future_coverage_hours"><option :value="72">3日</option><option :value="168">7日</option><option :value="336">14日</option><option v-if="![72, 168, 336].includes(Number(epg.target_future_coverage_hours))" :value="epg.target_future_coverage_hours">{{ presetValue(epg.target_future_coverage_hours, 'hours') }}</option></select></label>
+            <label class="set-row"><span>番組表を開いたときの地域</span><select v-model="guideDefaultRegion"><option :value="null">自動</option><option value="*">すべての地域</option><option v-for="region in guideRegions" :key="String(region.name)" :value="String(region.name)">{{ String(region.name) }}</option></select></label>
+          </div>
+        </div>
+        <details class="set-card">
+          <summary>詳しい設定（間隔、滞在時間、プリセットの編集）</summary>
+        <div class="epg-setting-help"><p><strong>候補再評価間隔</strong>：候補を再評価する間隔。スキャン終了時は即座に再評価する。</p><p><strong>起動待ち時間とばらつき</strong>：起動直後に一斉にスキャンを始めないための待ち時間とばらつき。</p><p><strong>録画・視聴の優先</strong>：EPGは最低優先度で動作し、録画・視聴の要求が来たら取得を中断して譲る。</p></div>
+        <div class="epg-friendly-grid">
+          <label class="field"><span>候補再評価間隔(秒)</span><input v-model.number="configs[EPG]!.scheduler_interval_secs" type="number" min="1" /></label>
+          <label class="field"><span>起動待ち(秒)</span><input v-model.number="configs[EPG]!.startup_delay_secs" type="number" min="0" /></label>
+          <label class="field"><span>起動ばらつき(秒)</span><input v-model.number="configs[EPG]!.startup_jitter_secs" type="number" min="0" /></label>
+        </div>
+        <div>
+          <p class="muted">秒単位の値。推奨: 最小30秒 / 通常180秒 / 最大600秒 / 無受信タイムアウト90秒。</p>
+          <div class="epg-friendly-grid"><label class="field"><span>最小滞在(秒)</span><input v-model.number="configs[EPG]!.min_dwell_secs" type="number" min="1" /></label><label class="field"><span>通常滞在(秒)</span><input v-model.number="configs[EPG]!.normal_dwell_secs" type="number" min="1" /></label><label class="field"><span>最大滞在(秒)</span><input v-model.number="configs[EPG]!.max_dwell_secs" type="number" min="1" /></label><label class="field"><span>CPU上限(%)</span><input v-model.number="configs[EPG]!.cpu_hard_limit_percent" type="number" min="1" max="100" /></label></div>
+        </div>
+          <p class="muted">この設定では、最大{{ epg.max_concurrent_scans }}台の取得チューナーを使います。</p>
+        <fieldset>
+          <legend>更新方針とプリセット</legend>
+          <p class="muted">組み込み初期値 → 全体設定 → プリセット → 物理チューナー個別設定の順に上書きされます。プリセットで空欄の項目は全体設定の値が使われます。</p>
+          <div class="table-region epg-preset-table-region" role="region" aria-label="EPGプリセット一覧" tabindex="0">
+            <table class="data-table epg-preset-table">
+              <thead><tr><th>プリセット名</th><th>説明</th><th>更新頻度</th><th>維持日数</th><th>CPU延期上限</th><th>チューナー自動起動収集</th><th>操作</th></tr></thead>
+              <tbody>
+                <tr v-if="epgEffective?.effective" class="epg-effective-row">
+                  <td data-label="プリセット名"><strong>現在有効な設定</strong></td>
+                  <td data-label="説明">APIの実効値</td>
+                  <td data-label="更新頻度">{{ effectiveValue('target_refresh_secs', 'seconds') }}</td>
+                  <td data-label="維持日数">{{ effectiveValue('target_future_coverage_hours', 'hours') }}</td>
+                  <td data-label="CPU延期上限">{{ effectiveValue('cpu_soft_limit_percent', 'percent') }}</td>
+                  <td data-label="チューナー自動起動収集">{{ effectiveValue('auto_tuner_scan_enabled', 'boolean') }}</td>
+                  <td data-label="操作">—</td>
+                </tr>
+                <tr v-for="preset in epgPresets" :key="String(preset.id)" :class="{ 'is-selected': selectedEpgPreset === Number(preset.id) }">
+                  <td data-label="プリセット名"><span class="epg-preset-name"><strong v-text="String(preset.name)" /><span v-if="preset.is_system" class="badge">おすすめ</span><span v-if="selectedEpgPreset === Number(preset.id)" class="badge">使用中</span></span><label class="epg-toggle"><input type="checkbox" role="switch" :checked="selectedEpgPreset === Number(preset.id)" :aria-label="`${String(preset.name)}を使用`" @change="onEpgPresetToggle(Number(preset.id), $event)" /><span aria-hidden="true" /></label></td>
+                  <td data-label="説明" v-text="String(preset.description ?? '')" />
+                  <td data-label="更新頻度">{{ presetValue(preset.target_refresh_secs, 'seconds') }}</td>
+                  <td data-label="維持日数">{{ presetValue(preset.target_future_coverage_hours, 'hours') }}</td>
+                  <td data-label="CPU延期上限">{{ presetValue(preset.cpu_soft_limit_percent, 'percent') }}</td>
+                  <td data-label="チューナー自動起動収集">{{ presetValue(preset.autoTunerScanEnabled, 'boolean') }}</td>
+                  <td data-label="操作"><span class="actions epg-preset-actions"><button class="button secondary" type="button" :disabled="Boolean(preset.is_system)" @click="editEpgPreset(preset)">{{ preset.is_system ? '複製して編集' : '編集' }}</button><button class="button secondary" type="button" @click="duplicateEpgPreset(preset)">複製</button><button v-if="!preset.is_system" class="button secondary" type="button" @click="deleteEpgPreset(preset)">削除</button></span></td>
+                </tr>
+                <tr :class="{ 'is-selected': selectedEpgPreset === null }">
+                  <td data-label="プリセット名"><span class="epg-preset-name"><strong>プリセットなし</strong><span v-if="selectedEpgPreset === null" class="badge">使用中</span></span><label class="epg-toggle"><input type="checkbox" role="switch" :checked="selectedEpgPreset === null" aria-label="プリセットなし（全体設定のみ）を使用" @change="selectedEpgPreset = null" /><span aria-hidden="true" /></label></td>
+                  <td data-label="説明">全体設定のみ</td><td data-label="更新頻度">{{ presetValue(null, 'seconds') }}</td><td data-label="維持日数">{{ presetValue(null, 'hours') }}</td><td data-label="CPU延期上限">{{ presetValue(null, 'percent') }}</td><td data-label="チューナー自動起動収集">{{ presetValue(null, 'boolean') }}</td><td data-label="操作">—</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="actions"><button class="button secondary" type="button" @click="startCreateEpgPreset">新規作成</button><a class="button secondary" href="#bondrivers">チューナー個別設定を開く</a></div>
+          <p class="muted">プリセットを物理チューナーへ割り当てる場合は、<a href="#bondrivers">BonDriver（チューナー個別設定）</a>から設定します。</p>
+        </fieldset>
+        <section class="epg-presets" aria-labelledby="epg-presets-title">
+          <h4 id="epg-presets-title">プリセットを編集</h4>
+          <div v-if="editingPreset" class="panel preset-editor">
+            <h5>{{ creatingPreset ? '新しいプリセット' : `プリセット編集: ${String(editingPreset.name)}` }}</h5>
+            <label class="field"><span>名前</span><input v-model="editingPreset.name" type="text" /></label>
+            <label class="field"><span>説明</span><textarea :value="String(editingPreset.description ?? '')" rows="2" @input="updatePresetText('description', $event)" /></label>
+            <fieldset v-for="group in presetGroups" :key="group.label"><legend>{{ group.label }}</legend><div class="epg-friendly-grid"><label v-for="key in group.keys" :key="key" class="field"><span>{{ presetLabels[key] }} <small v-if="editingPreset[key] === null">（全体設定を使用）</small></span><input v-if="typeof editingPreset[key] === 'boolean'" v-model="editingPreset[key]" type="checkbox" /><input v-else :value="editingPreset[key] ?? ''" :placeholder="editingPreset[key] === null ? presetPlaceholder(key) : undefined" type="number" min="0" @input="updatePresetNumber(key, $event)" /><button v-if="editingPreset[key] !== null && key !== 'enabled'" class="button secondary" type="button" @click="clearPresetValue(key)">全体設定に戻す</button></label></div></fieldset>
+            <div class="actions"><button class="button" type="button" @click="saveEpgPreset">保存</button><button class="button secondary" type="button" @click="editingPreset = null; creatingPreset = false">キャンセル</button></div>
+          </div>
+        </section>
+        </details>
+      </template>
+
+      <template v-else-if="tab === 'preview'">
+        <div class="set-columns">
+          <div class="set-card">
+            <h3>ブラウザー視聴</h3>
+            <template v-for="field in present('/preview-config', previewFields)" :key="field.key">
+              <label v-if="typeof values('/preview-config')[field.key] === 'boolean'" class="set-row">
+                <span>{{ field.label }}</span>
+                <input v-model="configs['/preview-config']![field.key]" type="checkbox" role="switch" class="set-switch" />
+              </label>
+              <label v-else class="set-row">
+                <span>{{ field.label }}</span>
+                <span class="set-number"><input type="number" step="any" :value="numberValue('/preview-config', field)" @input="setNumber('/preview-config', field.key, $event, field.scale)" /><small>{{ field.unit }}</small></span>
+              </label>
+            </template>
+          </div>
+          <div class="set-card">
+            <h3>必要なプログラムの準備</h3>
+            <p class="muted">ffmpeg と tsreadex を使います。入っていなければ自動で用意します（数分かかることがあります）。</p>
+      <p v-if="previewSetupError" class="notice error" role="alert" v-text="previewSetupError" />
+      <dl v-if="previewSetup" class="service-status">
+        <dt>エンコーダー</dt>
+        <dd>
+          {{ previewSetup.encoder_path }}（{{
+            encoderSourceLabel[previewSetup.encoder_source] ?? previewSetup.encoder_source
+          }}）
+        </dd>
+        <dt>映像エンコード</dt>
+        <dd v-text="previewSetup.video_encoder" />
+        <dt>前段処理</dt>
+        <dd v-text="previewSetup.preprocessor_path || '（なし）'" />
+      </dl>
+      <p v-if="previewSetup && previewSetup.warnings.length === 0" class="notice success">
+        プレビューを有効にしました。
+      </p>
+      <p
+        v-for="warning in previewSetup?.warnings ?? []"
+        :key="warning"
+        class="notice"
+        v-text="warning"
+      />
+      <button
+        class="button"
+        type="button"
+        :disabled="previewSetupBusy"
+        @click="runPreviewAutoSetup"
+      >
+        {{
+          previewSetupBusy ? '準備中…（数分かかることがあります）' : 'プレビューを使えるようにする'
+        }}
+      </button>
+          </div>
+        </div>
+        <div v-if="configs['/preview-config']" class="set-card">
+          <label v-if="'arguments' in values('/preview-config')" class="field set-argument">
+            <span>エンコーダーの引数</span>
+            <textarea v-model="configs['/preview-config']!['arguments'] as string" v-autosize rows="1" spellcheck="false" placeholder="指定なし"></textarea>
+          </label>
+          <label v-if="'preprocessor_arguments' in values('/preview-config')" class="field set-argument">
+            <span>前処理の引数</span>
+            <textarea v-model="configs['/preview-config']!['preprocessor_arguments'] as string" v-autosize rows="1" spellcheck="false" placeholder="指定なし"></textarea>
+          </label>
+        </div>
+        <details v-if="others('/preview-config', previewFields).length" class="set-card">
+          <summary>詳しい設定</summary>
+          <div class="set-grid">
+              <template v-for="key in others('/preview-config', previewFields)" :key="key">
+                <label v-if="typeof values('/preview-config')[key] === 'boolean'" class="check"><input v-model="configs['/preview-config']![key]" type="checkbox" />{{ displayName(key) }}</label>
+                <label v-else-if="typeof values('/preview-config')[key] === 'number'" class="field"><span>{{ displayName(key) }}</span><input type="number" step="any" :value="Number(values('/preview-config')[key])" @input="setNumber('/preview-config', key, $event)" /></label>
+                <label v-else class="field"><span>{{ displayName(key) }}</span><input v-model="configs['/preview-config']![key]" type="text" /></label>
+              </template>
+            </div>
+        </details>
+        <details class="set-card">
+          <summary>使用しているプログラム</summary>
+          <dl class="service-status">
+            <template v-for="key in programKeys" :key="key">
+              <template v-if="key in values('/preview-config')"><dt>{{ displayName(key) }}</dt><dd>{{ values('/preview-config')[key] || '指定なし' }}</dd></template>
+            </template>
+          </dl>
+          <p class="muted">実行ファイルは安全のため画面から変更できません。recisdb-proxy.toml で設定してください。</p>
+        </details>
+      </template>
+
+      <template v-else-if="tab === 'tuner' && configs['/tuner-config']">
+        <div class="set-columns">
+          <div class="set-card">
+            <h3>チューナーの扱い</h3>
+            <template v-for="field in present('/tuner-config', tunerBasics)" :key="field.key">
+              <label v-if="typeof values('/tuner-config')[field.key] === 'boolean'" class="set-row">
+                <span>{{ field.label }}</span>
+                <input v-model="configs['/tuner-config']![field.key]" type="checkbox" role="switch" class="set-switch" />
+              </label>
+              <label v-else class="set-row">
+                <span>{{ field.label }}</span>
+                <span class="set-number"><input type="number" step="any" :value="numberValue('/tuner-config', field)" @input="setNumber('/tuner-config', field.key, $event, field.scale)" /><small>{{ field.unit }}</small></span>
+              </label>
+            </template>
+          </div>
+          <div class="set-card">
+            <h3>開始前にためる長さ</h3>
+            <p class="muted">長いほど途切れにくく、始まりが遅くなります。</p>
+            <template v-for="field in present('/tuner-config', tunerBuffers)" :key="field.key">
+              <label v-if="typeof values('/tuner-config')[field.key] === 'boolean'" class="set-row">
+                <span>{{ field.label }}</span>
+                <input v-model="configs['/tuner-config']![field.key]" type="checkbox" role="switch" class="set-switch" />
+              </label>
+              <label v-else class="set-row">
+                <span>{{ field.label }}</span>
+                <span class="set-number"><input type="number" step="any" :value="numberValue('/tuner-config', field)" @input="setNumber('/tuner-config', field.key, $event, field.scale)" /><small>{{ field.unit }}</small></span>
+              </label>
+            </template>
+          </div>
+        </div>
+        <details class="set-card">
+          <summary>詳しい設定（再試行、信号の待ち時間、送信バッファ）</summary>
+          <div class="set-grid">
+              <template v-for="key in others('/tuner-config', [...tunerBasics, ...tunerBuffers])" :key="key">
+                <label v-if="typeof values('/tuner-config')[key] === 'boolean'" class="check"><input v-model="configs['/tuner-config']![key]" type="checkbox" />{{ displayName(key) }}</label>
+                <label v-else-if="typeof values('/tuner-config')[key] === 'number'" class="field"><span>{{ displayName(key) }}</span><input type="number" step="any" :value="Number(values('/tuner-config')[key])" @input="setNumber('/tuner-config', key, $event)" /></label>
+                <label v-else class="field"><span>{{ displayName(key) }}</span><input v-model="configs['/tuner-config']![key]" type="text" /></label>
+              </template>
+            </div>
+        </details>
+      </template>
+
+      <template v-else-if="tab === 'scan' && configs['/scan-config']">
+        <div class="set-card">
+          <h3>チャンネルスキャン</h3>
+          <div class="set-columns">
+            <div><template v-for="field in present('/scan-config', scanFields.slice(0, 3))" :key="field.key">
+              <label v-if="typeof values('/scan-config')[field.key] === 'boolean'" class="set-row">
+                <span>{{ field.label }}</span>
+                <input v-model="configs['/scan-config']![field.key]" type="checkbox" role="switch" class="set-switch" />
+              </label>
+              <label v-else class="set-row">
+                <span>{{ field.label }}</span>
+                <span class="set-number"><input type="number" step="any" :value="numberValue('/scan-config', field)" @input="setNumber('/scan-config', field.key, $event, field.scale)" /><small>{{ field.unit }}</small></span>
+              </label>
+            </template></div>
+            <div><template v-for="field in present('/scan-config', scanFields.slice(3))" :key="field.key">
+              <label v-if="typeof values('/scan-config')[field.key] === 'boolean'" class="set-row">
+                <span>{{ field.label }}</span>
+                <input v-model="configs['/scan-config']![field.key]" type="checkbox" role="switch" class="set-switch" />
+              </label>
+              <label v-else class="set-row">
+                <span>{{ field.label }}</span>
+                <span class="set-number"><input type="number" step="any" :value="numberValue('/scan-config', field)" @input="setNumber('/scan-config', field.key, $event, field.scale)" /><small>{{ field.unit }}</small></span>
+              </label>
+            </template></div>
+          </div>
+        </div>
+        <details v-if="others('/scan-config', scanFields).length" class="set-card">
+          <summary>詳しい設定</summary>
+          <div class="set-grid">
+              <template v-for="key in others('/scan-config', scanFields)" :key="key">
+                <label v-if="typeof values('/scan-config')[key] === 'boolean'" class="check"><input v-model="configs['/scan-config']![key]" type="checkbox" />{{ displayName(key) }}</label>
+                <label v-else-if="typeof values('/scan-config')[key] === 'number'" class="field"><span>{{ displayName(key) }}</span><input type="number" step="any" :value="Number(values('/scan-config')[key])" @input="setNumber('/scan-config', key, $event)" /></label>
+                <label v-else class="field"><span>{{ displayName(key) }}</span><input v-model="configs['/scan-config']![key]" type="text" /></label>
+              </template>
+            </div>
+        </details>
+      </template>
+
+      <template v-else-if="tab === 'bcas'">
+        <div class="set-columns">
+        <div class="set-card">
+      <h3>B-CASカードリーダー</h3>
+      <details>
+        <summary>選び方</summary>
+      <p class="muted">
+        カードリーダーが複数つながっている場合は、B-CASカードを挿しているものを選んでください。
+        「自動」のままだと見つかった順に接続を試すため、B-CAS以外のリーダー（銀行カード用など）が
+        あると視聴開始が数十秒遅くなったり、間違ったリーダーが選ばれることがあります。
+      </p>
+      </details>
+      <p v-if="cardReaderError" class="notice error" role="alert" v-text="cardReaderError" />
+      <p v-if="cardReaderMessage" class="notice success" v-text="cardReaderMessage" />
+      <p v-if="cardReaders && !cardReaders.selected_present" class="notice error" role="alert">
+        選択中の「{{ cardReaders.selected }}」は現在つながっていません。
+      </p>
+      <p v-if="cardReaders && cardReaders.readers.length === 0" class="muted">
+        カードリーダーが見つかりません。接続とPC/SCサービスの状態を確認してください。
+      </p>
+      <label v-else class="field"
+        ><span>使用するカードリーダー</span
+        ><select v-model="cardReaderChoice" :disabled="cardReaderBusy">
+          <option value="">自動（見つかった順に試す）</option>
+          <option v-for="name in cardReaders?.readers ?? []" :key="name" :value="name">
+            {{ name }}
+          </option>
+        </select></label
+      >
+          <button class="button small secondary" type="button" :disabled="cardReaderBusy" @click="loadCardReaders">再検出</button>
+        </div>
+        <div class="set-card boncaslink-panel">
+      <h3>BonCasLink</h3>
+      <p class="muted boncaslink-intro">接続先やリーダー名を設定します。空欄で保存すると無効になります。変更は次にチューナーを起動したときから反映されます。</p>
+      <p v-if="boncaslinkError" class="notice error" role="alert" v-text="boncaslinkError" />
+      <p v-if="boncaslinkMessage" class="notice success" role="status" v-text="boncaslinkMessage" />
+      <template v-if="boncaslink">
+        <div class="boncaslink-addresses">
+          <section class="boncaslink-address-card">
+            <h4>B25（地デジ / BS / CS）</h4>
+            <p class="boncaslink-source">現在値: {{ boncaslink.b25.value || '無効' }} · {{ sourceLabel(boncaslink.b25.source) }}</p>
+            <label class="field"><span>BonCasLink サーバー host[:port]</span><input v-model="boncaslinkB25" type="text" placeholder="例: 192.168.1.20:6900" autocomplete="off" /></label>
+            <div class="actions"><button class="button secondary" type="button" :disabled="boncaslinkBusy || !boncaslinkB25.trim()" @click="testBonCaslink('b25', boncaslinkB25)">接続テスト</button><span v-if="boncaslinkTestMessage.b25" class="muted" role="status">{{ boncaslinkTestMessage.b25 }}</span></div>
+          </section>
+        </div>
+        <section class="boncaslink-network-readers">
+          <h4>ネットワーク別カードリーダー</h4>
+          <p class="muted">CATV など B-CAS 以外のカードを使う場合、該当する NID を別の BonCasLink ポートへ割り当てられます。</p>
+          <p v-if="!boncaslinkRows.length" class="muted">個別設定はありません。</p>
+          <div v-for="(row, index) in boncaslinkRows" :key="index" class="boncaslink-row">
+            <span class="boncaslink-row-source">{{ sourceLabel(row.source) }}</span>
+            <label class="field"><span>NID（16進数）</span><input v-model="row.nid" type="text" inputmode="text" maxlength="4" placeholder="例: 0004" autocomplete="off" /></label>
+            <label class="field"><span>リーダー種別</span><select v-model="row.custom"><option :value="false">PC/SC リーダー</option><option :value="true">BonCasLink アドレス</option></select></label>
+            <label v-if="!row.custom" class="field"><span>PC/SC リーダー</span><select v-model="row.reader"><option value="">選択してください</option><option v-for="reader in boncaslink.readers" :key="reader" :value="reader">{{ reader }}</option></select></label>
+            <label v-else class="field"><span>host[:port]</span><input v-model="row.reader" type="text" placeholder="例: 192.168.1.20:6902" autocomplete="off" /></label>
+            <button class="button secondary boncaslink-remove" type="button" :disabled="boncaslinkBusy" :aria-label="'NID ' + (row.nid || '未入力') + ' の設定を削除'" @click="boncaslinkRows.splice(index, 1)">削除</button>
+          </div>
+          <div class="actions"><button class="button secondary" type="button" :disabled="boncaslinkBusy" @click="addBonCaslinkRow">NID設定を追加</button></div>
+        </section>
+      </template>
+        </div>
+        </div>
+      </template>
+
+      <template v-else-if="tab === 'encode' && configs['/tsreplace-config']">
+        <div class="set-card">
+          <label v-if="'arguments' in values('/tsreplace-config')" class="field set-argument">
+            <span>エンコーダーの引数</span>
+            <textarea v-model="configs['/tsreplace-config']!['arguments'] as string" v-autosize rows="1" spellcheck="false" placeholder="指定なし"></textarea>
+          </label>
+          <label v-if="'preprocessor_arguments' in values('/tsreplace-config')" class="field set-argument">
+            <span>前処理の引数</span>
+            <textarea v-model="configs['/tsreplace-config']!['preprocessor_arguments'] as string" v-autosize rows="1" spellcheck="false" placeholder="指定なし"></textarea>
+          </label>
+        </div>
+        <div class="set-columns">
+          <div class="set-card">
+            <template v-for="field in present('/tsreplace-config', encodeSwitches)" :key="field.key">
+              <label v-if="typeof values('/tsreplace-config')[field.key] === 'boolean'" class="set-row">
+                <span>{{ field.label }}</span>
+                <input v-model="configs['/tsreplace-config']![field.key]" type="checkbox" role="switch" class="set-switch" />
+              </label>
+              <label v-else class="set-row">
+                <span>{{ field.label }}</span>
+                <span class="set-number"><input type="number" step="any" :value="numberValue('/tsreplace-config', field)" @input="setNumber('/tsreplace-config', field.key, $event, field.scale)" /><small>{{ field.unit }}</small></span>
+              </label>
+            </template>
+          </div>
+          <div class="set-card">
+            <template v-for="field in present('/tsreplace-config', encodeNumbers)" :key="field.key">
+              <label v-if="typeof values('/tsreplace-config')[field.key] === 'boolean'" class="set-row">
+                <span>{{ field.label }}</span>
+                <input v-model="configs['/tsreplace-config']![field.key]" type="checkbox" role="switch" class="set-switch" />
+              </label>
+              <label v-else class="set-row">
+                <span>{{ field.label }}</span>
+                <span class="set-number"><input type="number" step="any" :value="numberValue('/tsreplace-config', field)" @input="setNumber('/tsreplace-config', field.key, $event, field.scale)" /><small>{{ field.unit }}</small></span>
+              </label>
+            </template>
+          </div>
+        </div>
+        <details v-if="others('/tsreplace-config', [...encodeSwitches, ...encodeNumbers]).length" class="set-card">
+          <summary>詳しい設定</summary>
+          <div class="set-grid">
+              <template v-for="key in others('/tsreplace-config', [...encodeSwitches, ...encodeNumbers])" :key="key">
+                <label v-if="typeof values('/tsreplace-config')[key] === 'boolean'" class="check"><input v-model="configs['/tsreplace-config']![key]" type="checkbox" />{{ displayName(key) }}</label>
+                <label v-else-if="typeof values('/tsreplace-config')[key] === 'number'" class="field"><span>{{ displayName(key) }}</span><input type="number" step="any" :value="Number(values('/tsreplace-config')[key])" @input="setNumber('/tsreplace-config', key, $event)" /></label>
+                <label v-else class="field"><span>{{ displayName(key) }}</span><input v-model="configs['/tsreplace-config']![key]" type="text" /></label>
+              </template>
+            </div>
+        </details>
+        <details class="set-card">
+          <summary>使用しているプログラム</summary>
+          <dl class="service-status">
+            <template v-for="key in programKeys" :key="key">
+              <template v-if="key in values('/tsreplace-config')"><dt>{{ displayName(key) }}</dt><dd>{{ values('/tsreplace-config')[key] || '指定なし' }}</dd></template>
+            </template>
+          </dl>
+          <p class="muted">実行ファイルは安全のため画面から変更できません。recisdb-proxy.toml で設定してください。</p>
+        </details>
+      </template>
+
+      <template v-else-if="tab === 'log' && configs['/log-config']">
+        <div class="set-card">
+          <h3>ログ</h3>
+          <label class="set-row"><span>ログレベル<small>保存するとすぐに反映されます</small></span><select v-model="configs['/log-config']!.level"><option v-for="lvl in LOG_LEVELS" :key="lvl" :value="lvl" v-text="lvl" /></select></label>
+          <template v-for="field in present('/log-config', logFields)" :key="field.key">
+              <label v-if="typeof values('/log-config')[field.key] === 'boolean'" class="set-row">
+                <span>{{ field.label }}</span>
+                <input v-model="configs['/log-config']![field.key]" type="checkbox" role="switch" class="set-switch" />
+              </label>
+              <label v-else class="set-row">
+                <span>{{ field.label }}</span>
+                <span class="set-number"><input type="number" step="any" :value="numberValue('/log-config', field)" @input="setNumber('/log-config', field.key, $event, field.scale)" /><small>{{ field.unit }}</small></span>
+              </label>
+            </template>
+          <p class="muted">現在適用中: {{ values('/log-config').effective_level ?? '—' }}<template v-if="values('/log-config').env_override">（RUST_LOG: {{ values('/log-config').env_override }}）</template>。出力先は起動オプション <code>--log-dir</code> で指定します。</p>
+        </div>
+      </template>
+
+      <div v-if="tab !== 'server'" class="set-foot">
+        <span class="muted" role="status">{{ message || (dirty ? '未保存の変更があります' : '変更はありません') }}</span>
+        <div class="actions">
+          <button class="button secondary" type="button" @click="load">元に戻す</button>
+          <button class="button" type="submit" :disabled="saving || !dirty">保存</button>
+        </div>
+      </div>
+    </form>
+
+    <!-- トークン入力は独自の form を持つので、外側の form に入れ子にしない。 -->
+    <div v-if="tab === 'server'" class="set-columns">
+      <div class="set-card">
       <h3>サーバー</h3>
       <p v-if="serviceError" class="notice error" role="alert" v-text="serviceError" />
       <dl v-if="service" class="service-status">
@@ -764,8 +1247,8 @@ onMounted(() => {
       <button class="button secondary" type="button" :disabled="restarting" @click="restartServer">
         {{ restarting ? '再起動中…' : 'サーバーを再起動' }}
       </button>
-    </div>
-    <div v-if="selected === '/__development'" class="panel">
+      </div>
+      <div class="set-card">
       <h3>開発版に更新</h3>
       <p class="hint">
         GitHub Actions がビルドした最新の開発版に更新します。リリース版より新しい代わりに、
@@ -832,234 +1315,8 @@ onMounted(() => {
           </tbody>
         </table>
       </div>
-    </div>
-    <div v-if="selected === '/__preview'" class="panel">
-      <h3>ブラウザプレビュー</h3>
-      <p class="muted">
-        ブラウザで映像を確認するには、エンコーダー（ffmpeg）と前段処理（tsreadex）が必要です。
-        ボタンを押すと、すでに入っていればそれを使い、無ければ自動で用意して有効にします。
-        ダウンロードとビルドを行うため、環境によっては数分かかります。
-      </p>
-      <p v-if="previewSetupError" class="notice error" role="alert" v-text="previewSetupError" />
-      <dl v-if="previewSetup" class="service-status">
-        <dt>エンコーダー</dt>
-        <dd>
-          {{ previewSetup.encoder_path }}（{{
-            encoderSourceLabel[previewSetup.encoder_source] ?? previewSetup.encoder_source
-          }}）
-        </dd>
-        <dt>映像エンコード</dt>
-        <dd v-text="previewSetup.video_encoder" />
-        <dt>前段処理</dt>
-        <dd v-text="previewSetup.preprocessor_path || '（なし）'" />
-      </dl>
-      <p v-if="previewSetup && previewSetup.warnings.length === 0" class="notice success">
-        プレビューを有効にしました。
-      </p>
-      <p
-        v-for="warning in previewSetup?.warnings ?? []"
-        :key="warning"
-        class="notice"
-        v-text="warning"
-      />
-      <button
-        class="button"
-        type="button"
-        :disabled="previewSetupBusy"
-        @click="runPreviewAutoSetup"
-      >
-        {{
-          previewSetupBusy ? '準備中…（数分かかることがあります）' : 'プレビューを使えるようにする'
-        }}
-      </button>
-    </div>
-    <div v-if="selected === '/__card-reader'" class="panel">
-      <h3>B-CASカードリーダー</h3>
-      <p class="muted">
-        カードリーダーが複数つながっている場合は、B-CASカードを挿しているものを選んでください。
-        「自動」のままだと見つかった順に接続を試すため、B-CAS以外のリーダー（銀行カード用など）が
-        あると視聴開始が数十秒遅くなったり、間違ったリーダーが選ばれることがあります。
-      </p>
-      <p v-if="cardReaderError" class="notice error" role="alert" v-text="cardReaderError" />
-      <p v-if="cardReaderMessage" class="notice success" v-text="cardReaderMessage" />
-      <p v-if="cardReaders && !cardReaders.selected_present" class="notice error" role="alert">
-        選択中の「{{ cardReaders.selected }}」は現在つながっていません。
-      </p>
-      <p v-if="cardReaders && cardReaders.readers.length === 0" class="muted">
-        カードリーダーが見つかりません。接続とPC/SCサービスの状態を確認してください。
-      </p>
-      <label v-else class="field"
-        ><span>使用するカードリーダー</span
-        ><select v-model="cardReaderChoice" :disabled="cardReaderBusy">
-          <option value="">自動（見つかった順に試す）</option>
-          <option v-for="name in cardReaders?.readers ?? []" :key="name" :value="name">
-            {{ name }}
-          </option>
-        </select></label
-      >
-      <div class="actions">
-        <button
-          class="button secondary"
-          type="button"
-          :disabled="cardReaderBusy"
-          @click="loadCardReaders"
-        >
-          再検出
-        </button>
-        <button class="button" type="button" :disabled="cardReaderBusy" @click="saveCardReader">
-          保存
-        </button>
       </div>
-      <p class="muted">変更は次にチューナーを開いたときから反映されます。</p>
     </div>
-    <div v-if="selected === '/__boncaslink'" class="panel boncaslink-panel">
-      <h3>BonCasLink</h3>
-      <p class="muted">接続先やリーダー名を設定します。空欄で保存すると無効になります。変更は次にチューナーを起動したときから反映されます。</p>
-      <p v-if="boncaslinkError" class="notice error" role="alert" v-text="boncaslinkError" />
-      <p v-if="boncaslinkMessage" class="notice success" role="status" v-text="boncaslinkMessage" />
-      <template v-if="boncaslink">
-        <div class="boncaslink-addresses">
-          <section class="boncaslink-address-card">
-            <h4>B25（地デジ / BS / CS）</h4>
-            <p class="boncaslink-source">現在値: {{ boncaslink.b25.value || '無効' }} · {{ sourceLabel(boncaslink.b25.source) }}</p>
-            <label class="field"><span>BonCasLink サーバー host[:port]</span><input v-model="boncaslinkB25" type="text" placeholder="例: 192.168.1.20:6900" autocomplete="off" /></label>
-            <div class="actions"><button class="button secondary" type="button" :disabled="boncaslinkBusy || !boncaslinkB25.trim()" @click="testBonCaslink('b25', boncaslinkB25)">接続テスト</button><span v-if="boncaslinkTestMessage.b25" class="muted" role="status">{{ boncaslinkTestMessage.b25 }}</span></div>
-          </section>
-        </div>
-        <section class="boncaslink-network-readers">
-          <h4>ネットワーク別カードリーダー</h4>
-          <p class="muted">CATV など B-CAS 以外のカードを使う場合、該当する NID を別の BonCasLink ポートへ割り当てられます。</p>
-          <p v-if="!boncaslinkRows.length" class="muted">個別設定はありません。</p>
-          <div v-for="(row, index) in boncaslinkRows" :key="index" class="boncaslink-row">
-            <span class="boncaslink-row-source">{{ sourceLabel(row.source) }}</span>
-            <label class="field"><span>NID（16進数）</span><input v-model="row.nid" type="text" inputmode="text" maxlength="4" placeholder="例: 0004" autocomplete="off" /></label>
-            <label class="field"><span>リーダー種別</span><select v-model="row.custom"><option :value="false">PC/SC リーダー</option><option :value="true">BonCasLink アドレス</option></select></label>
-            <label v-if="!row.custom" class="field"><span>PC/SC リーダー</span><select v-model="row.reader"><option value="">選択してください</option><option v-for="reader in boncaslink.readers" :key="reader" :value="reader">{{ reader }}</option></select></label>
-            <label v-else class="field"><span>host[:port]</span><input v-model="row.reader" type="text" placeholder="例: 192.168.1.20:6902" autocomplete="off" /></label>
-            <button class="button secondary boncaslink-remove" type="button" :disabled="boncaslinkBusy" :aria-label="'NID ' + (row.nid || '未入力') + ' の設定を削除'" @click="boncaslinkRows.splice(index, 1)">削除</button>
-          </div>
-          <div class="actions"><button class="button secondary" type="button" :disabled="boncaslinkBusy" @click="addBonCaslinkRow">NID設定を追加</button></div>
-        </section>
-        <div class="actions"><button class="button" type="button" :disabled="boncaslinkBusy" @click="saveBonCaslink">{{ boncaslinkBusy ? '保存中…' : '保存' }}</button></div>
-      </template>
-    </div>
-    <p v-if="message" class="notice success" v-text="message" />
-    <p v-if="error" class="notice error" role="alert" v-text="error" />
-    <form v-if="!isStandaloneCategory" class="panel settings-form" @submit.prevent="save">
-      <h3 v-text="label" />
-      <template v-if="isEpg">
-        <section class="panel epg-status" aria-labelledby="epg-status-title">
-          <h4 id="epg-status-title">EPG状態 <span>{{ epgStatus?.active ? '取得中' : '待機中' }}</span></h4>
-          <div v-if="epgReasonGroups.length" class="muted" role="status"><p>取得を延期・終了した理由</p><ul><li v-for="group in epgReasonGroups" :key="group.code"><span class="epg-reason-main">{{ epgReasonLabel(group.reasons[0]) }}</span><span class="epg-reason-networks"><span v-for="(reason, index) in group.reasons" :key="index">{{ epgReasonNetworkText(reason) }}</span><span v-if="group.count > group.reasons.length">ほか{{ group.count - group.reasons.length }}系統</span></span></li></ul></div>
-          <dl v-if="epgStatus?.state && typeof epgStatus.state === 'object'" class="service-status"><dt>最終取得</dt><dd>{{ formatEpoch(latestScanCompletedAt(epgStatus.states)) }}</dd><dt>番組情報</dt><dd>{{ formatEpoch(epgStateValue('coverageUntil')) }}</dd></dl>
-        </section>
-        <p class="hint">番組表を自動更新します。録画・視聴を優先し、設定変更は次回の判定から反映されます。</p>
-        <label class="check"><input v-model="config.enabled" type="checkbox" /><span>EPG自動取得を有効にする</span></label>
-        <label class="check"><input v-model="config.autoTunerScanEnabled" type="checkbox" /><span>チューナーを自動起動してEPGを収集する</span></label>
-        <p class="hint">OFF にすると、番組表のためだけにチューナーを起動することをやめます。視聴・録画でチューナーが開いているあいだは、そのまま番組表も一緒に取り込みます。</p>
-        <fieldset>
-          <legend>更新方針とプリセット</legend>
-          <p class="muted">組み込み初期値 → 全体設定 → プリセット → 物理チューナー個別設定の順に上書きされます。プリセットで空欄の項目は全体設定の値が使われます。</p>
-          <div class="table-region epg-preset-table-region" role="region" aria-label="EPGプリセット一覧" tabindex="0">
-            <table class="data-table epg-preset-table">
-              <thead><tr><th>プリセット名</th><th>説明</th><th>更新頻度</th><th>維持日数</th><th>CPU延期上限</th><th>チューナー自動起動収集</th><th>操作</th></tr></thead>
-              <tbody>
-                <tr v-if="epgEffective?.effective" class="epg-effective-row">
-                  <td data-label="プリセット名"><strong>現在有効な設定</strong></td>
-                  <td data-label="説明">APIの実効値</td>
-                  <td data-label="更新頻度">{{ effectiveValue('target_refresh_secs', 'seconds') }}</td>
-                  <td data-label="維持日数">{{ effectiveValue('target_future_coverage_hours', 'hours') }}</td>
-                  <td data-label="CPU延期上限">{{ effectiveValue('cpu_soft_limit_percent', 'percent') }}</td>
-                  <td data-label="チューナー自動起動収集">{{ effectiveValue('auto_tuner_scan_enabled', 'boolean') }}</td>
-                  <td data-label="操作">—</td>
-                </tr>
-                <tr v-for="preset in epgPresets" :key="String(preset.id)" :class="{ 'is-selected': selectedEpgPreset === Number(preset.id) }">
-                  <td data-label="プリセット名"><span class="epg-preset-name"><strong v-text="String(preset.name)" /><span v-if="preset.is_system" class="badge">おすすめ</span><span v-if="selectedEpgPreset === Number(preset.id)" class="badge">使用中</span></span><label class="epg-toggle"><input type="checkbox" role="switch" :checked="selectedEpgPreset === Number(preset.id)" :aria-label="`${String(preset.name)}を使用`" @change="onEpgPresetToggle(Number(preset.id), $event)" /><span aria-hidden="true" /></label></td>
-                  <td data-label="説明" v-text="String(preset.description ?? '')" />
-                  <td data-label="更新頻度">{{ presetValue(preset.target_refresh_secs, 'seconds') }}</td>
-                  <td data-label="維持日数">{{ presetValue(preset.target_future_coverage_hours, 'hours') }}</td>
-                  <td data-label="CPU延期上限">{{ presetValue(preset.cpu_soft_limit_percent, 'percent') }}</td>
-                  <td data-label="チューナー自動起動収集">{{ presetValue(preset.autoTunerScanEnabled, 'boolean') }}</td>
-                  <td data-label="操作"><span class="actions epg-preset-actions"><button class="button secondary" type="button" :disabled="Boolean(preset.is_system)" @click="editEpgPreset(preset)">{{ preset.is_system ? '複製して編集' : '編集' }}</button><button class="button secondary" type="button" @click="duplicateEpgPreset(preset)">複製</button><button v-if="!preset.is_system" class="button secondary" type="button" @click="deleteEpgPreset(preset)">削除</button></span></td>
-                </tr>
-                <tr :class="{ 'is-selected': selectedEpgPreset === null }">
-                  <td data-label="プリセット名"><span class="epg-preset-name"><strong>プリセットなし</strong><span v-if="selectedEpgPreset === null" class="badge">使用中</span></span><label class="epg-toggle"><input type="checkbox" role="switch" :checked="selectedEpgPreset === null" aria-label="プリセットなし（全体設定のみ）を使用" @change="selectedEpgPreset = null" /><span aria-hidden="true" /></label></td>
-                  <td data-label="説明">全体設定のみ</td><td data-label="更新頻度">{{ presetValue(null, 'seconds') }}</td><td data-label="維持日数">{{ presetValue(null, 'hours') }}</td><td data-label="CPU延期上限">{{ presetValue(null, 'percent') }}</td><td data-label="チューナー自動起動収集">{{ presetValue(null, 'boolean') }}</td><td data-label="操作">—</td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-          <div class="actions"><button class="button secondary" type="button" @click="startCreateEpgPreset">新規作成</button><a class="button secondary" href="#bondrivers">チューナー個別設定を開く</a></div>
-          <p class="muted">プリセットを物理チューナーへ割り当てる場合は、<a href="#bondrivers">BonDriver（チューナー個別設定）</a>から設定します。</p>
-        </fieldset>
-        <section class="epg-presets" aria-labelledby="epg-presets-title">
-          <h4 id="epg-presets-title">プリセットを編集</h4>
-          <div v-if="editingPreset" class="panel preset-editor">
-            <h5>{{ creatingPreset ? '新しいプリセット' : `プリセット編集: ${String(editingPreset.name)}` }}</h5>
-            <label class="field"><span>名前</span><input v-model="editingPreset.name" type="text" /></label>
-            <label class="field"><span>説明</span><textarea :value="String(editingPreset.description ?? '')" rows="2" @input="updatePresetText('description', $event)" /></label>
-            <fieldset v-for="group in presetGroups" :key="group.label"><legend>{{ group.label }}</legend><div class="epg-friendly-grid"><label v-for="key in group.keys" :key="key" class="field"><span>{{ presetLabels[key] }} <small v-if="editingPreset[key] === null">（全体設定を使用）</small></span><input v-if="typeof editingPreset[key] === 'boolean'" v-model="editingPreset[key]" type="checkbox" /><input v-else :value="editingPreset[key] ?? ''" :placeholder="editingPreset[key] === null ? presetPlaceholder(key) : undefined" type="number" min="0" @input="updatePresetNumber(key, $event)" /><button v-if="editingPreset[key] !== null && key !== 'enabled'" class="button secondary" type="button" @click="clearPresetValue(key)">全体設定に戻す</button></label></div></fieldset>
-            <div class="actions"><button class="button" type="button" @click="saveEpgPreset">保存</button><button class="button secondary" type="button" @click="editingPreset = null; creatingPreset = false">キャンセル</button></div>
-          </div>
-        </section>
-        <div class="epg-friendly-grid">
-          <label class="field"><span>更新頻度</span><select v-model.number="config.target_refresh_secs"><option :value="3600">約1時間</option><option :value="21600">約6時間</option><option :value="43200">約12時間</option></select></label>
-          <label class="field"><span>何日先まで維持</span><select v-model.number="config.target_future_coverage_hours"><option :value="72">3日</option><option :value="168">7日</option><option :value="336">14日</option></select></label>
-        </div>
-        <label class="check"><input v-model="config.prefer_local" type="checkbox" /><span>ローカルチューナーを優先</span></label>
-        <div class="epg-setting-help"><p><strong>候補再評価間隔</strong>：候補を再評価する間隔。スキャン終了時は即座に再評価する。</p><p><strong>起動待ち時間とばらつき</strong>：起動直後に一斉にスキャンを始めないための待ち時間とばらつき。</p><p><strong>録画・視聴の優先</strong>：EPGは最低優先度で動作し、録画・視聴の要求が来たら取得を中断して譲る。</p></div>
-        <div class="epg-friendly-grid">
-          <label class="field"><span>候補再評価間隔(秒)</span><input v-model.number="config.scheduler_interval_secs" type="number" min="1" /></label>
-          <label class="field"><span>起動待ち(秒)</span><input v-model.number="config.startup_delay_secs" type="number" min="0" /></label>
-          <label class="field"><span>起動ばらつき(秒)</span><input v-model.number="config.startup_jitter_secs" type="number" min="0" /></label>
-        </div>
-        <details><summary>エキスパート設定</summary>
-          <p class="muted">秒単位の値。推奨: 最小30秒 / 通常180秒 / 最大600秒 / 無受信タイムアウト90秒。</p>
-          <div class="epg-friendly-grid"><label class="field"><span>最小滞在(秒)</span><input v-model.number="config.min_dwell_secs" type="number" min="1" /></label><label class="field"><span>通常滞在(秒)</span><input v-model.number="config.normal_dwell_secs" type="number" min="1" /></label><label class="field"><span>最大滞在(秒)</span><input v-model.number="config.max_dwell_secs" type="number" min="1" /></label><label class="field"><span>CPU上限(%)</span><input v-model.number="config.cpu_hard_limit_percent" type="number" min="1" max="100" /></label></div>
-        </details>
-        <p class="muted">この設定では、録画と視聴を優先し、最大{{ config.max_concurrent_scans }}台の取得チューナーを使います。</p>
-      </template>
-      <template v-else-if="isGuide">
-        <p class="hint">番組表を開いたときの初期表示地域です。自動は番組のある地域のうち都道府県コードが最も若い地域を選びます。</p>
-        <label class="field"><span>初期表示地域</span><select v-model="guideDefaultRegion">
-          <option :value="null">自動 (都道府県コードが最も若い地域)</option>
-          <option value="*">すべての地域</option>
-          <option v-for="region in guideRegions" :key="String(region.name)" :value="String(region.name)">{{ String(region.name) }}</option>
-        </select></label>
-      </template>
-      <template v-for="[key, value] in entries" v-else :key="key">
-        <label v-if="typeof value === 'boolean'" class="check"
-          ><input v-model="config[key]" type="checkbox" :disabled="protectedKeys.has(key)" /><span
-            v-text="displayName(key)"
-        /></label>
-        <label v-else-if="key === 'level'" class="field"
-          ><span v-text="displayName(key)" /><select v-model="config[key]">
-            <option v-for="lvl in LOG_LEVELS" :key="lvl" :value="lvl" v-text="lvl" /></select
-        ></label>
-        <label v-else class="field"
-          ><span v-text="displayName(key)" /><input
-            v-if="typeof value === 'number'"
-            :value="Number(value)"
-            :disabled="protectedKeys.has(key)"
-            type="number"
-            step="any"
-            @input="updateNumber(key, $event)" /><input
-            v-else
-            v-model="config[key]"
-            :disabled="protectedKeys.has(key)"
-            type="text"
-        /></label>
-      </template>
-      <p v-if="selected === '/log-config'" class="muted">
-        ログレベルは保存すると即座に反映されます（再起動不要）。保持日数を超えた古いログは保存時に削除されます。出力先ディレクトリは起動オプション
-        <code>--log-dir</code> で指定します。RUST_LOG
-        が設定されている間は、そちらが起動時のレベルとして優先されます。
-      </p>
-      <p v-else class="muted">
-        実行ファイルのパスは安全上の理由で画面から変更できません。recisdb-proxy.tomlで設定してください。
-      </p>
-      <button class="button" type="submit">保存</button>
-    </form>
   </section>
 </template>
 
@@ -1108,7 +1365,8 @@ onMounted(() => {
 
 .boncaslink-addresses {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: minmax(0, 1fr);
+  margin-bottom: 8px;
   gap: 12px;
 }
 
@@ -1134,7 +1392,7 @@ onMounted(() => {
 
 .boncaslink-row {
   display: grid;
-  grid-template-columns: max-content minmax(5rem, 0.7fr) minmax(9rem, 1fr) minmax(0, 2fr) auto;
+  grid-template-columns: repeat(auto-fit, minmax(8rem, 1fr));
   align-items: end;
   gap: 8px;
   padding: 8px 0;
@@ -1178,4 +1436,76 @@ onMounted(() => {
   }
 }
 
+
+.settings-view h2 { margin: 0 0 8px; }
+
+.set-tabs { display: flex; flex-wrap: wrap; gap: 2px; margin-bottom: 12px; border-bottom: 2px solid var(--border); }
+.set-tabs button {
+  min-height: 40px; margin-bottom: -2px; padding: 0 12px; border: 0; border-bottom: 3px solid transparent;
+  background: none; color: var(--text); font: inherit; font-weight: 600; cursor: pointer;
+}
+.set-tabs button[aria-selected='true'] { border-bottom-color: var(--accent); color: var(--accent); font-weight: 800; }
+.set-tab-short { display: none; }
+
+.set-panel { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.set-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; align-items: start; }
+.set-columns > div { min-width: 0; }
+.set-card { min-width: 0; padding: 12px 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); }
+.set-card h3 { margin: 0 0 4px; font-size: 1.02rem; }
+.set-card > summary { cursor: pointer; font-weight: 700; }
+.set-card[open] > summary { margin-bottom: 8px; }
+
+.set-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 44px; border-top: 1px solid var(--border); }
+.set-row:first-child, h3 + .set-row, div > .set-row:first-of-type { border-top: 0; }
+.set-row > span:first-child { min-width: 0; }
+.set-row small { display: block; color: var(--muted); font-size: 0.8rem; }
+.set-row select { flex: 0 1 190px; min-width: 0; }
+.set-number { display: flex; flex: 0 0 auto; align-items: center; gap: 6px; }
+.set-number input { width: 96px; text-align: right; }
+.set-number small { width: 1.8em; }
+
+.set-row select,
+.set-number input {
+  min-height: 34px; box-sizing: border-box; padding: 0 8px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--surface); color: var(--text); font: inherit;
+}
+.boncaslink-panel .muted { margin: 4px 0; }
+
+.set-switch {
+  appearance: none; position: relative; flex: 0 0 44px; width: 44px; height: 24px; margin: 0;
+  border-radius: 12px; background: var(--muted); cursor: pointer;
+}
+.set-switch::after { content: ''; position: absolute; top: 3px; left: 3px; width: 18px; height: 18px; border-radius: 50%; background: #fff; }
+.set-switch:checked { background: var(--accent); }
+.set-switch:checked::after { left: 23px; }
+
+.set-argument textarea {
+  width: 100%; box-sizing: border-box; resize: none; overflow: hidden; padding: 8px 10px;
+  border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text);
+  font-family: ui-monospace, monospace; font-size: 0.86rem; line-height: 1.5; overflow-wrap: anywhere;
+}
+.set-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 0 12px; }
+
+.epg-status { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; }
+.epg-status details { flex: 1 0 100%; }
+
+.set-foot {
+  position: sticky; bottom: 0; z-index: 1; display: flex; align-items: center; justify-content: space-between;
+  gap: 10px; padding: 8px 0; background: var(--bg);
+}
+
+@media (max-width: 700px) {
+  .set-tabs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; margin-bottom: 8px; border: 0; }
+  .set-tabs button {
+    min-height: 36px; margin: 0; padding: 0 2px; border: 1px solid var(--border); border-radius: 8px;
+    background: var(--surface); font-size: 0.82rem;
+  }
+  .set-tabs button[aria-selected='true'] { border-color: var(--accent); background: var(--accent); color: #fff; }
+  .set-tab-long { display: none; }
+  .set-tab-short { display: inline; }
+  .set-columns { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .set-card { padding: 8px 12px; }
+  .set-row small:not(.set-number small) { display: none; }
+  .set-card > p.muted, .set-card > div > p.muted.boncaslink-intro { display: none; }
+}
 </style>

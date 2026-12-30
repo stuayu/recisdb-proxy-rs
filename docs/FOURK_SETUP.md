@@ -148,7 +148,9 @@ px4daemon 以外の環境 (Windows の BonDriver、BonDriverProxyEx 経由) で�
 搬送波ごとに別の BonDriver を開き、recisdb-proxy が合成する。
 
 - **チューナーパス:** `tsmfbond:<空間>/<ch1>,<ch2>,<ch3>|<BonDriver 1>|<BonDriver 2>|<BonDriver 3>`
-  を `bon_drivers.dll_path` に登録する。
+  を `bon_drivers.dll_path` に登録する。ダッシュボードでは「BonDriver」タブの
+  「＋ BS8K合成」から、空間と搬送波ごとのチャンネル・DLL パスを入力すれば
+  この形式の文字列を組み立てて保存する (形式が崩れたパスは登録時に 400 になる)。
   - `<空間>/<chN>` は N 本目の BonDriver で選局する空間・チャンネルの番号。
     各チャンネルは **TSMF ヘッダーを含む全スロットをそのまま出すもの** で
     なければならない (TSMF の TS 選択や TLV への組み直しをすると合成できない)。

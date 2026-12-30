@@ -201,7 +201,7 @@ fn read_log_file_for_download(log_dir: &StdPath, name: &str) -> Result<Vec<u8>, 
 }
 
 /// `GET /api/log-config` — current log level/retention (`log_config` table,
-/// `database/mod.rs` migration 022), for the dashboard's "設定 > ログ出力"
+/// `database/mod.rs` migration 022), for the dashboard's "設定 > ログ"
 /// panel.
 pub async fn get_log_config(
     State(web_state): State<Arc<WebState>>,
