@@ -693,7 +693,17 @@ impl SharedEncoder {
     ) -> std::io::Result<Arc<Self>> {
         let label = format!("{:?}", key.channel_key);
 
-        let (stdin, stdout, children) = match plan_spawn(&cfg, &key.sids)? {
+        let mut plan = plan_spawn(&cfg, &key.sids)?;
+        // 4K/8K の HLG は、SDR にしないと薄く見える。
+        if tuner.is_hlg_video() {
+            if let SpawnPlan::Single { enc_args } | SpawnPlan::TwoStage { enc_args, .. } = &mut plan {
+                if crate::mmt_si::colour::add_hlg_to_sdr(enc_args) {
+                    info!("[SharedEncoder {:?}] HLG→SDR の変換を追加", key.channel_key);
+                }
+            }
+        }
+
+        let (stdin, stdout, children) = match plan {
             SpawnPlan::Single { enc_args } => spawn_single(&cfg.command_path, &enc_args, &label)?,
             SpawnPlan::TwoStage { pre_args, enc_args } => spawn_two_stage(
                 cfg.preprocessor()

@@ -6,6 +6,7 @@
 //! 解析は同梱の libaribtlv (`vendor/aribtlv`、MIT) が行う。
 
 mod mux;
+pub(crate) mod colour;
 mod synth;
 
 use std::ffi::c_void;
@@ -47,6 +48,12 @@ impl MmtSi {
             return Err(std::io::Error::other("MMT-SI parser could not be created"));
         }
         Ok(Self { parser, synth })
+    }
+
+    /// 放送が映像を SDR と示しているか。
+    pub fn sdr_video(&self) -> bool {
+        // SAFETY: `synth` は `&self` の間は書き換わらない。
+        unsafe { &*self.synth }.sdr_video()
     }
 
     /// 映像と音声も TS に詰める (再符号化はしない)。TLV は復号済みであること。

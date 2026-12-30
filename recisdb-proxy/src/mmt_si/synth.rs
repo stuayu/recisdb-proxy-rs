@@ -90,6 +90,10 @@ pub struct SiSynthesizer {
 }
 
 impl SiSynthesizer {
+    pub fn sdr_video(&self) -> bool {
+        self.muxer.sdr_video()
+    }
+
     pub(super) fn record(&mut self, kind: i32, data: &[u8]) {
         let mut r = Reader(data);
         match kind {
@@ -261,6 +265,7 @@ fn parse_mpt(r: &mut Reader) -> Option<(u16, Vec<Track>)> {
             video: r.u8()? != 0,
             component_tag: r.u8()?,
             surround_22_2: r.u8()? != 0,
+            transfer: r.u8()?,
             pid: 0,
         });
     }

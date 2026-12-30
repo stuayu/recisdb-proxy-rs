@@ -16,6 +16,8 @@ pub(super) struct Track {
     pub component_tag: u8,
     /// 22.2ch。多くのデコーダーが扱えない。
     pub surround_22_2: bool,
+    /// 映像の伝達特性 (MH-映像コンポーネント記述子)。1〜3 は SDR、5 は HLG。0 は不明。
+    pub transfer: u8,
     pub pid: u16,
 }
 
@@ -43,6 +45,12 @@ impl Muxer {
         }
         self.services.insert(service_id, tracks);
         true
+    }
+
+    /// MPT が映像を SDR と示しているか。不明は `false` (4K/8K の放送は HLG)。
+    pub fn sdr_video(&self) -> bool {
+        let mut videos = self.services.values().flatten().filter(|t| t.video).peekable();
+        videos.peek().is_some() && videos.all(|t| (1..=3).contains(&t.transfer))
     }
 
     /// PMT の本体 (PCR_PID から)。
@@ -172,6 +180,7 @@ mod tests {
             video,
             component_tag: id as u8,
             surround_22_2,
+            transfer: 0,
             pid: 0,
         }
     }

@@ -550,6 +550,8 @@ pub struct SharedTuner {
     packets_received: AtomicU64,
     /// Runtime status of the 4K MMT/TLV converter, if this reader uses one.
     mmt_active: AtomicBool,
+    /// The broadcast describes its 4K/8K video as SDR (HLG otherwise).
+    mmt_sdr: AtomicBool,
     /// This entry's reservation against its DLL's `max_instances` capacity
     /// (docs/TUNER_PIPELINE_REDESIGN.md P1b), if it currently holds one.
     ///
@@ -616,6 +618,7 @@ impl SharedTuner {
             lock: TunerLock::new(),
             packets_received: AtomicU64::new(0),
             mmt_active: AtomicBool::new(false),
+            mmt_sdr: AtomicBool::new(false),
             slot: std::sync::Mutex::new(None),
             start_claim: Default::default(),
             route_change_notify,
@@ -941,6 +944,11 @@ impl SharedTuner {
     /// the remux made by `crate::mmt_si`.
     pub fn is_mmt_tlv(&self) -> bool {
         self.mmt_active.load(Ordering::Relaxed)
+    }
+
+    /// Whether an SDR output made from this tuner needs HLG tone mapping.
+    pub fn is_hlg_video(&self) -> bool {
+        self.is_mmt_tlv() && !self.mmt_sdr.load(Ordering::Relaxed)
     }
 
     /// Whether the TS broadcast has no playable video: a bonded tune that
@@ -1538,6 +1546,7 @@ impl SharedTuner {
         shared
             .mmt_active
             .store(startup_config.mmt_tlv.is_some(), Ordering::Relaxed);
+        shared.mmt_sdr.store(false, Ordering::Relaxed);
         // 復号できない合成受信は、番組情報だけを組み立てる。
         let mut mmt = match startup_config.mmt_tlv.as_ref() {
             Some(cfg) => match if cfg.withhold_raw_tlv {
@@ -1957,6 +1966,9 @@ impl SharedTuner {
                         continue;
                     }
                     let converted;
+                    if let Some(parser) = mmt.as_ref() {
+                        shared.mmt_sdr.store(parser.sdr_video(), Ordering::Relaxed);
+                    }
                     let raw: &[u8] = match mmt.as_mut() {
                         Some(parser) => match parser.push(tlv) {
                             Ok(ts) => {
