@@ -78,6 +78,9 @@ pub struct HttpStreamStats {
     bytes_at_last_flush: AtomicU64,
     /// Millis since `started` at the last flush.
     last_flush_ms: AtomicU64,
+    /// Cumulative `RecvError::Lagged` chunk count for this connection.
+    /// Reported via `update_stats`'s `loss_broadcast_lag_chunks`.
+    lagged_chunks: AtomicU64,
     started: Instant,
 }
 
@@ -92,14 +95,15 @@ impl HttpStreamStats {
             bytes_total: AtomicU64::new(0),
             bytes_at_last_flush: AtomicU64::new(0),
             last_flush_ms: AtomicU64::new(0),
+            lagged_chunks: AtomicU64::new(0),
             started: Instant::now(),
         }
     }
 
     /// Record a chunk handed to the client. Returns the flush payload
-    /// (packets sent, Mbps over the interval) when at least a second has
-    /// passed since the last one, otherwise `None`.
-    fn record(&self, len: usize) -> Option<(u64, f64)> {
+    /// (packets sent, Mbps over the interval, cumulative lagged chunk count)
+    /// when at least a second has passed since the last one, otherwise `None`.
+    fn record(&self, len: usize) -> Option<(u64, f64, u64)> {
         let total = self.bytes_total.fetch_add(len as u64, Ordering::Relaxed) + len as u64;
 
         let now_ms = self.started.elapsed().as_millis() as u64;
@@ -124,7 +128,11 @@ impl HttpStreamStats {
         let delta_bytes = total.saturating_sub(previous);
         let mbps = (delta_bytes as f64 * 8.0) / (elapsed_ms as f64 * 1000.0);
 
-        Some((total / TS_PACKET_SIZE as u64, mbps))
+        Some((
+            total / TS_PACKET_SIZE as u64,
+            mbps,
+            self.lagged_chunks.load(Ordering::Relaxed),
+        ))
     }
 }
 
@@ -156,6 +164,12 @@ pub struct HttpStreamSession {
     disconnect_reason: Arc<Mutex<Option<String>>>,
     /// 配信元の信号強度の取得元。登録後に [`Self::set_signal_source`] で渡す。
     signal_source: Arc<std::sync::OnceLock<SignalSource>>,
+}
+
+impl HttpStreamStats {
+    fn record_lagged(&self, n: u64) {
+        self.lagged_chunks.fetch_add(n, Ordering::Relaxed);
+    }
 }
 
 impl HttpStreamSession {
@@ -266,6 +280,12 @@ impl HttpStreamSession {
         }
     }
 
+    /// Account for `n` chunks skipped via `RecvError::Lagged` on this
+    /// connection, for the next `update_stats` flush (cumulative).
+    pub fn record_lagged(&self, n: u64) {
+        self.stats.record_lagged(n);
+    }
+
     /// Account for a chunk sent to the client, flushing to the registry at
     /// most once a second (see [`HttpStreamStats`]).
     pub fn record_sent(&self, len: usize) {
@@ -276,7 +296,7 @@ impl HttpStreamSession {
                 registry.mark_first_data(id).await;
             });
         }
-        let Some((packets_sent, mbps)) = self.stats.record(len) else {
+        let Some((packets_sent, mbps, lagged_chunks)) = self.stats.record(len) else {
             return;
         };
 
@@ -284,12 +304,27 @@ impl HttpStreamSession {
         let id = self.id;
         let signal = self.signal_source.get().map_or(0.0, |source| source());
         tokio::spawn(async move {
-            // The loss counters stay at their defaults: an HTTP stream reads
-            // an already-shared broadcast, so the per-client drop accounting
-            // the BNDP session does (its own bounded write queue) has no
-            // equivalent here. Signal level comes from the stream's source.
+            // `loss_broadcast_lag_chunks` is the one loss counter with an
+            // HTTP equivalent: this connection's cumulative
+            // `RecvError::Lagged` chunk count. The others stay at their
+            // defaults: an HTTP stream reads an already-shared broadcast,
+            // so the per-client drop accounting the BNDP session does (its
+            // own bounded write queue) has no equivalent here. Signal level
+            // comes from the stream's source.
             registry
-                .update_stats(id, signal, packets_sent, 0, 0, 0, mbps, 0, 0, 0, Vec::new())
+                .update_stats(
+                    id,
+                    signal,
+                    packets_sent,
+                    0,
+                    0,
+                    0,
+                    mbps,
+                    lagged_chunks,
+                    0,
+                    0,
+                    Vec::new(),
+                )
                 .await;
             registry
                 .push_metrics_sample(id, chrono::Utc::now().timestamp_millis(), mbps, 0.0, signal)
@@ -469,6 +504,17 @@ mod tests {
     }
 
     #[test]
+    fn stats_report_cumulative_lagged_chunks() {
+        let stats = HttpStreamStats::new();
+        stats.record_lagged(3);
+        stats.record_lagged(2);
+        stats.last_flush_ms.store(0, Ordering::Relaxed);
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let (_, _, lagged) = stats.record(TS_PACKET_SIZE).expect("a flush is due");
+        assert_eq!(lagged, 5);
+    }
+
+    #[test]
     fn stats_flush_at_most_once_per_second() {
         let stats = HttpStreamStats::new();
         // The first chunks land inside the initial second and report nothing.
@@ -478,7 +524,8 @@ mod tests {
         stats.last_flush_ms.store(0, Ordering::Relaxed);
         std::thread::sleep(std::time::Duration::from_millis(1100));
 
-        let (packets, mbps) = stats.record(TS_PACKET_SIZE).expect("a flush is due");
+        let (packets, mbps, lagged) = stats.record(TS_PACKET_SIZE).expect("a flush is due");
+        assert_eq!(lagged, 0);
         assert_eq!(packets, 2);
         assert!(mbps > 0.0);
     }

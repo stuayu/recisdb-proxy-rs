@@ -7,17 +7,19 @@ use recisdb_protocol::tlv_align::TlvAligner;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::file_log;
+
 /// TS packet size.
 pub const TS_PACKET_SIZE: usize = 188;
 
-/// Size of the ring buffer: 188 × 1024 × 100 = **18.4 MiB (19.25 MB)**.
+/// Size of the ring buffer: 188 × 1024 × 256 = **47 MiB (49.29 MB)**.
 ///
-/// Roughly 9 seconds at 16 Mbps, 6 at 24 Mbps. This is how much network
-/// hiccup the client can absorb on its own before the consumer-side resync
-/// starts discarding, so it is the number to size a site-to-site link against.
-/// (The comment here used to claim 100 MB, which is what the packet count
-/// multiplies out to only if you forget the 188.)
-pub const RING_BUFFER_SIZE: usize = TS_PACKET_SIZE * 1024 * 100;
+/// Sized so the server's recording prefill (33 Mbps × 6 s × 1.5 ≈ 37 MB)
+/// fits whole: a recording start must not drop the head of the prefill
+/// just because the ring could not hold it. At 16 Mbps this is also roughly
+/// 24.6 s of absorbable network hiccup before the consumer-side resync
+/// starts discarding.
+pub const RING_BUFFER_SIZE: usize = TS_PACKET_SIZE * 1024 * 256;
 
 /// When the consumer has fallen so far behind that the buffer is full, it
 /// resyncs to near-live by keeping only this many freshest bytes (~3 MB ≈
@@ -356,7 +358,7 @@ impl TsRingBuffer {
     /// Consumer-side drop-oldest. When the buffer is full because the consumer
     /// fell behind (so the producer is dropping the newest data in `write`),
     /// skip stale bytes so reading resumes near-live instead of lagging by the
-    /// whole 100 MB buffer depth. Only the consumer calls this and only it ever
+    /// whole ring depth. Only the consumer calls this and only it ever
     /// moves `read_pos`, so it is race-free (unlike a producer-driven
     /// drop-oldest). Skipped bytes are added to `dropped_bytes()`.
     ///
@@ -396,7 +398,15 @@ impl TsRingBuffer {
         }
         let new_read = (read + skip) % RING_BUFFER_SIZE;
         self.read_pos.store(new_read, Ordering::Release);
-        self.dropped_bytes.fetch_add(skip, Ordering::Relaxed);
+        let total_dropped = self.dropped_bytes.fetch_add(skip, Ordering::Relaxed) + skip;
+        if self.should_log_drop() {
+            file_log!(
+                warn,
+                "Ring buffer overflow: resync skipped {} bytes (total_dropped={} bytes)",
+                skip,
+                total_dropped
+            );
+        }
     }
 
     /// Read data from the buffer **without copying**, returning a borrowed
@@ -525,18 +535,23 @@ mod tests {
     /// once claimed 100 MB — five times the truth).
     #[test]
     fn ring_buffer_depth_is_what_the_docs_claim() {
-        assert_eq!(RING_BUFFER_SIZE, 19_251_200);
+        assert_eq!(RING_BUFFER_SIZE, 49_283_072);
         assert_eq!(
             RING_BUFFER_SIZE % TS_PACKET_SIZE,
             0,
             "must hold whole packets"
         );
 
-        // ~9.6 s at 16 Mbps.
+        // ~24.6 s at 16 Mbps, and large enough for the server's recording
+        // prefill (33 Mbps × 6 s × 1.5 ≈ 37 MB).
         let seconds_at_16mbps = RING_BUFFER_SIZE as f64 / (16_000_000.0 / 8.0);
         assert!(
-            (9.0..10.0).contains(&seconds_at_16mbps),
+            (24.0..25.0).contains(&seconds_at_16mbps),
             "{seconds_at_16mbps}"
+        );
+        assert!(
+            RING_BUFFER_SIZE > 33_000_000 / 8 * 6 * 3 / 2,
+            "must hold a 33 Mbps × 6 s × 1.5 prefill"
         );
     }
 
@@ -737,7 +752,7 @@ mod tests {
 
         // Build one long packet-aligned stream, then hand it to the buffer in
         // deliberately misaligned 500-byte network frames.
-        let packets = 1024 * 100; // more than the buffer holds → guaranteed overflow
+        let packets = 1024 * 300; // more than the buffer holds → guaranteed overflow
         let mut stream = Vec::with_capacity(packets * TS_PACKET_SIZE);
         for seq in 0..packets as u32 {
             stream.extend_from_slice(&make_packet(seq));

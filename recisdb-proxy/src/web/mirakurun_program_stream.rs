@@ -376,10 +376,9 @@ pub(crate) fn gated_program_stream(
                     continue;
                 }
                 Err(broadcast::error::RecvError::Lagged(n)) => {
-                    warn!(
-                        "[mirakurun program stream] RECORD receiver lagged by {} chunks; terminating rather than silently corrupting the recording",
-                        n
-                    );
+                    state
+                        ._cleanup
+                        .record_lagged(n as u64, true, "program RECORD receiver");
                     state.aligner.on_gap();
                     state._cleanup.set_disconnect_reason("record_broadcast_lag");
                     state.fatal = true;
@@ -515,10 +514,9 @@ pub(crate) fn gated_tlv_program_stream(
                     state.collector.process_ts_chunk(&ts, &mut state.gate);
                 }
                 Event::Gate(Err(broadcast::error::RecvError::Lagged(n))) => {
-                    debug!(
-                        "[mirakurun program stream] TLV gate's TS receiver lagged by {} chunks; EIT[p/f] repeats, continuing",
-                        n
-                    );
+                    state
+                        ._cleanup
+                        .record_lagged(n as u64, false, "TLV gate TS receiver");
                 }
                 Event::Gate(Err(broadcast::error::RecvError::Closed)) => {
                     warn!(
@@ -546,16 +544,16 @@ pub(crate) fn gated_tlv_program_stream(
                 }
                 Event::Body(Err(broadcast::error::RecvError::Lagged(n))) => {
                     if !state.gate.is_streaming() {
-                        debug!(
-                            "[mirakurun program stream] TLV receiver lagged by {} chunks before the gate opened",
-                            n
+                        state._cleanup.record_lagged(
+                            n as u64,
+                            false,
+                            "TLV receiver (gate waiting)",
                         );
                         continue;
                     }
-                    warn!(
-                        "[mirakurun program stream] RECORD TLV receiver lagged by {} chunks; terminating rather than silently corrupting the recording",
-                        n
-                    );
+                    state
+                        ._cleanup
+                        .record_lagged(n as u64, true, "RECORD TLV receiver");
                     state._cleanup.set_disconnect_reason("record_broadcast_lag");
                     state.fatal = true;
                     let error = std::io::Error::other(format!("tlv stream lagged by {n} chunks"));
