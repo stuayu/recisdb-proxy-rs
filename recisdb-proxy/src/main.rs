@@ -10,6 +10,9 @@ use clap::{Parser, Subcommand};
 use log::warn;
 use std::sync::Arc;
 
+#[global_allocator]
+static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use recisdb_proxy::alert;
 use recisdb_proxy::database;
 use recisdb_proxy::epg_writer;
@@ -848,6 +851,34 @@ async fn run_server(
         loop {
             ticker.tick().await;
             swept_pool.sweep_orphans(&mut suspects).await;
+        }
+    });
+    // Session-history retention is opt-in (0 days means no deletion). Work
+    // in small transactions and release the shared DB mutex between batches
+    // so live streaming/session writes can proceed during a large cleanup.
+    let history_db = db.clone();
+    tokio::spawn(async move {
+        const BATCH_SIZE: u32 = 2_000;
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60 * 60));
+        loop {
+            ticker.tick().await;
+            loop {
+                let deleted = {
+                    let db = history_db.lock().await;
+                    match db.prune_session_history_batch(chrono::Utc::now().timestamp(), BATCH_SIZE)
+                    {
+                        Ok(deleted) => deleted,
+                        Err(error) => {
+                            warn!("Could not read retention or prune session history: {error}");
+                            break;
+                        }
+                    }
+                };
+                if deleted == 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
         }
     });
     // Same shared encoder pool every BNDP session uses (STREAMING_DESIGN.md

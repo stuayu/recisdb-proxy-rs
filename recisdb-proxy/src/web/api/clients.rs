@@ -9,7 +9,6 @@ use axum::{
     },
     Json,
 };
-use futures_util::stream;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::convert::Infallible;
@@ -55,6 +54,36 @@ pub struct SessionHistoryQuery {
     pub page: Option<u32>,
     pub per_page: Option<u32>,
     pub client_address: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct SessionHistoryConfig {
+    pub retention_days: u32,
+}
+
+pub async fn get_session_history_config(
+    State(web_state): State<Arc<WebState>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = web_state.database.lock().await;
+    Ok(Json(json!({
+        "success": true,
+        "config": SessionHistoryConfig {
+            retention_days: db.get_session_history_retention_days()?,
+        }
+    })))
+}
+
+pub async fn update_session_history_config(
+    State(web_state): State<Arc<WebState>>,
+    Json(config): Json<SessionHistoryConfig>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = web_state.database.lock().await;
+    db.set_session_history_retention_days(config.retention_days)?;
+    Ok(Json(json!({
+        "success": true,
+        "message": "セッション履歴の保持設定を保存しました。",
+        "config": config,
+    })))
 }
 
 /// Client control override request.
@@ -189,22 +218,60 @@ pub async fn get_stats(State(web_state): State<Arc<WebState>>) -> impl IntoRespo
 /// response. The Vue client keeps the existing typed REST endpoints as the
 /// source of truth and refreshes them when this event arrives.
 pub async fn dashboard_events(
-    State(_web_state): State<Arc<WebState>>,
+    State(web_state): State<Arc<WebState>>,
 ) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
-    let events = stream::unfold(0_u64, |sequence| async move {
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        let event = Event::default()
-            .event("refresh")
-            .id(sequence.to_string())
-            .data("dashboard");
-        Some((Ok(event), sequence.wrapping_add(1)))
-    });
+    let changes = web_state.session_registry.subscribe_dashboard_changes();
+    let scan_changes = web_state.tuner_pool.subscribe_scan_dashboard_changes();
+    let events = futures_util::stream::unfold(
+        (web_state, changes, scan_changes, 0_u64),
+        |(web_state, mut changes, mut scan_changes, sequence)| async move {
+            let periodic = if web_state.session_registry.has_streaming_sessions().await {
+                STREAMING_REFRESH_INTERVAL
+            } else {
+                DASHBOARD_SAFETY_REFRESH_INTERVAL
+            };
+            tokio::select! {
+                _ = tokio::time::sleep(periodic) => {},
+                changed = changes.changed() => {
+                    if changed.is_err() {
+                        return None;
+                    }
+                    // Continue below to coalesce session and scan changes.
+                },
+                changed = scan_changes.changed() => {
+                    if changed.is_err() {
+                        return None;
+                    }
+                    // Bound refresh bursts from multiple session fields being
+                    // updated together. This coalesces writes while keeping
+                    // metadata changes visible well under two seconds.
+                }
+            }
+            // Bound refresh bursts from session metadata and scan lifecycle
+            // updates, while keeping both visible well under two seconds.
+            tokio::time::sleep(DASHBOARD_CHANGE_DEBOUNCE).await;
+            changes.borrow_and_update();
+            scan_changes.borrow_and_update();
+            let event = Event::default()
+                .event("refresh")
+                .id(sequence.to_string())
+                .data("dashboard");
+            Some((
+                Ok(event),
+                (web_state, changes, scan_changes, sequence.wrapping_add(1)),
+            ))
+        },
+    );
     Sse::new(events).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(15))
             .text("keep-alive"),
     )
 }
+
+const STREAMING_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+const DASHBOARD_SAFETY_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+const DASHBOARD_CHANGE_DEBOUNCE: Duration = Duration::from_millis(200);
 
 /// Get session history (paginated).
 pub async fn get_session_history(
@@ -318,7 +385,11 @@ pub async fn override_client_controls(
 
 #[cfg(test)]
 mod override_request_tests {
-    use super::ClientControlOverrideRequest;
+    use super::{
+        ClientControlOverrideRequest, DASHBOARD_CHANGE_DEBOUNCE, DASHBOARD_SAFETY_REFRESH_INTERVAL,
+        STREAMING_REFRESH_INTERVAL,
+    };
+    use std::time::Duration;
 
     #[test]
     fn null_clears_and_absent_leaves_unchanged() {
@@ -330,5 +401,12 @@ mod override_request_tests {
         let req: ClientControlOverrideRequest =
             serde_json::from_str(r#"{"override_exclusive": false}"#).unwrap();
         assert_eq!(req.override_exclusive, Some(Some(false)));
+    }
+
+    #[test]
+    fn dashboard_refresh_cadence_keeps_streaming_metrics_live() {
+        assert_eq!(STREAMING_REFRESH_INTERVAL, Duration::from_secs(2));
+        assert_eq!(DASHBOARD_SAFETY_REFRESH_INTERVAL, Duration::from_secs(30));
+        assert!(DASHBOARD_CHANGE_DEBOUNCE <= STREAMING_REFRESH_INTERVAL);
     }
 }

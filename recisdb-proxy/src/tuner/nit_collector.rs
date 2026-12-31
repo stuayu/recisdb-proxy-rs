@@ -119,6 +119,12 @@ impl NitCollector {
                 continue;
             }
 
+            let packet_pid = ((data[offset + 1] as u16 & 0x1F) << 8) | data[offset + 2] as u16;
+            if packet_pid != NIT_PID {
+                offset += TS_PACKET_SIZE;
+                continue;
+            }
+
             if let Ok(packet) = TsPacket::parse(&data[offset..offset + TS_PACKET_SIZE]) {
                 self.process_packet(&packet);
             }

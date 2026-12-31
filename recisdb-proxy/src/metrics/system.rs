@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sysinfo::{Networks, System};
 use tokio::process::Command;
-use tokio::sync::RwLock;
+use tokio::sync::{mpsc, oneshot, RwLock};
 
 pub const SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
 /// Shortest gap between two CPU refreshes. Readings taken closer together than
@@ -18,6 +18,25 @@ pub const SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
 const CPU_SAMPLE_MIN_INTERVAL: Duration = Duration::from_secs(1);
 pub const HISTORY_CAPACITY: usize = 180;
 const GPU_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bound the delay GPU sampling can add to each host metrics update.
+const GPU_SAMPLE_TIMEOUT: Duration = Duration::from_secs(2);
+/// GPUs are only sampled while someone is reading the metrics: within this long
+/// of the last [`SystemMetricsCollector::snapshot`].
+const GPU_DEMAND_WINDOW: Duration = Duration::from_secs(30);
+#[cfg(any(windows, test))]
+const PCI_VENDOR_NVIDIA: u32 = 0x10de;
+
+#[cfg(windows)]
+use super::windows_gpu;
+/// The adapter type alone, so the aggregation can be tested on any host.
+#[cfg(all(test, not(windows)))]
+mod windows_gpu {
+    pub struct Adapter {
+        pub name: String,
+        pub vendor_id: u32,
+        pub luid: String,
+    }
+}
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -98,7 +117,9 @@ impl GpuProbe for AmdProbe {
                     return values;
                 }
             }
-            parse_sysfs_gpus("0x1002")
+            tokio::task::spawn_blocking(|| parse_sysfs_gpus("0x1002"))
+                .await
+                .unwrap_or_default()
         })
     }
 }
@@ -109,33 +130,75 @@ struct IntelProbe;
 #[cfg(target_os = "linux")]
 impl GpuProbe for IntelProbe {
     fn sample<'a>(&'a self) -> ProbeFuture<'a> {
-        Box::pin(async { parse_sysfs_gpus("0x8086") })
+        Box::pin(async {
+            tokio::task::spawn_blocking(|| parse_sysfs_gpus("0x8086"))
+                .await
+                .unwrap_or_default()
+        })
     }
 }
 
 #[cfg(windows)]
-#[derive(Debug, Clone)]
-struct WindowsGpuProbe;
+struct WindowsGpuProbe {
+    state: Arc<Mutex<WindowsGpuState>>,
+}
+
+#[cfg(windows)]
+struct WindowsGpuState {
+    adapters: Vec<windows_gpu::Adapter>,
+    counters: windows_gpu::Counters,
+    last_read: Option<Instant>,
+}
+
+#[cfg(windows)]
+impl WindowsGpuProbe {
+    /// `None` when there is no adapter for this probe (NVIDIA is left to
+    /// `nvidia-smi`) or the counters cannot be opened.
+    fn new() -> Option<Self> {
+        let mut adapters = windows_gpu::adapters();
+        adapters.retain(|adapter| adapter.vendor_id != PCI_VENDOR_NVIDIA);
+        if adapters.is_empty() {
+            return None;
+        }
+        Some(Self {
+            state: Arc::new(Mutex::new(WindowsGpuState {
+                adapters,
+                counters: windows_gpu::Counters::open()?,
+                last_read: None,
+            })),
+        })
+    }
+}
+
 #[cfg(windows)]
 impl GpuProbe for WindowsGpuProbe {
     fn sample<'a>(&'a self) -> ProbeFuture<'a> {
+        let state = Arc::clone(&self.state);
         Box::pin(async move {
-            let Some(inventory) = command_output(
-                "powershell",
-                &[
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    "Get-CimInstance Win32_VideoController | Where-Object { $_.Name -notmatch 'Remote Display|Microsoft Basic' } | ForEach-Object { \"$($_.Name)|$($_.AdapterCompatibility)\" }",
-                ],
-            )
+            tokio::task::spawn_blocking(move || {
+                let Ok(mut state) = state.lock() else {
+                    return Vec::new();
+                };
+                let mut reading = state.counters.read();
+                // After a pause the rate would be an average over the whole
+                // pause, so report no usage until the next sample.
+                let now = Instant::now();
+                if state
+                    .last_read
+                    .replace(now)
+                    .map_or(true, |at| now - at > SAMPLE_INTERVAL * 2)
+                {
+                    reading.engine_usage.clear();
+                }
+                windows_gpu_metrics(
+                    &state.adapters,
+                    &reading.engine_usage,
+                    &reading.dedicated,
+                    &reading.shared,
+                )
+            })
             .await
-            else {
-                return Vec::new();
-            };
-            let memory = command_output("powershell", &["-NoProfile", "-NonInteractive", "-Command", "(Get-Counter '\\GPU Adapter Memory(*)\\Dedicated Usage','\\GPU Adapter Memory(*)\\Shared Usage' -ErrorAction SilentlyContinue).CounterSamples | ForEach-Object { \"$($_.Path)|$($_.CookedValue)\" }"]).await.unwrap_or_default();
-            let usage = command_output("powershell", &["-NoProfile", "-NonInteractive", "-Command", "(Get-Counter '\\GPU Engine(*)\\Utilization Percentage' -ErrorAction SilentlyContinue).CounterSamples | ForEach-Object { \"$($_.Path)|$($_.CookedValue)\" }"]).await.unwrap_or_default();
-            parse_windows_gpu_inventory(&inventory, &memory, &usage)
+            .unwrap_or_default()
         })
     }
 }
@@ -302,116 +365,58 @@ fn parse_sysfs_number(value: &str) -> Option<u64> {
     value.trim().parse().ok()
 }
 
-fn parse_windows_gpu_inventory(inventory: &str, memory: &str, usage: &str) -> Vec<GpuMetrics> {
-    let mut memory_by_luid = std::collections::HashMap::<String, (f64, f64)>::new();
-    for line in memory.lines() {
-        let Some((path, value)) = line.rsplit_once('|') else {
-            continue;
-        };
-        let Some(start) = path.find("luid_") else {
-            continue;
-        };
-        let end = path[start..]
-            .find("_eng_")
-            .or_else(|| path[start..].find(')'))
-            .unwrap_or(path.len() - start);
-        if end == 0 {
-            continue;
-        }
-        let key = path[start..start + end].to_string();
-        let entry = memory_by_luid.entry(key).or_default();
-        if path.to_ascii_lowercase().contains("dedicated usage") {
-            entry.0 += value.trim().parse::<f64>().unwrap_or(0.0);
-        } else {
-            entry.1 += value.trim().parse::<f64>().unwrap_or(0.0);
-        }
-    }
-    let mut usage_by_luid = std::collections::HashMap::<String, f32>::new();
-    for line in usage.lines() {
-        let Some((path, value)) = line.rsplit_once('|') else {
-            continue;
-        };
-        let Some(start) = path.find("luid_") else {
-            continue;
-        };
-        let end = path[start..]
-            .find("_eng_")
-            .or_else(|| path[start..].find(')'))
-            .unwrap_or(path.len() - start);
-        if end == 0 {
-            continue;
-        }
-        *usage_by_luid
-            .entry(path[start..start + end].to_string())
-            .or_default() += value.trim().parse::<f32>().unwrap_or(0.0);
-    }
-    let nvidia_luid = memory_by_luid
+/// Builds the reported metrics from raw PDH instances, such as
+/// `pid_4_luid_0x00000000_0x0000d1c3_phys_0_eng_0_engtype_3D`.
+#[cfg(any(windows, test))]
+fn windows_gpu_metrics(
+    adapters: &[windows_gpu::Adapter],
+    engine_usage: &[(String, f64)],
+    dedicated: &[(String, f64)],
+    shared: &[(String, f64)],
+) -> Vec<GpuMetrics> {
+    let of_adapter = |values: &[(String, f64)], luid: &str| -> Vec<(String, f64)> {
+        values
+            .iter()
+            .map(|(name, value)| (name.to_ascii_lowercase(), *value))
+            .filter(|(name, _)| name.contains(luid))
+            .collect()
+    };
+    adapters
         .iter()
-        .max_by(|a, b| a.1 .0.total_cmp(&b.1 .0))
-        .map(|(key, _)| key.clone());
-    let intel_luid = memory_by_luid
-        .iter()
-        .filter(|(key, _)| Some(*key) != nvidia_luid.as_ref())
-        .max_by(|a, b| a.1 .1.total_cmp(&b.1 .1))
-        .map(|(key, _)| key.clone());
-    inventory
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split('|');
-            let name = fields.next()?;
-            let compatibility = fields.next()?;
-            let name = name.trim();
-            if name.is_empty() {
-                return None;
-            }
-            let vendor_text = compatibility.trim().to_ascii_lowercase();
-            let vendor = if vendor_text.contains("nvidia")
-                || name.to_ascii_lowercase().contains("nvidia")
-            {
-                GpuVendor::Nvidia
-            } else if vendor_text.contains("amd") || vendor_text.contains("advanced micro") {
-                GpuVendor::Amd
-            } else if vendor_text.contains("intel") || name.to_ascii_lowercase().contains("intel") {
-                GpuVendor::Intel
-            } else {
-                GpuVendor::Unknown
-            };
-            if vendor == GpuVendor::Nvidia {
-                return None;
-            }
-            let luid = if vendor == GpuVendor::Nvidia {
-                nvidia_luid.clone()
-            } else if vendor == GpuVendor::Intel {
-                intel_luid.clone()
-            } else {
-                None
-            };
-            let (dedicated, shared) = luid
-                .as_ref()
-                .and_then(|key| memory_by_luid.get(key).copied())
-                .unwrap_or_default();
-            Some((
-                name.to_string(),
-                vendor,
-                luid.and_then(|key| usage_by_luid.get(&key).copied()),
-                dedicated,
-                shared,
-            ))
-        })
         .enumerate()
-        .map(
-            |(index, (name, vendor, usage_percent, dedicated, shared))| GpuMetrics {
+        .map(|(index, adapter)| {
+            // Like Task Manager: add up the processes on each engine, then take
+            // the busiest engine. Adding the engines up can exceed 100%.
+            let mut engines = std::collections::HashMap::<String, f64>::new();
+            for (name, value) in of_adapter(engine_usage, &adapter.luid) {
+                let engine = name.find("_phys_").map_or("", |at| &name[at..]);
+                *engines.entry(engine.to_string()).or_default() += value;
+            }
+            let memory: Vec<f64> = of_adapter(dedicated, &adapter.luid)
+                .into_iter()
+                .chain(of_adapter(shared, &adapter.luid))
+                .map(|(_, value)| value.max(0.0))
+                .collect();
+            GpuMetrics {
                 index,
-                vendor,
-                name,
-                usage_percent,
-                memory_used_bytes: Some((dedicated.max(0.0) + shared.max(0.0)) as u64),
+                vendor: match adapter.vendor_id {
+                    PCI_VENDOR_NVIDIA => GpuVendor::Nvidia,
+                    0x1002 | 0x1022 => GpuVendor::Amd,
+                    0x8086 => GpuVendor::Intel,
+                    _ => GpuVendor::Unknown,
+                },
+                name: adapter.name.clone(),
+                usage_percent: engines
+                    .into_values()
+                    .reduce(f64::max)
+                    .map(|busiest| busiest.clamp(0.0, 100.0) as f32),
+                memory_used_bytes: (!memory.is_empty()).then(|| memory.iter().sum::<f64>() as u64),
                 // Windows exposes shared usage but not a stable per-adapter VRAM
                 // capacity through these counters. Do not present shared usage as
                 // the total capacity.
                 memory_total_bytes: None,
-            },
-        )
+            }
+        })
         .collect()
 }
 
@@ -431,13 +436,62 @@ async fn discover_probes() -> Vec<Box<dyn GpuProbe>> {
         }
     }
     #[cfg(windows)]
-    {
-        let probe = Box::new(WindowsGpuProbe) as Box<dyn GpuProbe>;
-        if !probe.sample().await.is_empty() {
-            probes.push(probe);
-        }
+    if let Ok(Some(probe)) = tokio::task::spawn_blocking(WindowsGpuProbe::new).await {
+        probes.push(Box::new(probe));
     }
     probes
+}
+
+/// A single worker owns GPU discovery and polling. Timing out a response does
+/// not cancel its work: a blocking driver call can outlive the timeout.
+struct GpuSampler {
+    requests: mpsc::Sender<oneshot::Sender<Vec<GpuMetrics>>>,
+    pending: Option<oneshot::Receiver<Vec<GpuMetrics>>>,
+}
+
+impl GpuSampler {
+    fn new(discover: impl Future<Output = Vec<Box<dyn GpuProbe>>> + Send + 'static) -> Self {
+        let (requests, mut worker) = mpsc::channel::<oneshot::Sender<Vec<GpuMetrics>>>(1);
+        tokio::spawn(async move {
+            let probes = discover.await;
+            while let Some(reply) = worker.recv().await {
+                let mut gpus = Vec::new();
+                for probe in &probes {
+                    gpus.extend(probe.sample().await);
+                }
+                let _ = reply.send(gpus);
+            }
+        });
+        Self {
+            requests,
+            pending: None,
+        }
+    }
+
+    async fn sample(&mut self, deadline: Duration) -> Vec<GpuMetrics> {
+        if let Some(previous) = &mut self.pending {
+            if matches!(
+                previous.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ) {
+                return Vec::new();
+            }
+            // A late result belongs to the sample that already timed out.
+            self.pending = None;
+        }
+        let (reply, result) = oneshot::channel();
+        if self.requests.try_send(reply).is_err() {
+            return Vec::new();
+        }
+        let result = self.pending.insert(result);
+        match tokio::time::timeout(deadline, result).await {
+            Ok(gpus) => {
+                self.pending = None;
+                gpus.unwrap_or_default()
+            }
+            Err(_) => Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -448,32 +502,52 @@ pub struct SystemMetricsSnapshot {
 #[derive(Debug)]
 pub struct SystemMetricsCollector {
     samples: RwLock<VecDeque<SystemMetricSample>>,
+    last_read: Mutex<Option<Instant>>,
 }
 impl SystemMetricsCollector {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             samples: RwLock::new(VecDeque::with_capacity(HISTORY_CAPACITY)),
+            last_read: Mutex::new(None),
         })
     }
     pub fn spawn(self: &Arc<Self>) {
         let collector = Arc::clone(self);
         tokio::spawn(async move {
-            collector.collect_loop().await;
+            collector
+                .collect_loop(
+                    GpuSampler::new(discover_probes()),
+                    SAMPLE_INTERVAL,
+                    GPU_SAMPLE_TIMEOUT,
+                )
+                .await;
         });
     }
+    fn gpu_wanted(&self, now: Instant) -> bool {
+        self.last_read
+            .lock()
+            .is_ok_and(|at| at.is_some_and(|at| now.duration_since(at) < GPU_DEMAND_WINDOW))
+    }
     pub async fn snapshot(&self) -> SystemMetricsSnapshot {
+        if let Ok(mut at) = self.last_read.lock() {
+            *at = Some(Instant::now());
+        }
         let samples = self.samples.read().await;
         SystemMetricsSnapshot {
             latest: samples.back().cloned(),
             history: samples.iter().cloned().collect(),
         }
     }
-    async fn collect_loop(&self) {
+    async fn collect_loop(
+        &self,
+        mut gpu_sampler: GpuSampler,
+        sample_interval: Duration,
+        gpu_timeout: Duration,
+    ) {
         let mut system = System::new_all();
         let mut networks = Networks::new_with_refreshed_list();
-        let probes = discover_probes().await;
         let mut previous_network: Option<(i64, u64, u64)> = None;
-        let mut interval = tokio::time::interval(SAMPLE_INTERVAL);
+        let mut interval = tokio::time::interval(sample_interval);
         loop {
             interval.tick().await;
             system.refresh_memory();
@@ -492,10 +566,11 @@ impl SystemMetricsCollector {
                 .unwrap_or((0.0, 0.0));
             previous_network = Some((now, received, transmitted));
             let (load_average_1, load_average_5, load_average_15) = load_average();
-            let mut gpus = Vec::new();
-            for probe in &probes {
-                gpus.extend(probe.sample().await);
-            }
+            let gpus = if self.gpu_wanted(Instant::now()) {
+                gpu_sampler.sample(gpu_timeout).await
+            } else {
+                Vec::new()
+            };
             let sample = SystemMetricSample {
                 timestamp: now,
                 cpu_usage_percent: cpu_usage_percent().unwrap_or(0.0),
@@ -631,6 +706,8 @@ fn unix_timestamp_millis() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
     #[test]
     fn parses_all_nvidia_rows_and_skips_bad_rows() {
         let result = parse_nvidia_smi("0, RTX 3060, 12, 100, 200\nbad\n1, RX, 0, 1, 2");
@@ -646,18 +723,132 @@ mod tests {
         assert_eq!(result[0].usage_percent, Some(42.0));
         assert_eq!(result[0].memory_total_bytes, Some(456));
     }
+    fn intel() -> windows_gpu::Adapter {
+        windows_gpu::Adapter {
+            name: "Intel(R) UHD Graphics 730".into(),
+            vendor_id: 0x8086,
+            luid: "luid_0x00000000_0x0000aaaa".into(),
+        }
+    }
     #[test]
-    fn parses_windows_gpu_inventory_with_usage_and_memory() {
-        let result = parse_windows_gpu_inventory(
-            "Intel(R) UHD Graphics 730|Intel Corporation\nNVIDIA GeForce GTX 1660 Ti|NVIDIA",
-            "luid_intel)Shared Usage|78303232\nluid_nvidia)Dedicated Usage|466128896\nluid_nvidia)Shared Usage|25124864",
-            "luid_intel)engine|12.5\nluid_nvidia)engine|0",
+    fn windows_usage_is_the_busiest_engine_of_that_adapter() {
+        let value = |name: &str, value: f64| (name.to_string(), value);
+        let result = windows_gpu_metrics(
+            &[intel()],
+            &[
+                value(
+                    "pid_1_luid_0x00000000_0x0000AAAA_phys_0_eng_0_engtype_3D",
+                    10.0,
+                ),
+                value(
+                    "pid_2_luid_0x00000000_0x0000AAAA_phys_0_eng_0_engtype_3D",
+                    5.0,
+                ),
+                value(
+                    "pid_1_luid_0x00000000_0x0000AAAA_phys_0_eng_3_engtype_VideoDecode",
+                    12.5,
+                ),
+                value(
+                    "pid_1_luid_0x00000000_0x0000BBBB_phys_0_eng_0_engtype_3D",
+                    90.0,
+                ),
+            ],
+            &[value("luid_0x00000000_0x0000AAAA_phys_0", 100.0)],
+            &[value("luid_0x00000000_0x0000AAAA_phys_0", 23.0)],
         );
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].vendor, GpuVendor::Intel);
-        assert_eq!(result[0].usage_percent, Some(12.5));
-        assert_eq!(result[0].memory_used_bytes, Some(78303232));
+        assert_eq!(result[0].usage_percent, Some(15.0));
+        assert_eq!(result[0].memory_used_bytes, Some(123));
         assert_eq!(result[0].memory_total_bytes, None);
+    }
+    #[test]
+    fn windows_adapter_without_counters_reports_nothing_rather_than_zero() {
+        let result = windows_gpu_metrics(&[intel()], &[], &[], &[]);
+        assert_eq!(result[0].usage_percent, None);
+        assert_eq!(result[0].memory_used_bytes, None);
+    }
+    #[tokio::test]
+    async fn gpu_is_only_wanted_shortly_after_a_read() {
+        let collector = SystemMetricsCollector::new();
+        assert!(!collector.gpu_wanted(Instant::now()));
+        collector.snapshot().await;
+        assert!(collector.gpu_wanted(Instant::now()));
+        assert!(!collector.gpu_wanted(Instant::now() + GPU_DEMAND_WINDOW * 2));
+    }
+
+    #[tokio::test]
+    async fn host_history_continues_when_gpu_sampling_times_out() {
+        struct PausingProbe {
+            calls: Arc<AtomicUsize>,
+            release: Arc<Notify>,
+        }
+        impl GpuProbe for PausingProbe {
+            fn sample<'a>(&'a self) -> ProbeFuture<'a> {
+                Box::pin(async {
+                    let call = self.calls.fetch_add(1, Ordering::SeqCst);
+                    if call == 0 {
+                        self.release.notified().await;
+                    }
+                    vec![GpuMetrics {
+                        index: call,
+                        vendor: GpuVendor::Intel,
+                        name: "test GPU".into(),
+                        usage_percent: Some(15.0),
+                        memory_used_bytes: None,
+                        memory_total_bytes: None,
+                    }]
+                })
+            }
+        }
+
+        let collector = SystemMetricsCollector::new();
+        collector.snapshot().await; // Enable GPU polling.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(Notify::new());
+        let probe = Box::new(PausingProbe {
+            calls: Arc::clone(&calls),
+            release: Arc::clone(&release),
+        }) as Box<dyn GpuProbe>;
+        let task = tokio::spawn({
+            let collector = Arc::clone(&collector);
+            async move {
+                collector
+                    .collect_loop(
+                        GpuSampler::new(std::future::ready(vec![probe])),
+                        Duration::from_millis(50),
+                        Duration::from_millis(20),
+                    )
+                    .await;
+            }
+        });
+        let outcome = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let snapshot = collector.snapshot().await;
+                if snapshot.history.len() >= 3 {
+                    assert!(snapshot.history.iter().all(|sample| sample.gpus.is_empty()));
+                    assert_eq!(calls.load(Ordering::SeqCst), 1);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            release.notify_one();
+            loop {
+                let snapshot = collector.snapshot().await;
+                if let Some(gpu) = snapshot
+                    .latest
+                    .as_ref()
+                    .and_then(|sample| sample.gpus.first())
+                {
+                    assert!(gpu.index > 0, "timed out GPU result was published");
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        task.abort();
+        outcome.expect("host history advances and GPU sampling resumes");
     }
     #[cfg(target_os = "linux")]
     #[test]

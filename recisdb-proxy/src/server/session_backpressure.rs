@@ -10,10 +10,9 @@
 
 use std::time::Instant;
 
-use bytes::Bytes;
 use recisdb_protocol::StreamClass;
 
-use crate::server::ts_queue::{TsSendError, TsWriteQueue};
+use crate::server::ts_queue::{StreamFrame, TsSendError, TsWriteQueue};
 
 /// Effective channel priority at or above this value promotes a session to
 /// the loss-intolerant RECORD class.
@@ -44,11 +43,11 @@ pub(super) enum TsFrameSendOutcome {
 ///   one is not.
 pub(super) async fn send_ts_frame(
     queue: &TsWriteQueue,
-    frame: Bytes,
+    frame: StreamFrame,
     stream_class: StreamClass,
     record_overflow_timeout: std::time::Duration,
 ) -> TsFrameSendOutcome {
-    let len = frame.len();
+    let len = frame.wire_len();
 
     match stream_class {
         StreamClass::View | StreamClass::Preview => {
@@ -63,21 +62,15 @@ pub(super) async fn send_ts_frame(
         }
         StreamClass::Record => {
             let deadline = Instant::now() + record_overflow_timeout;
-            loop {
-                if queue.try_reserve(len) {
-                    break;
-                }
-                let now = Instant::now();
-                if now >= deadline {
-                    return TsFrameSendOutcome::RecordOverflowTimeout;
-                }
-                // Wake as soon as the writer frees room; the timeout is only a
-                // ceiling, not a poll interval.
-                queue.shared().wait_drained(deadline - now).await;
+            if !queue.reserve_until(len, deadline).await {
+                return TsFrameSendOutcome::RecordOverflowTimeout;
             }
 
-            match tokio::time::timeout(record_overflow_timeout, queue.send_reserved_blocking(frame))
-                .await
+            match tokio::time::timeout_at(
+                tokio::time::Instant::from_std(deadline),
+                queue.send_reserved_blocking(frame),
+            )
+            .await
             {
                 Ok(Ok(())) => TsFrameSendOutcome::Sent,
                 Ok(Err(_)) => TsFrameSendOutcome::WriterClosed,

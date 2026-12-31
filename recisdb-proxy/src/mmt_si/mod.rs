@@ -18,6 +18,7 @@ extern "C" {
     fn mmtsi_new(callback: Callback, opaque: *mut c_void) -> *mut c_void;
     fn mmtsi_push(parser: *mut c_void, data: *const u8, size: usize) -> i32;
     fn mmtsi_enable_media(parser: *mut c_void);
+    fn mmtsi_set_media_enabled(parser: *mut c_void, enabled: bool);
     fn mmtsi_free(parser: *mut c_void);
 }
 
@@ -33,6 +34,8 @@ unsafe extern "C" fn on_record(opaque: *mut c_void, kind: i32, data: *const u8, 
 pub struct MmtSi {
     parser: *mut c_void,
     synth: *mut SiSynthesizer,
+    media_supported: bool,
+    media_enabled: bool,
 }
 
 // 内部の状態はこの構造体だけが持ち、`&mut self` でしか触らない。
@@ -46,7 +49,12 @@ impl MmtSi {
             unsafe { drop(Box::from_raw(synth)) };
             return Err(std::io::Error::other("MMT-SI parser could not be created"));
         }
-        Ok(Self { parser, synth })
+        Ok(Self {
+            parser,
+            synth,
+            media_supported: false,
+            media_enabled: false,
+        })
     }
 
     /// 放送が映像を SDR と示しているか。まだ分からなければ `None`。
@@ -57,9 +65,24 @@ impl MmtSi {
 
     /// 映像と音声も TS に詰める (再符号化はしない)。TLV は復号済みであること。
     pub fn with_media() -> std::io::Result<Self> {
-        let this = Self::new()?;
+        let mut this = Self::new()?;
         unsafe { mmtsi_enable_media(this.parser) };
+        this.media_supported = true;
+        this.media_enabled = true;
         Ok(this)
+    }
+
+    /// Enable or pause media access-unit delivery while continuing MMT-SI
+    /// collection. Re-enabling requests fresh PAT/PMT before media is used.
+    pub fn set_media_enabled(&mut self, enabled: bool) {
+        if !self.media_supported || self.media_enabled == enabled {
+            return;
+        }
+        unsafe { mmtsi_set_media_enabled(self.parser, enabled) };
+        self.media_enabled = enabled;
+        if enabled {
+            unsafe { &mut *self.synth }.force_psi();
+        }
     }
 
     /// TLV のバイト列 (区切り位置は任意) を与え、できた TS を返す。
@@ -86,6 +109,14 @@ mod tests {
     use super::*;
     use crate::ts_analyzer::{EitTable, PsiSection, SectionCollector, TsAnalyzer};
     use std::io::Read;
+
+    #[test]
+    fn media_mux_can_pause_and_resume_while_si_parser_stays_alive() {
+        let mut mmt = MmtSi::with_media().expect("MMT parser");
+        mmt.set_media_enabled(false);
+        mmt.set_media_enabled(true);
+        mmt.set_media_enabled(true);
+    }
 
     /// 録画した TLV で確かめる:
     /// `MMT_SI_SAMPLE=<file> cargo test -p recisdb-proxy --lib mmt_si::tests -- --ignored --nocapture`

@@ -95,16 +95,24 @@ impl TlvAligner {
     /// 未同期なら同期点を探し、そこから後ろを返す。同期後は入力をそのまま返す。
     /// まだ判定できなければ空の Vec を返す。
     pub fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.push_into(chunk, &mut out);
+        out
+    }
+
+    /// [`Self::push`] の出力を呼び出し側のバッファへ直接追加する。
+    /// `TlvPacketizer` が同期済みの各チャンクごとに一時 Vec を作らずに済む。
+    fn push_into(&mut self, chunk: &[u8], out: &mut Vec<u8>) {
         if self.synced {
-            return chunk.to_vec();
+            out.extend_from_slice(chunk);
+            return;
         }
         self.carry.extend_from_slice(chunk);
         match scan_sync(&self.carry) {
             Scan::Found(i) => {
                 self.synced = true;
-                let mut out = std::mem::take(&mut self.carry);
-                out.drain(..i);
-                out
+                out.extend_from_slice(&self.carry[i..]);
+                self.carry.clear();
             }
             Scan::Undecided(i) => {
                 self.carry.drain(..i);
@@ -112,11 +120,9 @@ impl TlvAligner {
                     let cut = self.carry.len() - KEEP_TAIL;
                     self.carry.drain(..cut);
                 }
-                Vec::new()
             }
             Scan::NotFound => {
                 self.carry.clear();
-                Vec::new()
             }
         }
     }
@@ -165,8 +171,7 @@ impl TlvPacketizer {
     }
 
     pub fn push(&mut self, chunk: &[u8]) {
-        let aligned = self.aligner.push(chunk);
-        self.carry.extend_from_slice(&aligned);
+        self.aligner.push_into(chunk, &mut self.carry);
     }
 
     /// 先頭から完全なパケットだけを、合計 `max` バイトまで切り出す。

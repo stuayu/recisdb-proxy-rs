@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::sync::{broadcast, mpsc, Mutex, RwLock};
+use tokio::sync::{broadcast, mpsc, Mutex, RwLock, Semaphore, SemaphorePermit};
 
 use recisdb_protocol::StreamClass;
 
@@ -17,6 +17,19 @@ use crate::metrics::system::SystemMetricsCollector;
 use crate::server::listener::DatabaseHandle;
 use crate::tuner::{EncoderPool, SharedTuner, TunerPool, TunerSubscription};
 use crate::web::auth::AuthConfig;
+
+/// Maximum number of requests that may materialize the full program table at
+/// once. Both program APIs share this process-wide gate so a burst of guide
+/// clients cannot multiply the memory and CPU cost of large EPG responses.
+pub(crate) const MAX_CONCURRENT_PROGRAM_READS: usize = 2;
+static PROGRAM_READS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_PROGRAM_READS);
+
+pub(crate) async fn acquire_program_read_slot() -> SemaphorePermit<'static> {
+    PROGRAM_READS
+        .acquire()
+        .await
+        .expect("program read semaphore is never closed")
+}
 
 /// Scan scheduler configuration (for Web API).
 #[derive(Debug, Clone, Serialize)]
@@ -181,6 +194,10 @@ pub struct SessionRegistry {
     /// `POST /api/clients/:id/disconnect`), so the counter has to be shared
     /// or the two would collide.
     next_id: std::sync::atomic::AtomicU64,
+    /// Coalesced invalidation source for dashboard client and stats views.
+    /// Session updates are frequent, so the SSE endpoint only forwards these
+    /// changes after its debounce window instead of publishing each write.
+    dashboard_version: tokio::sync::watch::Sender<u64>,
 }
 
 struct ClaimBinding {
@@ -249,7 +266,28 @@ impl SessionRegistry {
             shutdown_txs: RwLock::new(HashMap::new()),
             claim_bindings: RwLock::new(HashMap::new()),
             next_id: std::sync::atomic::AtomicU64::new(1),
+            dashboard_version: tokio::sync::watch::channel(0).0,
         }
+    }
+
+    fn notify_dashboard_changed(&self) {
+        self.dashboard_version
+            .send_modify(|version| *version = version.wrapping_add(1));
+    }
+
+    /// Subscribe to changes that can affect `/api/clients` or `/api/stats`.
+    pub fn subscribe_dashboard_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.dashboard_version.subscribe()
+    }
+
+    /// Whether any session is currently streaming. Streaming counters change
+    /// independently of the session's structural metadata and need polling.
+    pub async fn has_streaming_sessions(&self) -> bool {
+        self.sessions
+            .read()
+            .await
+            .values()
+            .any(|session| session.is_streaming)
     }
 
     /// Allocate the next session id. Shared by every transport — see
@@ -310,14 +348,18 @@ impl SessionRegistry {
         };
         self.sessions.write().await.insert(id, info);
         self.shutdown_txs.write().await.insert(id, shutdown_tx);
+        self.notify_dashboard_changed();
         shutdown_rx
     }
 
     /// Unregister a session.
     pub async fn unregister(&self, id: u64) {
-        self.sessions.write().await.remove(&id);
+        let removed = self.sessions.write().await.remove(&id).is_some();
         self.shutdown_txs.write().await.remove(&id);
         self.claim_bindings.write().await.remove(&id);
+        if removed {
+            self.notify_dashboard_changed();
+        }
     }
 
     /// Associate a dashboard session with its live tuner claim.  The binding
@@ -342,6 +384,7 @@ impl SessionRegistry {
         );
         if let Some(info) = self.sessions.write().await.get_mut(&id) {
             info.locked = tuner.claim(claim_id).is_some_and(|claim| claim.exclusive);
+            self.notify_dashboard_changed();
         }
     }
 
@@ -349,6 +392,7 @@ impl SessionRegistry {
         self.claim_bindings.write().await.remove(&id);
         if let Some(info) = self.sessions.write().await.get_mut(&id) {
             info.locked = false;
+            self.notify_dashboard_changed();
         }
     }
 
@@ -367,6 +411,7 @@ impl SessionRegistry {
         if tuner.update_claim(claim_id, priority, exclusive) {
             if let Some(info) = self.sessions.write().await.get_mut(&id) {
                 info.locked = exclusive;
+                self.notify_dashboard_changed();
             }
         }
     }
@@ -374,20 +419,27 @@ impl SessionRegistry {
     /// Update session tuner path.
     pub async fn update_tuner(&self, id: u64, tuner_path: Option<String>) {
         if let Some(info) = self.sessions.write().await.get_mut(&id) {
-            info.tuner_path = tuner_path;
+            if info.tuner_path != tuner_path {
+                info.tuner_path = tuner_path;
+                self.notify_dashboard_changed();
+            }
         }
     }
 
     /// Update session channel info.
     pub async fn update_channel(&self, id: u64, channel_info: Option<String>) {
         if let Some(info) = self.sessions.write().await.get_mut(&id) {
-            info.channel_info = channel_info;
+            if info.channel_info != channel_info {
+                info.channel_info = channel_info;
+                self.notify_dashboard_changed();
+            }
         }
     }
 
     /// Update session streaming status.
     pub async fn update_streaming(&self, id: u64, is_streaming: bool) {
         if let Some(info) = self.sessions.write().await.get_mut(&id) {
+            let changed = info.is_streaming != is_streaming;
             info.is_streaming = is_streaming;
             if is_streaming && info.startup_state == "idle" {
                 info.startup_state = "starting".to_string();
@@ -395,56 +447,82 @@ impl SessionRegistry {
                 info.startup_state = "idle".to_string();
                 info.startup_elapsed_seconds = 0;
             }
+            if changed {
+                self.notify_dashboard_changed();
+            }
         }
     }
 
     pub async fn update_startup_policy(&self, id: u64, grace_ms: u64, slow: bool) {
         if let Some(info) = self.sessions.write().await.get_mut(&id) {
-            info.startup_grace_seconds = grace_ms / 1_000;
-            info.startup_slow = slow;
+            let grace_seconds = grace_ms / 1_000;
+            if info.startup_grace_seconds != grace_seconds || info.startup_slow != slow {
+                info.startup_grace_seconds = grace_seconds;
+                info.startup_slow = slow;
+                self.notify_dashboard_changed();
+            }
         }
     }
 
     pub async fn mark_first_data(&self, id: u64) {
         if let Some(info) = self.sessions.write().await.get_mut(&id) {
-            info.startup_state = "streaming".to_string();
-            info.startup_elapsed_seconds = 0;
+            if info.startup_state != "streaming" || info.startup_elapsed_seconds != 0 {
+                info.startup_state = "streaming".to_string();
+                info.startup_elapsed_seconds = 0;
+                self.notify_dashboard_changed();
+            }
         }
     }
 
     /// Update session channel name.
     pub async fn update_channel_name(&self, id: u64, channel_name: Option<String>) {
         if let Some(info) = self.sessions.write().await.get_mut(&id) {
-            info.channel_name = channel_name;
+            if info.channel_name != channel_name {
+                info.channel_name = channel_name;
+                self.notify_dashboard_changed();
+            }
         }
     }
 
     /// Update session stream reliability class (STREAMING_DESIGN.md §2).
     pub async fn update_stream_class(&self, id: u64, stream_class: StreamClass) {
         if let Some(info) = self.sessions.write().await.get_mut(&id) {
-            info.stream_class = stream_class.as_str().to_string();
+            let value = stream_class.as_str().to_string();
+            if info.stream_class != value {
+                info.stream_class = value;
+                self.notify_dashboard_changed();
+            }
         }
     }
 
     /// Update the body container shown for a session ("ts" / "tlv").
     pub async fn update_stream_format(&self, id: u64, stream_format: &str) {
         if let Some(info) = self.sessions.write().await.get_mut(&id) {
-            info.stream_format = stream_format.to_string();
+            if info.stream_format != stream_format {
+                info.stream_format = stream_format.to_string();
+                self.notify_dashboard_changed();
+            }
         }
     }
 
     /// Update session prefill/jitter buffer status (STREAMING_DESIGN.md §4 P3).
     pub async fn update_prefilling(&self, id: u64, prefilling: bool) {
         if let Some(info) = self.sessions.write().await.get_mut(&id) {
-            info.prefilling = prefilling;
+            if info.prefilling != prefilling {
+                info.prefilling = prefilling;
+                self.notify_dashboard_changed();
+            }
         }
     }
 
     /// Update session channel NID/SID (for logo display on dashboard).
     pub async fn update_channel_ids(&self, id: u64, nid: Option<u16>, sid: Option<u16>) {
         if let Some(info) = self.sessions.write().await.get_mut(&id) {
-            info.channel_nid = nid;
-            info.channel_sid = sid;
+            if info.channel_nid != nid || info.channel_sid != sid {
+                info.channel_nid = nid;
+                info.channel_sid = sid;
+                self.notify_dashboard_changed();
+            }
         }
     }
 
@@ -486,11 +564,17 @@ impl SessionRegistry {
         exclusive: Option<bool>,
     ) {
         if let Some(info) = self.sessions.write().await.get_mut(&id) {
+            let mut changed = false;
             if let Some(p) = priority {
+                changed |= info.client_priority != Some(p);
                 info.client_priority = Some(p);
             }
             if let Some(e) = exclusive {
+                changed |= info.client_exclusive != e;
                 info.client_exclusive = e;
+            }
+            if changed {
+                self.notify_dashboard_changed();
             }
         }
         let (priority, exclusive) = self
@@ -508,11 +592,17 @@ impl SessionRegistry {
         override_exclusive: Option<Option<bool>>,
     ) {
         if let Some(info) = self.sessions.write().await.get_mut(&id) {
+            let mut changed = false;
             if let Some(p) = override_priority {
+                changed |= info.override_priority != p;
                 info.override_priority = p;
             }
             if let Some(e) = override_exclusive {
+                changed |= info.override_exclusive != e;
                 info.override_exclusive = e;
+            }
+            if changed {
+                self.notify_dashboard_changed();
             }
         }
         let (priority, exclusive) = self
@@ -619,10 +709,7 @@ pub enum UpdateStatus {
 
 /// Shared state for the web server.
 pub struct WebState {
-    pub boncaslink_toml: (
-        Option<String>,
-        std::collections::HashMap<String, String>,
-    ),
+    pub boncaslink_toml: (Option<String>, std::collections::HashMap<String, String>),
     /// Monotonic process start time used by the dashboard uptime statistic.
     pub started_at: Instant,
     /// Database handle.
@@ -778,6 +865,18 @@ impl WebState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn program_read_gate_limits_simultaneous_full_reads() {
+        let gate = Semaphore::new(MAX_CONCURRENT_PROGRAM_READS);
+        let first = gate.acquire().await.unwrap();
+        let second = gate.acquire().await.unwrap();
+        assert!(gate.try_acquire().is_err());
+        drop(first);
+        assert!(gate.try_acquire().is_ok());
+        drop(second);
+    }
 
     #[tokio::test]
     async fn update_stats_propagates_loss_breakdown() {
@@ -877,6 +976,50 @@ mod tests {
         assert_eq!(
             value["top_loss_pids"],
             serde_json::json!([[0x0100, 3], [0x0200, 1]])
+        );
+    }
+
+    #[tokio::test]
+    async fn dashboard_changes_track_session_lifecycle_and_streaming() {
+        let registry = SessionRegistry::new();
+        let mut changes = registry.subscribe_dashboard_changes();
+        let addr: SocketAddr = "127.0.0.1:12346".parse().unwrap();
+
+        let _shutdown_rx = registry.register(1, addr, SessionProtocol::Bndp).await;
+        changes.changed().await.unwrap();
+        assert!(!registry.has_streaming_sessions().await);
+
+        registry.update_streaming(1, true).await;
+        changes.changed().await.unwrap();
+        assert!(registry.has_streaming_sessions().await);
+
+        registry.unregister(1).await;
+        changes.changed().await.unwrap();
+        assert!(!registry.has_streaming_sessions().await);
+    }
+
+    #[tokio::test]
+    async fn unchanged_prefill_status_does_not_emit_dashboard_event() {
+        let registry = SessionRegistry::new();
+        let addr: SocketAddr = "127.0.0.1:12347".parse().unwrap();
+        let _shutdown_rx = registry.register(2, addr, SessionProtocol::Bndp).await;
+        let mut changes = registry.subscribe_dashboard_changes();
+        registry.update_prefilling(2, false).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), changes.changed())
+                .await
+                .is_err()
+        );
+        registry.update_prefilling(2, true).await;
+        tokio::time::timeout(Duration::from_secs(1), changes.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        registry.update_prefilling(2, true).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), changes.changed())
+                .await
+                .is_err()
         );
     }
 }

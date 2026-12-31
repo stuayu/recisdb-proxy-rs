@@ -132,6 +132,10 @@ fn build_api_router() -> Router<Arc<WebState>> {
         .route("/client/:id/disconnect", post(api::disconnect_client))
         .route("/client/:id/controls", post(api::override_client_controls))
         .route("/session-history", get(api::get_session_history))
+        .route(
+            "/session-history-config",
+            get(api::get_session_history_config).post(api::update_session_history_config),
+        )
         // BonDriver API
         .route("/bondrivers", get(api::get_bondrivers))
         .route("/bondriver", post(api::create_bondriver))
@@ -467,10 +471,7 @@ pub async fn start_web_server(
     node_transport: Option<Arc<crate::node::NodeTransportState>>,
     node_listen_addr: Option<String>,
     node_serve_on_web: bool,
-    boncaslink_toml: (
-        Option<String>,
-        std::collections::HashMap<String, String>,
-    ),
+    boncaslink_toml: (Option<String>, std::collections::HashMap<String, String>),
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut web_state = WebState::new(
         database,

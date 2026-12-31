@@ -37,6 +37,16 @@ fn find_ts_sync_offset(buf: &[u8]) -> Option<usize> {
     None
 }
 
+/// A fresh, packet-aligned chunk can be sent to the decoder without copying it
+/// into `stash`. Keep the sync-byte check used by the buffered path so this
+/// optimization does not bypass its initial alignment check.
+fn can_write_directly(stash_is_empty: bool, input: &[u8]) -> bool {
+    stash_is_empty
+        && !input.is_empty()
+        && input.len() % TS_PACKET_SIZE == 0
+        && input.first().copied() == Some(TS_SYNC_BYTE)
+}
+
 pub struct B25Pipe {
     dec: StreamDecoder,
     card_reader: Option<String>,
@@ -70,12 +80,15 @@ impl B25Pipe {
 
     /// 任意長の入力を入れて、復号済みTSを返す（なければ空Vec）
     pub fn push(&mut self, input: &[u8]) -> io::Result<Vec<u8>> {
-        self.stash.extend_from_slice(input);
+        let direct_input = can_write_directly(self.stash.is_empty(), input);
+        if !direct_input {
+            self.stash.extend_from_slice(input);
+        }
 
         // --- TS re-synchronization ---
         // TS reads are not guaranteed to be aligned to 188 bytes boundaries.
         // If the first byte isn't 0x47, try to find a sync phase and realign.
-        if self.stash.first().copied() != Some(TS_SYNC_BYTE) {
+        if !direct_input && self.stash.first().copied() != Some(TS_SYNC_BYTE) {
             if let Some(off) = find_ts_sync_offset(&self.stash) {
                 warn!("[B25Pipe] Resync TS: dropping {} bytes", off);
                 self.stash.drain(..off);
@@ -91,14 +104,18 @@ impl B25Pipe {
         }
 
         // 188の倍数分だけ処理
-        let full_len = (self.stash.len() / TS_PACKET_SIZE) * TS_PACKET_SIZE;
+        let full_len = if direct_input {
+            input.len()
+        } else {
+            (self.stash.len() / TS_PACKET_SIZE) * TS_PACKET_SIZE
+        };
         if full_len == 0 {
             return Ok(Vec::new());
         }
 
         // Optional lightweight sanity check (avoid full scan + full clear).
         // If misaligned slips through, try resync again once.
-        if self.stash.get(0).copied() != Some(TS_SYNC_BYTE) {
+        if !direct_input && self.stash.get(0).copied() != Some(TS_SYNC_BYTE) {
             if let Some(off) = find_ts_sync_offset(&self.stash) {
                 warn!("[B25Pipe] Resync TS (2nd): dropping {} bytes", off);
                 self.stash.drain(..off);
@@ -109,9 +126,16 @@ impl B25Pipe {
         }
 
         // デコーダーに書き込み
-        match self.dec.write_all(&self.stash[..full_len]) {
+        let decoder_input = if direct_input {
+            input
+        } else {
+            &self.stash[..full_len]
+        };
+        match self.dec.write_all(decoder_input) {
             Ok(_) => {
-                self.stash.drain(..full_len);
+                if !direct_input {
+                    self.stash.drain(..full_len);
+                }
             }
             Err(e) => {
                 // 書き込みエラーの場合、stashをクリアしてエラーを返す
@@ -239,5 +263,20 @@ impl B25Pipe {
         }
         *self = Self::new(opt)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{can_write_directly, TS_PACKET_SIZE, TS_SYNC_BYTE};
+
+    #[test]
+    fn direct_write_requires_empty_stash_and_aligned_synced_input() {
+        let aligned = vec![TS_SYNC_BYTE; TS_PACKET_SIZE * 2];
+        assert!(can_write_directly(true, &aligned));
+        assert!(!can_write_directly(false, &aligned));
+        assert!(!can_write_directly(true, &aligned[..aligned.len() - 1]));
+        assert!(!can_write_directly(true, &[0; TS_PACKET_SIZE]));
+        assert!(!can_write_directly(true, &[]));
     }
 }

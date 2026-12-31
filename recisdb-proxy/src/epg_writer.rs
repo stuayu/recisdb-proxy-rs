@@ -16,7 +16,7 @@
 //! なく、一定間隔(例: 10秒)か一定件数でフラッシュ" from the design.
 
 use std::collections::hash_map::Entry;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -98,6 +98,7 @@ impl EpgWriter {
         ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut flush_count: u32 = 0;
         let mut last_coverage_refresh = None;
+        let mut pending_coverage_muxes = HashSet::new();
 
         loop {
             tokio::select! {
@@ -114,21 +115,21 @@ impl EpgWriter {
                                 }
                             }
                             if batch.len() >= FLUSH_BATCH_SIZE {
-                                self.flush(&mut batch, &mut flush_count, &mut last_coverage_refresh).await;
+                                self.flush(&mut batch, &mut flush_count, &mut last_coverage_refresh, &mut pending_coverage_muxes).await;
                             }
                         }
                         None => {
                             // The static sender lives for the process
                             // lifetime, so this should not normally happen.
                             // Flush what we have and stop rather than spin.
-                            self.flush(&mut batch, &mut flush_count, &mut last_coverage_refresh).await;
+                            self.flush(&mut batch, &mut flush_count, &mut last_coverage_refresh, &mut pending_coverage_muxes).await;
                             info!("[EpgWriter] channel closed, stopping");
                             return;
                         }
                     }
                 }
                 _ = ticker.tick() => {
-                    self.flush(&mut batch, &mut flush_count, &mut last_coverage_refresh).await;
+                    self.flush(&mut batch, &mut flush_count, &mut last_coverage_refresh, &mut pending_coverage_muxes).await;
                 }
             }
         }
@@ -139,15 +140,18 @@ impl EpgWriter {
         batch: &mut HashMap<(u16, u16, u16, u16, u8), ProgramUpsert>,
         flush_count: &mut u32,
         last_coverage_refresh: &mut Option<Instant>,
+        pending_coverage_muxes: &mut HashSet<(u16, u16)>,
     ) {
-        if batch.is_empty() {
-            return;
-        }
         let records: Vec<ProgramUpsert> = batch.drain().map(|(_, v)| v).collect();
         let count = records.len();
+        let muxes = coverage_muxes(&records);
 
         let mut db = self.database.lock().await;
-        match db.upsert_programs_changed(&records) {
+        match if records.is_empty() {
+            Ok(Vec::new())
+        } else {
+            db.upsert_programs_changed(&records)
+        } {
             Ok(changed) => {
                 debug!(
                     "[EpgWriter] flushed {} program row(s); dropped_program_rows={}",
@@ -155,10 +159,17 @@ impl EpgWriter {
                     epg_collector::dropped_program_rows()
                 );
                 let now = Instant::now();
-                if coverage_refresh_due(*last_coverage_refresh, now, true) {
-                    if let Err(e) = db.refresh_epg_coverage() {
+                pending_coverage_muxes.extend(muxes);
+                if coverage_refresh_due(
+                    *last_coverage_refresh,
+                    now,
+                    !pending_coverage_muxes.is_empty(),
+                ) {
+                    let pending: Vec<_> = pending_coverage_muxes.iter().copied().collect();
+                    if let Err(e) = db.refresh_epg_coverage_for_muxes(&pending) {
                         warn!("[EpgWriter] failed to refresh coverage: {}", e);
                     } else {
+                        pending_coverage_muxes.clear();
                         *last_coverage_refresh = Some(now);
                     }
                 }
@@ -190,6 +201,9 @@ impl EpgWriter {
             ),
         }
 
+        if records.is_empty() {
+            return;
+        }
         *flush_count += 1;
         if flush_count.is_multiple_of(PRUNE_EVERY_N_FLUSHES) {
             let now = chrono::Utc::now().timestamp();
@@ -211,6 +225,14 @@ fn coverage_refresh_due(last: Option<Instant>, now: Instant, has_upserts: bool) 
     has_upserts && last.is_none_or(|last| now.duration_since(last) >= COVERAGE_REFRESH_INTERVAL)
 }
 
+fn coverage_muxes(records: &[ProgramUpsert]) -> HashSet<(u16, u16)> {
+    records
+        .iter()
+        .filter(|record| record.sid != 0 && record.tsid != 0)
+        .map(|record| (record.nid, record.tsid))
+        .collect()
+}
+
 #[cfg(test)]
 mod coverage_tests {
     use super::*;
@@ -230,6 +252,42 @@ mod coverage_tests {
             true
         ));
         assert!(!coverage_refresh_due(None, start, false));
+    }
+
+    #[test]
+    fn coverage_muxes_from_separate_batches_accumulate_until_refresh() {
+        fn record(nid: u16, sid: u16, tsid: u16) -> ProgramUpsert {
+            ProgramUpsert {
+                nid,
+                sid,
+                tsid,
+                event_id: 1,
+                start_at: 0,
+                duration_secs: 0,
+                free_ca_mode: false,
+                name: None,
+                description: None,
+                extended: None,
+                genre: None,
+                genres: None,
+                audios: None,
+                video: None,
+                updated_at: 1,
+                source: crate::database::EpgSource::Schedule,
+                basic_updated_at: None,
+                extended_updated_at: None,
+                shared_sid: None,
+                shared_event_id: None,
+            }
+        }
+
+        let mut pending = HashSet::new();
+        pending.extend(coverage_muxes(&[record(1, 10, 100)]));
+        pending.extend(coverage_muxes(&[record(2, 20, 200), record(3, 0, 300)]));
+        assert_eq!(pending, HashSet::from([(1, 100), (2, 200)]));
+        // Only a successful coverage refresh clears the accumulated work.
+        pending.clear();
+        assert!(pending.is_empty());
     }
 }
 

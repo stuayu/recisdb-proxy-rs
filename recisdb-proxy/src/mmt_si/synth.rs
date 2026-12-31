@@ -90,6 +90,10 @@ pub struct SiSynthesizer {
 }
 
 impl SiSynthesizer {
+    pub(super) fn force_psi(&mut self) {
+        self.psi_sent = false;
+    }
+
     pub fn sdr_video(&self) -> Option<bool> {
         self.muxer.sdr_video()
     }
@@ -682,5 +686,42 @@ mod tests {
         let shown = format!("{result:?}");
         assert!(shown.contains("NHK BS8K"), "{shown}");
         assert!(shown.contains("高度広帯域"), "{shown}");
+    }
+
+    #[test]
+    fn latest_mpt_received_while_media_is_paused_is_in_resumed_pmt() {
+        // MPT records continue to reach the Rust synthesizer while the C++
+        // access-unit callback is gated. A later PSI emission must use that
+        // newest track set, including tracks added during the pause.
+        let mut synth = SiSynthesizer {
+            sdt: Some(Sdt {
+                onid: 1,
+                tsid: 2,
+                services: vec![Service {
+                    id: 0x0066,
+                    kind: 1,
+                    eit_flags: 0,
+                    free_ca: false,
+                    provider: String::new(),
+                    name: "test".into(),
+                }],
+            }),
+            ..Default::default()
+        };
+        // KIND_MPT record: service id, track count, video track then audio.
+        let mut mpt = Vec::new();
+        mpt.extend_from_slice(&0x0066u16.to_le_bytes());
+        mpt.push(2);
+        for (id, video, tag) in [(7u32, true, 1u8), (8u32, false, 2u8)] {
+            mpt.extend_from_slice(&id.to_le_bytes());
+            mpt.extend_from_slice(&[u8::from(video), tag, 0, if video { 5 } else { 0 }]);
+        }
+        synth.record(KIND_MPT, &mpt);
+
+        let ts = synth.take(1);
+        let mut analyzer = TsAnalyzer::new_default();
+        analyzer.feed(&ts);
+        let pmt = analyzer.result().pmts.get(&0x0066).expect("PMT");
+        assert_eq!(pmt.streams.len(), 2);
     }
 }

@@ -55,18 +55,26 @@ function pidValue(item: unknown, key: string, position: number): unknown {
 
 function start() {
   window.clearInterval(timer)
-  void load()
-  timer = window.setInterval(load, 3000)
+  if (!document.hidden) void load()
+  timer = window.setInterval(() => {
+    if (!document.hidden) void load()
+  }, 3000)
+}
+
+function onVisibilityChange() {
+  if (!document.hidden) void load()
 }
 
 watch(() => props.sessionId, start)
 
 onMounted(() => {
   start()
+  document.addEventListener('visibilitychange', onVisibilityChange)
 })
 
 onUnmounted(() => {
   window.clearInterval(timer)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
 })
 </script>
 

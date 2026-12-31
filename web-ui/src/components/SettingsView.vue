@@ -13,6 +13,7 @@ const tabs = [
   { id: 'bcas', label: 'B-CAS', short: 'B-CAS' },
   { id: 'encode', label: '再エンコード', short: '再エンコード' },
   { id: 'log', label: 'ログ', short: 'ログ' },
+  { id: 'history', label: 'セッション履歴', short: '履歴' },
   { id: 'server', label: 'サーバーと更新', short: 'サーバー' },
 ] as const
 type TabId = (typeof tabs)[number]['id']
@@ -25,6 +26,7 @@ const tabEndpoint: Partial<Record<TabId, string>> = {
   scan: '/scan-config',
   encode: '/tsreplace-config',
   log: '/log-config',
+  history: '/session-history-config',
 }
 const tab = ref<TabId>('epg')
 const configs = reactive<Record<string, JsonRecord>>({})
@@ -197,6 +199,7 @@ const previewFields: Field[] = [
   { key: 'read_timeout_ms', label: '読み取りの待ち時間', unit: '秒', scale: 1000 },
 ]
 const logFields: Field[] = [{ key: 'retention_days', label: 'ログを残す日数', unit: '日' }]
+const historyFields: Field[] = [{ key: 'retention_days', label: '履歴を残す日数', unit: '日' }]
 const argumentKeys = ['arguments', 'preprocessor_arguments']
 const programKeys = ['command_path', 'preprocessor_path']
 
@@ -1207,6 +1210,19 @@ onMounted(load)
               </label>
             </template>
           <p class="muted">現在適用中: {{ values('/log-config').effective_level ?? '—' }}<template v-if="values('/log-config').env_override">（RUST_LOG: {{ values('/log-config').env_override }}）</template>。出力先は起動オプション <code>--log-dir</code> で指定します。</p>
+        </div>
+      </template>
+
+      <template v-else-if="tab === 'history' && configs['/session-history-config']">
+        <div class="set-card">
+          <h3>セッション履歴</h3>
+          <template v-for="field in present('/session-history-config', historyFields)" :key="field.key">
+            <label class="set-row">
+              <span>{{ field.label }}</span>
+              <span class="set-number"><input type="number" min="0" step="1" :value="numberValue('/session-history-config', field)" @input="setNumber('/session-history-config', field.key, $event, field.scale)" /><small>{{ field.unit }}</small></span>
+            </label>
+          </template>
+          <p class="muted">0 にすると自動削除しません。終了時刻から設定日数を過ぎた履歴を定期削除します。削除中の設定変更は次の削除バッチから反映されます。</p>
         </div>
       </template>
 

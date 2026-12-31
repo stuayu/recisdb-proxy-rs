@@ -26,7 +26,7 @@ use crate::tuner::encoder_pool::{
     self, EncodeKey, EncoderPool, EncoderPoolError, EncoderRuntimeConfig, SharedEncoder,
 };
 use crate::tuner::quality_scorer::QualityScorer;
-use crate::tuner::shared::{ReaderState, StopReason};
+use crate::tuner::shared::StopReason;
 use crate::tuner::{
     ts_analyzer::TsPacketAnalyzer, ChannelKey, SharedTuner, SlotPermit, TunerPool,
     TunerSubscription, WarmTunerHandle,
@@ -183,7 +183,7 @@ use crate::server::session_backpressure::{
     send_ts_frame, should_auto_promote_to_record, TsFrameSendOutcome, RECORD_OVERFLOW_TIMEOUT,
     RECORD_PRIORITY_THRESHOLD,
 };
-use crate::server::ts_queue::{session_budget_bytes, TsWriteQueue};
+use crate::server::ts_queue::{session_budget_bytes, StreamFrame, TsWriteQueue};
 
 /// A client session.
 pub struct Session {
@@ -216,7 +216,9 @@ pub struct Session {
     /// Watches `current_tuner`'s reader lifecycle so the run loop learns of
     /// an eviction or driver failure the moment it happens (P4). Refreshed
     /// by `finalize_tuner_switch`.
-    reader_state_rx: Option<tokio::sync::watch::Receiver<ReaderState>>,
+    reader_lifecycle_rx:
+        Option<tokio::sync::watch::Receiver<crate::tuner::shared::ReaderLifecycle>>,
+    reader_ended_runs: Option<u64>,
     /// Warm tuner handle for pre-opened BonDriver.
     warm_tuner: Option<WarmTunerHandle>,
     /// Warm tuner path.
@@ -389,7 +391,8 @@ impl Session {
             tuner_pool,
             database,
             current_tuner: None,
-            reader_state_rx: None,
+            reader_lifecycle_rx: None,
+            reader_ended_runs: None,
             warm_tuner: None,
             warm_tuner_path: None,
             current_tuner_path: None,
@@ -953,7 +956,8 @@ impl Session {
         self.tlv_packetizer_claim = None;
 
         if let Some(tuner) = self.current_tuner.take() {
-            self.reader_state_rx = None;
+            self.reader_lifecycle_rx = None;
+            self.reader_ended_runs = None;
             if tuner.subscriber_count() == 0 {
                 self.tuner_pool
                     .schedule_idle_close(tuner.key.clone(), tuner)
@@ -1173,20 +1177,68 @@ impl Session {
                         break;
                     }
 
-                    // Our tuner's reader changed state. Anything that is not
-                    // `Running` while we are streaming means the stream is
-                    // over — react immediately rather than on a poll tick.
+                    // Stopping is a stop request, not end-of-stream. The reader
+                    // publishes its final TS batch before moving to Stopped.
                     changed = async {
-                        match self.reader_state_rx.as_mut() {
-                            Some(rx) => rx.changed().await.is_ok(),
+                        match self.reader_lifecycle_rx.as_mut() {
+                            Some(rx) => {
+                                wait_for_reader_end(rx, self.reader_ended_runs.unwrap_or(0)).await
+                            }
                             None => std::future::pending::<bool>().await,
                         }
                     } => {
                         if !changed {
                             // Sender dropped: the SharedTuner is gone.
-                            self.reader_state_rx = None;
+                            self.reader_lifecycle_rx = None;
                         } else if let Some(tuner) = self.current_tuner.clone() {
-                            if !tuner.is_running() {
+                            let should_drain = self
+                                .reader_lifecycle_rx
+                                .as_ref()
+                                .is_some_and(|rx| rx.borrow().stopped);
+                            if let Some(rx) = self.reader_lifecycle_rx.as_ref() {
+                                self.reader_ended_runs = Some(rx.borrow().ended_runs);
+                            }
+                            if self.reader_ended_runs.is_some() {
+                                // The last read may have been published just
+                                // before this state notification. Drain it into
+                                // the socket writer before sending shutdown.
+                                let drain_mode = if should_drain {
+                                    stopped_drain_mode(
+                                        self.current_encoder.is_some(),
+                                        self.receiving_tlv(),
+                                    )
+                                } else {
+                                    StoppedDrainMode::Skip
+                                };
+                                if drain_mode != StoppedDrainMode::Skip {
+                                    loop {
+                                        let received = self.ts_receiver.as_mut().map(|rx| rx.try_recv());
+                                        match received {
+                                            Some(Ok(data)) => {
+                                                let disconnect = match drain_mode {
+                                                    StoppedDrainMode::Ts => self.send_ts_data(data).await?,
+                                                    StoppedDrainMode::Tlv => self.send_tlv_data(data).await?,
+                                                    StoppedDrainMode::Skip => false,
+                                                };
+                                                if disconnect { break; }
+                                            }
+                                            Some(Err(broadcast::error::TryRecvError::Lagged(count))) => {
+                                                if stopped_drain_lag_disconnect(self.stream_class) {
+                                                    error!("[Session {}] RECORD session lagged while draining stopped tuner ({} chunks skipped), disconnecting", self.id, count);
+                                                    self.disconnect_reason = Some("record_broadcast_lag".to_string());
+                                                    break;
+                                                }
+                                                // `try_recv` advanced past the skipped slots. Continue at
+                                                // the retained tail for non-RECORD streams.
+                                                continue;
+                                            }
+                                            _ => break,
+                                        }
+                                    }
+                                }
+                                if self.disconnect_reason.is_some() {
+                                    break;
+                                }
                                 let reason = tuner.stop_reason();
                                 match reason {
                                     StopReason::Evicted => warn!(
@@ -2065,7 +2117,11 @@ impl Session {
         // Re-point the reader-state watch at whatever tuner we just settled
         // on, so the run loop notices *this* reader dying (P4). Every
         // successful selection funnels through here.
-        self.reader_state_rx = self.current_tuner.as_ref().map(|t| t.subscribe_state());
+        self.reader_lifecycle_rx = self.current_tuner.as_ref().map(|t| {
+            let (lifecycle, ended_runs) = t.watch_lifecycle();
+            self.reader_ended_runs = Some(ended_runs);
+            lifecycle
+        });
         // Callers apply the selected channel's metadata before reaching this
         // point so a streaming encoder restarts with the new SID.
         self.restart_tsreplace_pipeline_if_streaming().await;
@@ -2086,6 +2142,7 @@ impl Session {
         tuner_path: &str,
         actual_bon_channel: u32,
     ) -> std::io::Result<()> {
+        self.ts_write_queue.advance_generation();
         self.apply_channel_metadata(tuner_path, 0, actual_bon_channel, None)
             .await;
         self.finalize_tuner_switch(tuner).await;
@@ -2138,6 +2195,7 @@ impl Session {
         actual_space: u32,
         actual_bon_channel: u32,
     ) -> std::io::Result<()> {
+        self.ts_write_queue.advance_generation();
         self.apply_channel_metadata(tuner_path, actual_space, actual_bon_channel, None)
             .await;
         self.finalize_tuner_switch(tuner).await;
@@ -2161,6 +2219,7 @@ impl Session {
         channel: u32,
         selected_service: ChannelServiceMetadata,
     ) -> std::io::Result<()> {
+        self.ts_write_queue.advance_generation();
         if self.state == SessionState::Ready {
             self.state = SessionState::TunerOpen;
         }
@@ -2842,6 +2901,11 @@ impl Session {
     /// Handle PurgeStream message.
     async fn handle_purge_stream(&mut self) -> std::io::Result<()> {
         debug!("[Session {}] Purging stream buffer", self.id);
+
+        // The writer may already have pulled old frames into its local batch.
+        // Mark the fence before acknowledging so it drops every untouched old
+        // frame; a partially written one is allowed to finish its envelope.
+        self.ts_write_queue.advance_generation();
 
         // Drain the receiver
         if let Some(rx) = &mut self.ts_receiver {
@@ -3590,26 +3654,15 @@ impl Session {
         data: Bytes,
         message_type: MessageType,
     ) -> std::io::Result<bool> {
-        use bytes::BufMut;
-        use recisdb_protocol::MAGIC;
-
-        let payload_len = data.len() as u32;
-        let mut frame = BytesMut::with_capacity(10 + data.len());
-        frame.put_slice(&MAGIC);
-        frame.put_u32_le(payload_len);
-        frame.put_u16_le(message_type.into());
-        frame.put_slice(&data);
-
-        let frame = frame.freeze();
-
-        let frames = match self.prefill_buffer.push(frame) {
-            Some(frames) => frames,
+        let frame =
+            StreamFrame::in_generation(message_type, data, self.ts_write_queue.generation());
+        let Some(frames) = self.prefill_buffer.push(frame) else {
             // Still filling: queued, nothing to send yet.
-            None => return Ok(false),
+            return Ok(false);
         };
 
         for frame in frames {
-            let data_len = frame.len();
+            let data_len = frame.wire_len();
 
             match send_ts_frame(
                 &self.ts_write_queue,
@@ -3807,9 +3860,19 @@ impl Session {
             &mut self.ctrl_write_tx,
             mpsc::channel(1).0,
         ));
-        if let Some(handle) = self.writer_handle.take() {
+        if let Some(mut handle) = self.writer_handle.take() {
             // Give the writer a few seconds to flush remaining data.
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), handle).await;
+            if tokio::time::timeout(std::time::Duration::from_secs(3), &mut handle)
+                .await
+                .is_err()
+            {
+                warn!(
+                    "[Session {}] Writer did not stop within 3s; aborting",
+                    self.id
+                );
+                handle.abort();
+                let _ = handle.await;
+            }
         }
 
         self.stop_warm_tuner().await;
@@ -3957,6 +4020,39 @@ fn remote_payload_is_tlv(payload: Option<crate::node::StreamPayload>) -> bool {
     payload == Some(crate::node::StreamPayload::Tlv)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StoppedDrainMode {
+    Skip,
+    Ts,
+    Tlv,
+}
+
+fn stopped_drain_mode(has_encoder: bool, receiving_tlv: bool) -> StoppedDrainMode {
+    if has_encoder {
+        StoppedDrainMode::Skip
+    } else if receiving_tlv {
+        StoppedDrainMode::Tlv
+    } else {
+        StoppedDrainMode::Ts
+    }
+}
+
+/// Waits until the reader run a session follows has ended; other lifecycle
+/// changes, such as the stop request itself, are waited through. `false` when
+/// the `SharedTuner` is gone.
+async fn wait_for_reader_end(
+    rx: &mut tokio::sync::watch::Receiver<crate::tuner::shared::ReaderLifecycle>,
+    ended_runs: u64,
+) -> bool {
+    rx.wait_for(|lifecycle| lifecycle.stopped || lifecycle.ended_runs != ended_runs)
+        .await
+        .is_ok()
+}
+
+fn stopped_drain_lag_disconnect(stream_class: StreamClass) -> bool {
+    stream_class == StreamClass::Record
+}
+
 async fn open_preferred_remote<T, F, Fut>(
     nid: u16,
     want_tlv: bool,
@@ -3986,6 +4082,40 @@ impl Drop for Session {
 mod tests {
     use super::*;
     use crate::server::ts_queue::budget_bytes;
+    use crate::tuner::shared::ReaderState;
+
+    #[tokio::test]
+    async fn a_stop_request_alone_does_not_end_the_session_wait() {
+        let tuner = SharedTuner::new(ChannelKey::simple("wait-for-end", 1), 2);
+        tuner.set_state(ReaderState::Starting);
+        tuner.set_state(ReaderState::Running);
+        let (mut lifecycle, ended_runs) = tuner.watch_lifecycle();
+
+        tuner.set_state(ReaderState::Stopping);
+        let early = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            wait_for_reader_end(&mut lifecycle, ended_runs),
+        )
+        .await;
+        assert!(early.is_err(), "the reader has not published its end yet");
+
+        tuner.set_state(ReaderState::Stopped);
+        assert!(wait_for_reader_end(&mut lifecycle, ended_runs).await);
+    }
+
+    #[test]
+    fn stopped_tuner_drain_preserves_session_output_mode() {
+        assert_eq!(stopped_drain_mode(true, false), StoppedDrainMode::Skip);
+        assert_eq!(stopped_drain_mode(true, true), StoppedDrainMode::Skip);
+        assert_eq!(stopped_drain_mode(false, true), StoppedDrainMode::Tlv);
+        assert_eq!(stopped_drain_mode(false, false), StoppedDrainMode::Ts);
+    }
+
+    #[test]
+    fn stopped_tuner_drain_disconnects_record_after_broadcast_lag() {
+        assert!(stopped_drain_lag_disconnect(StreamClass::Record));
+        assert!(!stopped_drain_lag_disconnect(StreamClass::View));
+    }
 
     #[tokio::test]
     async fn 遠隔選局はtlv優先で形式非対応時のみtsへ戻る() {
@@ -4248,11 +4378,16 @@ mod tests {
     /// keep the timeout test fast while still exercising the real code path.
     const TEST_RECORD_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(20);
 
-    /// Build a queue whose byte budget admits exactly one 5-byte frame, so the
-    /// "full" branch is reached by *bytes* rather than by slot count.
-    fn tiny_queue() -> (TsWriteQueue, mpsc::Receiver<Bytes>) {
-        let (queue, rx, _shared) = TsWriteQueue::new(5);
-        (queue, rx)
+    fn stream_frame(payload: &'static [u8]) -> StreamFrame {
+        StreamFrame::new(MessageType::TsData, Bytes::from_static(payload))
+    }
+
+    /// The budget admits one 5-byte payload plus its wire header.
+    fn tiny_queue() -> (
+        TsWriteQueue,
+        mpsc::Receiver<crate::server::ts_queue::QueuedStreamFrame>,
+    ) {
+        TsWriteQueue::new(HEADER_SIZE + 5)
     }
 
     #[tokio::test]
@@ -4261,7 +4396,7 @@ mod tests {
         assert_eq!(
             send_ts_frame(
                 &queue,
-                Bytes::from_static(b"first"),
+                stream_frame(b"first"),
                 StreamClass::View,
                 TEST_RECORD_TIMEOUT
             )
@@ -4271,7 +4406,7 @@ mod tests {
 
         let outcome = send_ts_frame(
             &queue,
-            Bytes::from_static(b"second"),
+            stream_frame(b"second"),
             StreamClass::View,
             TEST_RECORD_TIMEOUT,
         )
@@ -4279,7 +4414,7 @@ mod tests {
         assert_eq!(outcome, TsFrameSendOutcome::DroppedFull);
 
         // Only the original frame is queued; the second was dropped, not enqueued.
-        assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"first"));
+        assert_eq!(rx.try_recv().unwrap().frame.payload, b"first"[..]);
         assert!(rx.try_recv().is_err());
     }
 
@@ -4288,7 +4423,7 @@ mod tests {
         let (queue, mut rx) = tiny_queue();
         send_ts_frame(
             &queue,
-            Bytes::from_static(b"first"),
+            stream_frame(b"first"),
             StreamClass::Preview,
             TEST_RECORD_TIMEOUT,
         )
@@ -4296,13 +4431,13 @@ mod tests {
 
         let outcome = send_ts_frame(
             &queue,
-            Bytes::from_static(b"second"),
+            stream_frame(b"second"),
             StreamClass::Preview,
             TEST_RECORD_TIMEOUT,
         )
         .await;
         assert_eq!(outcome, TsFrameSendOutcome::DroppedFull);
-        assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"first"));
+        assert_eq!(rx.try_recv().unwrap().frame.payload, b"first"[..]);
         assert!(rx.try_recv().is_err());
     }
 
@@ -4311,7 +4446,7 @@ mod tests {
         let (queue, _rx) = tiny_queue();
         send_ts_frame(
             &queue,
-            Bytes::from_static(b"first"),
+            stream_frame(b"first"),
             StreamClass::Record,
             TEST_RECORD_TIMEOUT,
         )
@@ -4322,7 +4457,7 @@ mod tests {
         // (STREAMING_DESIGN.md §12-1).
         let outcome = send_ts_frame(
             &queue,
-            Bytes::from_static(b"second"),
+            stream_frame(b"second"),
             StreamClass::Record,
             TEST_RECORD_TIMEOUT,
         )
@@ -4335,7 +4470,7 @@ mod tests {
         let (queue, mut rx) = tiny_queue();
         send_ts_frame(
             &queue,
-            Bytes::from_static(b"first"),
+            stream_frame(b"first"),
             StreamClass::Record,
             TEST_RECORD_TIMEOUT,
         )
@@ -4343,32 +4478,34 @@ mod tests {
 
         // Simulate the writer task draining the first frame while the sender
         // waits: the RECORD send must resume and deliver, not time out.
-        let shared = Arc::clone(queue.shared());
-        tokio::spawn(async move {
+        let writer = async {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            shared.release(5);
-        });
+            let first = rx.try_recv().unwrap();
+            assert_eq!(first.frame.payload, b"first"[..]);
+            drop(first);
+        };
 
-        let outcome = send_ts_frame(
-            &queue,
-            Bytes::from_static(b"secnd"),
-            StreamClass::Record,
-            std::time::Duration::from_secs(5),
-        )
-        .await;
+        let (outcome, ()) = tokio::join!(
+            send_ts_frame(
+                &queue,
+                stream_frame(b"secnd"),
+                StreamClass::Record,
+                std::time::Duration::from_secs(5),
+            ),
+            writer,
+        );
         assert_eq!(outcome, TsFrameSendOutcome::Sent);
-        assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"first"));
-        assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"secnd"));
+        assert_eq!(rx.try_recv().unwrap().frame.payload, b"secnd"[..]);
     }
 
     #[tokio::test]
     async fn writer_closed_is_detected_for_view_and_record() {
-        let (queue, rx, _shared) = TsWriteQueue::new(1024);
+        let (queue, rx) = TsWriteQueue::new(1024);
         drop(rx);
         assert_eq!(
             send_ts_frame(
                 &queue,
-                Bytes::from_static(b"x"),
+                stream_frame(b"x"),
                 StreamClass::View,
                 TEST_RECORD_TIMEOUT
             )
@@ -4378,7 +4515,7 @@ mod tests {
         assert_eq!(
             send_ts_frame(
                 &queue,
-                Bytes::from_static(b"y"),
+                stream_frame(b"y"),
                 StreamClass::Record,
                 TEST_RECORD_TIMEOUT
             )
@@ -4391,12 +4528,12 @@ mod tests {
     /// a leak here throttles the session down to a standstill over time.
     #[tokio::test]
     async fn a_failed_handoff_returns_its_bytes_to_the_budget() {
-        let (queue, rx, shared) = TsWriteQueue::new(1024);
+        let (queue, rx) = TsWriteQueue::new(1024);
         drop(rx);
         assert_eq!(
             send_ts_frame(
                 &queue,
-                Bytes::from_static(b"x"),
+                stream_frame(b"x"),
                 StreamClass::View,
                 TEST_RECORD_TIMEOUT
             )
@@ -4404,7 +4541,7 @@ mod tests {
             TsFrameSendOutcome::WriterClosed
         );
         assert_eq!(
-            shared.queued(),
+            queue.shared().queued(),
             0,
             "reservation must be released on failure"
         );

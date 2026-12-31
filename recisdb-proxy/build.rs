@@ -153,7 +153,7 @@ fn build_mmt_si_wrapper() {
         .include(vendor.join("include"))
         .include(vendor.join("src"))
         .flag_if_supported("/utf-8")
-        .flag_if_supported("/EHsc")
+        .flag_if_supported("/EHa")
         .file("src/mmt_si_wrap.cpp");
     for entry in glob::glob("vendor/aribtlv/src/*.cpp").unwrap() {
         b.file(entry.unwrap());

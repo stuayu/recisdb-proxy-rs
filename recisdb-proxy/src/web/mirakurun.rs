@@ -1153,19 +1153,45 @@ pub async fn get_programs(
     State(web_state): State<Arc<WebState>>,
     Query(query): Query<MirakurunProgramsQuery>,
 ) -> Response {
-    let programs = {
+    // Shared with `/api/programs`: both endpoints can return the whole guide,
+    // so bound their aggregate read and response-building concurrency.
+    let _read_slot = crate::web::state::acquire_program_read_slot().await;
+    let path = {
+        let db = web_state.database.lock().await;
+        db.file_path().map(std::path::Path::to_path_buf)
+    };
+    let programs = if let Some(path) = path {
+        let nid = query.network_id;
+        let sid = query.service_id;
+        match tokio::task::spawn_blocking(move || {
+            let db = crate::database::Database::open_read_only(path)?;
+            Ok::<_, crate::database::DatabaseError>(
+                db.get_programs(i64::MIN, i64::MAX, nid, sid)?
+                    .into_iter()
+                    .map(program_record_to_mirakurun)
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .await
+        {
+            Ok(Ok(p)) => return Json(p).into_response(),
+            Ok(Err(e)) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        }
+    } else {
+        // In-memory databases have no independent file connection. Keep the
+        // existing shared-connection behavior for this test-only storage.
         let db = web_state.database.lock().await;
         match db.get_programs(i64::MIN, i64::MAX, query.network_id, query.service_id) {
-            Ok(p) => p,
+            Ok(p) => p
+                .into_iter()
+                .map(program_record_to_mirakurun)
+                .collect::<Vec<_>>(),
             Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         }
     };
 
-    let result: Vec<MirakurunProgram> = programs
-        .into_iter()
-        .map(program_record_to_mirakurun)
-        .collect();
-    Json(result).into_response()
+    Json(programs).into_response()
 }
 
 /// Ceiling applied to `X-Mirakurun-Priority` before it becomes an
