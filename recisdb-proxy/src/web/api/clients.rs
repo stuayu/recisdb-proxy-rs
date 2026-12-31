@@ -191,8 +191,11 @@ pub async fn get_stats(State(web_state): State<Arc<WebState>>) -> impl IntoRespo
 pub async fn dashboard_events(
     State(_web_state): State<Arc<WebState>>,
 ) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
+    // State changes are not currently published by every producer. A 30s
+    // invalidation is the low-frequency safety refresh for clients behind
+    // proxies that keep SSE open but do not receive another event.
     let events = stream::unfold(0_u64, |sequence| async move {
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::time::sleep(Duration::from_secs(30)).await;
         let event = Event::default()
             .event("refresh")
             .id(sequence.to_string())

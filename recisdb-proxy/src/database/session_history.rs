@@ -19,6 +19,7 @@ impl Database {
             "INSERT INTO session_history (session_id, client_address, tuner_path, channel_info, channel_name, started_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![session_id as i64, client_address, tuner_path, channel_info, channel_name, started_at],
         )?;
+        self.session_count_cache.set(None);
         Ok(self.conn.last_insert_rowid())
     }
 
@@ -106,10 +107,15 @@ impl Database {
 
     /// Get total session count from database.
     pub fn get_total_session_count(&self) -> Result<u64> {
+        if let Some(count) = self.session_count_cache.get() {
+            return Ok(count);
+        }
         let count: i64 =
             self.conn
                 .query_row("SELECT COUNT(*) FROM session_history", [], |row| row.get(0))?;
-        Ok(count as u64)
+        let count = count as u64;
+        self.session_count_cache.set(Some(count));
+        Ok(count)
     }
 
     /// Get session history with pagination and optional client address filter.
@@ -174,5 +180,20 @@ impl Database {
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
         Ok((rows, total))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::database::Database;
+
+    #[test]
+    fn session_count_cache_is_invalidated_by_new_sessions() {
+        let db = Database::open_in_memory().unwrap();
+        assert_eq!(db.get_total_session_count().unwrap(), 0);
+        db.insert_session_start(10, "127.0.0.1", None, None, None, 100)
+            .unwrap();
+        assert_eq!(db.get_total_session_count().unwrap(), 1);
     }
 }

@@ -145,6 +145,10 @@ impl EpgWriter {
         }
         let records: Vec<ProgramUpsert> = batch.drain().map(|(_, v)| v).collect();
         let count = records.len();
+        let muxes: std::collections::HashSet<(u16, u16)> = records
+            .iter()
+            .map(|record| (record.nid, record.tsid))
+            .collect();
 
         let mut db = self.database.lock().await;
         match db.upsert_programs_changed(&records) {
@@ -156,7 +160,8 @@ impl EpgWriter {
                 );
                 let now = Instant::now();
                 if coverage_refresh_due(*last_coverage_refresh, now, true) {
-                    if let Err(e) = db.refresh_epg_coverage() {
+                    let muxes: Vec<_> = muxes.iter().copied().collect();
+                    if let Err(e) = db.refresh_epg_coverage_for_muxes(&muxes) {
                         warn!("[EpgWriter] failed to refresh coverage: {}", e);
                     } else {
                         *last_coverage_refresh = Some(now);

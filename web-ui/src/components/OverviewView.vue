@@ -28,11 +28,15 @@ const systemMemory = computed(() => record(systemMetrics.value.memory))
 const systemNetwork = computed(() => record(systemMetrics.value.network))
 const systemGpus = computed(() => {
   const gpus = systemMetrics.value.gpus
-  return Array.isArray(gpus) ? gpus.filter((gpu): gpu is JsonRecord => !!gpu && typeof gpu === 'object') : []
+  return Array.isArray(gpus)
+    ? gpus.filter((gpu): gpu is JsonRecord => !!gpu && typeof gpu === 'object')
+    : []
 })
 const systemGpuHistory = computed(() =>
   Array.isArray(systemHistory.value.gpu_usage)
-    ? systemHistory.value.gpu_usage.filter((gpu): gpu is JsonRecord => !!gpu && typeof gpu === 'object')
+    ? systemHistory.value.gpu_usage.filter(
+        (gpu): gpu is JsonRecord => !!gpu && typeof gpu === 'object',
+      )
     : [],
 )
 function gpuHistory(gpu: JsonRecord): unknown {
@@ -78,8 +82,14 @@ async function loadSystemMetrics() {
 }
 function startSystemMetrics() {
   window.clearInterval(systemTimer)
-  void loadSystemMetrics()
-  systemTimer = window.setInterval(loadSystemMetrics, 5000)
+  if (!document.hidden) void loadSystemMetrics()
+  systemTimer = window.setInterval(() => {
+    if (!document.hidden) void loadSystemMetrics()
+  }, 5000)
+  document.addEventListener('visibilitychange', onSystemMetricsVisibility)
+}
+function onSystemMetricsVisibility() {
+  if (!document.hidden) void loadSystemMetrics()
 }
 function openPreview(row: JsonRecord) {
   if (row.sid == null) return
@@ -122,7 +132,10 @@ function initialClientKeys(): string[] {
         )
         // 接続方式は BNDP と HTTP(EPGStation 等)を見分ける唯一の列なので、
         // 列構成を保存済みの利用者にも必ず出す(保存値には無い新しい列)。
-        if (valid.length) return valid.includes('protocol') ? valid : ['session_id', 'protocol', ...valid.filter((key) => key !== 'session_id')]
+        if (valid.length)
+          return valid.includes('protocol')
+            ? valid
+            : ['session_id', 'protocol', ...valid.filter((key) => key !== 'session_id')]
       }
     } catch {
       localStorage.removeItem(clientColumnsStorageKey)
@@ -256,6 +269,7 @@ onMounted(() => {
 onUnmounted(() => {
   store.stop()
   window.clearInterval(systemTimer)
+  document.removeEventListener('visibilitychange', onSystemMetricsVisibility)
 })
 </script>
 <template>
@@ -284,16 +298,32 @@ onUnmounted(() => {
         <article>
           <strong>CPU</strong>
           <div class="system-metric-value">
-            {{ Number.isFinite(Number(systemCpu.usage_percent)) ? `${Number(systemCpu.usage_percent).toFixed(1)}%` : '—' }}
+            {{
+              Number.isFinite(Number(systemCpu.usage_percent))
+                ? `${Number(systemCpu.usage_percent).toFixed(1)}%`
+                : '—'
+            }}
           </div>
-          <span class="muted">{{ systemCpu.cores ?? '—' }} コア / load {{ systemCpu.load_average_1 ?? '—' }}</span>
-          <MetricSparkline :source="systemHistory.cpu_usage" unit="%" label="CPU使用率推移" :height="150" />
+          <span class="muted"
+            >{{ systemCpu.cores ?? '—' }} コア / load {{ systemCpu.load_average_1 ?? '—' }}</span
+          >
+          <MetricSparkline
+            :source="systemHistory.cpu_usage"
+            unit="%"
+            label="CPU使用率推移"
+            :height="150"
+          />
         </article>
         <article>
           <strong>メモリ</strong>
           <div class="system-metric-value">{{ formatBytes(systemMemory.used_bytes) }}</div>
           <span class="muted">/ {{ formatBytes(systemMemory.total_bytes) }}</span>
-          <MetricSparkline :source="systemHistory.memory_used" unit="bytes" label="メモリ使用量推移" :height="150" />
+          <MetricSparkline
+            :source="systemHistory.memory_used"
+            unit="bytes"
+            label="メモリ使用量推移"
+            :height="150"
+          />
         </article>
         <template v-if="systemGpus.length">
           <article v-for="gpu in systemGpus" :key="`${gpu.vendor}-${gpu.index}`">
@@ -306,22 +336,43 @@ onUnmounted(() => {
             </span>
             <details v-if="systemGpus.length >= 3" class="gpu-chart-details">
               <summary>グラフを表示</summary>
-              <MetricSparkline :source="gpuHistory(gpu)" unit="%" :label="`${gpu.vendor} #${gpu.index} 使用率推移`" :height="150" />
+              <MetricSparkline
+                :source="gpuHistory(gpu)"
+                unit="%"
+                :label="`${gpu.vendor} #${gpu.index} 使用率推移`"
+                :height="150"
+              />
             </details>
-            <MetricSparkline v-else :source="gpuHistory(gpu)" unit="%" :label="`${gpu.vendor} #${gpu.index} 使用率推移`" :height="150" />
+            <MetricSparkline
+              v-else
+              :source="gpuHistory(gpu)"
+              unit="%"
+              :label="`${gpu.vendor} #${gpu.index} 使用率推移`"
+              :height="150"
+            />
           </article>
         </template>
         <article>
           <strong>ネットワーク受信</strong>
           <div class="system-metric-value">{{ formatRate(systemNetwork.receive_bps) }}</div>
           <span class="muted">累計 {{ formatBytes(systemNetwork.received_bytes) }}</span>
-          <MetricSparkline :source="systemHistory.network_receive_bps" unit="bps" label="ネットワーク受信速度推移" :height="150" />
+          <MetricSparkline
+            :source="systemHistory.network_receive_bps"
+            unit="bps"
+            label="ネットワーク受信速度推移"
+            :height="150"
+          />
         </article>
         <article>
           <strong>ネットワーク送信</strong>
           <div class="system-metric-value">{{ formatRate(systemNetwork.transmit_bps) }}</div>
           <span class="muted">累計 {{ formatBytes(systemNetwork.transmitted_bytes) }}</span>
-          <MetricSparkline :source="systemHistory.network_transmit_bps" unit="bps" label="ネットワーク送信速度推移" :height="150" />
+          <MetricSparkline
+            :source="systemHistory.network_transmit_bps"
+            unit="bps"
+            label="ネットワーク送信速度推移"
+            :height="150"
+          />
         </article>
       </div>
     </section>
@@ -353,11 +404,7 @@ onUnmounted(() => {
         </thead>
         <tbody>
           <tr v-for="row in store.clients" :key="String(row.session_id)">
-            <td
-              v-for="column in visibleClientColumns"
-              :key="column.key"
-              :data-label="column.label"
-            >
+            <td v-for="column in visibleClientColumns" :key="column.key" :data-label="column.label">
               <span v-text="cellText(row, column.key)" />
               <!-- 形式の列を隠していても、生 TLV のセッションはチャンネル欄で分かるようにする。 -->
               <span
@@ -385,14 +432,12 @@ onUnmounted(() => {
             </td>
             <td data-label="ロック">
               <span v-if="row.locked" class="badge badge-locked">🔒 ロック中</span>
-              <span v-else-if="row.lock_override" class="badge badge-unlocked">解除済み(override)</span>
+              <span v-else-if="row.lock_override" class="badge badge-unlocked"
+                >解除済み(override)</span
+              >
               <span v-else class="muted">—</span>
               <div class="actions lock-actions">
-                <button
-                  v-if="row.locked"
-                  class="button small secondary"
-                  @click="releaseLock(row)"
-                >
+                <button v-if="row.locked" class="button small secondary" @click="releaseLock(row)">
                   ロック解除
                 </button>
                 <button
@@ -446,7 +491,11 @@ onUnmounted(() => {
           </div>
           <button class="button secondary" @click="closePreview">閉じる</button>
         </div>
-        <PreviewPlayer :key="`${previewNid}-${previewSid}`" :initial-sid="previewSid" :initial-nid="previewNid" />
+        <PreviewPlayer
+          :key="`${previewNid}-${previewSid}`"
+          :initial-sid="previewSid"
+          :initial-nid="previewNid"
+        />
       </section>
     </div>
   </section>

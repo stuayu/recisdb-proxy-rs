@@ -10,6 +10,7 @@ export const useDashboardStore = defineStore('dashboard', {
     lastUpdated: 0,
     timer: 0 as number,
     eventAbort: null as AbortController | null,
+    visibilityHandler: null as (() => void) | null,
   }),
   actions: {
     async refresh() {
@@ -33,10 +34,18 @@ export const useDashboardStore = defineStore('dashboard', {
       }
     },
     start() {
-      this.refresh()
+      if (!document.hidden) void this.refresh()
       window.clearInterval(this.timer)
       // Slow fallback polling remains for proxies that buffer/disable SSE.
-      this.timer = window.setInterval(() => this.refresh(), 30000)
+      this.timer = window.setInterval(() => {
+        if (!document.hidden) void this.refresh()
+      }, 30000)
+      if (this.visibilityHandler)
+        document.removeEventListener('visibilitychange', this.visibilityHandler)
+      this.visibilityHandler = () => {
+        if (!document.hidden) void this.refresh()
+      }
+      document.addEventListener('visibilitychange', this.visibilityHandler)
       this.connectEvents()
     },
     async connectEvents() {
@@ -58,7 +67,8 @@ export const useDashboardStore = defineStore('dashboard', {
           buffer += decoder.decode(result.value, { stream: true })
           const events = buffer.split('\n\n')
           buffer = events.pop() || ''
-          if (events.some((event) => event.includes('event: refresh'))) await this.refresh()
+          if (!document.hidden && events.some((event) => event.includes('event: refresh')))
+            await this.refresh()
         }
       } catch (error) {
         if (!controller.signal.aborted)
@@ -67,6 +77,9 @@ export const useDashboardStore = defineStore('dashboard', {
     },
     stop() {
       window.clearInterval(this.timer)
+      if (this.visibilityHandler)
+        document.removeEventListener('visibilitychange', this.visibilityHandler)
+      this.visibilityHandler = null
       this.eventAbort?.abort()
       this.eventAbort = null
     },

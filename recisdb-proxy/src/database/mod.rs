@@ -82,6 +82,7 @@ type MigrationFn = fn(&Database) -> Result<()>;
 /// Main database connection wrapper.
 pub struct Database {
     conn: Connection,
+    session_count_cache: std::cell::Cell<Option<u64>>,
 }
 
 impl Database {
@@ -102,7 +103,10 @@ impl Database {
              PRAGMA foreign_keys = ON;",
         )?;
 
-        let db = Self { conn };
+        let db = Self {
+            conn,
+            session_count_cache: std::cell::Cell::new(None),
+        };
         db.initialize_schema()?;
 
         Ok(db)
@@ -113,7 +117,10 @@ impl Database {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
 
-        let db = Self { conn };
+        let db = Self {
+            conn,
+            session_count_cache: std::cell::Cell::new(None),
+        };
         db.initialize_schema()?;
 
         Ok(db)
@@ -2689,7 +2696,10 @@ mod tests {
             "CREATE TABLE programs (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO programs(id,name) VALUES (7,'legacy');",
         )
         .unwrap();
-        let db = Database { conn };
+        let db = Database {
+            conn,
+            session_count_cache: std::cell::Cell::new(None),
+        };
         db.migration_042_programs_audio_video_components().unwrap();
         db.migration_042_programs_audio_video_components().unwrap();
         let columns: Vec<String> = db

@@ -388,6 +388,39 @@ impl Database {
         tx.commit()?;
         Ok(coverage)
     }
+
+    /// Refresh the auxiliary program coverage for only the multiplexes whose
+    /// program rows were touched by the latest EPG batch.
+    pub fn refresh_epg_coverage_for_muxes(&self, muxes: &[(u16, u16)]) -> Result<()> {
+        if muxes.is_empty() {
+            return Ok(());
+        }
+        let tx = self.connection().unchecked_transaction()?;
+        {
+            let mut state = tx.prepare_cached(
+                "INSERT INTO epg_scan_states(network_id,tsid) VALUES(?1,?2)
+             ON CONFLICT(network_id,tsid) DO NOTHING",
+            )?;
+            let mut coverage = tx.prepare_cached(
+                "SELECT MAX(start_at + duration_secs), MAX(updated_at)
+             FROM programs WHERE nid=?1 AND tsid=?2 AND sid != 0",
+            )?;
+            let mut update = tx.prepare_cached(
+                "UPDATE epg_scan_states SET coverage_until=?3,
+             last_eit_received_at=CASE WHEN ?4 IS NULL THEN last_eit_received_at
+               ELSE MAX(COALESCE(last_eit_received_at,0),?4) END
+             WHERE network_id=?1 AND tsid=?2",
+            )?;
+            for &(nid, tsid) in muxes {
+                state.execute(params![nid, tsid])?;
+                let (until, updated): (Option<i64>, Option<i64>) =
+                    coverage.query_row(params![nid, tsid], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                update.execute(params![nid, tsid, until, updated])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
     pub fn get_epg_scan_states(&self) -> Result<Vec<EpgScanState>> {
         let mut stmt = self.connection().prepare("SELECT network_id,tsid,last_scan_started_at,last_scan_completed_at,last_eit_received_at,coverage_until,section_coverage_until,services_total,services_complete,last_complete_at,last_scan_status,next_eligible_at,last_tuner_id,last_node_id,failure_count,last_failure_reason FROM epg_scan_states ORDER BY network_id,tsid")?;
         let rows = stmt

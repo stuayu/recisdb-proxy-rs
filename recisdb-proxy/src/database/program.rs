@@ -76,7 +76,10 @@ impl Database {
     /// a batch is flushed periodically, and a slightly stale duplicate must
     /// never clobber a newer row written by an earlier flush.
     pub fn upsert_programs(&mut self, programs: &[ProgramUpsert]) -> Result<usize> {
-        self.upsert_programs_inner(programs, None)
+        let tx = self.transaction()?;
+        let count = Self::upsert_programs_inner(&tx, programs, None)?;
+        tx.commit()?;
+        Ok(count)
     }
 
     /// Persist a batch and return only rows whose Mirakurun-visible fields changed.
@@ -84,60 +87,107 @@ impl Database {
         &mut self,
         programs: &[ProgramUpsert],
     ) -> Result<Vec<ProgramUpsert>> {
-        let mut before = HashMap::new();
-        for p in programs {
-            let snapshot = self.connection().query_row(
-                "SELECT start_at,duration_secs,name,description,extended,genre,free_ca_mode,audios,video,genres FROM programs WHERE nid=?1 AND sid=?2 AND tsid=?3 AND event_id=?4",
-                params![p.nid as i32,p.sid as i32,p.tsid as i32,p.event_id as i32],
-                |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<i64>>(5)?,r.get::<_,bool>(6)?,r.get::<_,Option<String>>(7)?,r.get::<_,Option<String>>(8)?,r.get::<_,Option<String>>(9)?)),
-            ).optional()?;
-            before.insert((p.nid, p.sid, p.tsid, p.event_id), snapshot);
+        if programs.is_empty() {
+            return Ok(Vec::new());
         }
-        self.upsert_programs(programs)?;
-        let mut changed = HashMap::new();
-        for p in programs {
-            let after = self.connection().query_row(
+        let tx = self.transaction()?;
+        let mut before = HashMap::new();
+        {
+            let mut stmt = tx.prepare_cached(
                 "SELECT start_at,duration_secs,name,description,extended,genre,free_ca_mode,audios,video,genres FROM programs WHERE nid=?1 AND sid=?2 AND tsid=?3 AND event_id=?4",
-                params![p.nid as i32,p.sid as i32,p.tsid as i32,p.event_id as i32],
-                |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<i64>>(5)?,r.get::<_,bool>(6)?,r.get::<_,Option<String>>(7)?,r.get::<_,Option<String>>(8)?,r.get::<_,Option<String>>(9)?)),
-            ).optional()?;
-            let key = (p.nid, p.sid, p.tsid, p.event_id);
-            if before.get(&key) != Some(&after) {
-                if let Some((
-                    start_at,
-                    duration,
-                    name,
-                    description,
-                    extended,
-                    genre,
-                    free_ca_mode,
-                    audios_json,
-                    video_json,
-                    genres_json,
-                )) = after
-                {
-                    let mut visible = p.clone();
-                    visible.start_at = start_at;
-                    visible.duration_secs = duration;
-                    visible.name = name;
-                    visible.description = description;
-                    visible.extended = extended;
-                    visible.genre = genre;
-                    visible.free_ca_mode = free_ca_mode;
-                    visible.audios = audios_json.and_then(|json| serde_json::from_str(&json).ok());
-                    visible.video = video_json.and_then(|json| serde_json::from_str(&json).ok());
-                    visible.genres = genres_json.and_then(|json| serde_json::from_str(&json).ok());
-                    changed.insert(key, visible);
+            )?;
+            for p in programs {
+                let snapshot = stmt
+                    .query_row(
+                        params![p.nid as i32, p.sid as i32, p.tsid as i32, p.event_id as i32],
+                        |r| {
+                            Ok((
+                                r.get::<_, i64>(0)?,
+                                r.get::<_, i64>(1)?,
+                                r.get::<_, Option<String>>(2)?,
+                                r.get::<_, Option<String>>(3)?,
+                                r.get::<_, Option<String>>(4)?,
+                                r.get::<_, Option<i64>>(5)?,
+                                r.get::<_, bool>(6)?,
+                                r.get::<_, Option<String>>(7)?,
+                                r.get::<_, Option<String>>(8)?,
+                                r.get::<_, Option<String>>(9)?,
+                            ))
+                        },
+                    )
+                    .optional()?;
+                before.insert((p.nid, p.sid, p.tsid, p.event_id), snapshot);
+            }
+        }
+        Self::upsert_programs_inner(&tx, programs, None)?;
+        let mut changed = HashMap::new();
+        {
+            let mut stmt = tx.prepare_cached(
+                "SELECT start_at,duration_secs,name,description,extended,genre,free_ca_mode,audios,video,genres FROM programs WHERE nid=?1 AND sid=?2 AND tsid=?3 AND event_id=?4",
+            )?;
+            for p in programs {
+                let after = stmt
+                    .query_row(
+                        params![p.nid as i32, p.sid as i32, p.tsid as i32, p.event_id as i32],
+                        |r| {
+                            Ok((
+                                r.get::<_, i64>(0)?,
+                                r.get::<_, i64>(1)?,
+                                r.get::<_, Option<String>>(2)?,
+                                r.get::<_, Option<String>>(3)?,
+                                r.get::<_, Option<String>>(4)?,
+                                r.get::<_, Option<i64>>(5)?,
+                                r.get::<_, bool>(6)?,
+                                r.get::<_, Option<String>>(7)?,
+                                r.get::<_, Option<String>>(8)?,
+                                r.get::<_, Option<String>>(9)?,
+                            ))
+                        },
+                    )
+                    .optional()?;
+                let key = (p.nid, p.sid, p.tsid, p.event_id);
+                if before.get(&key) != Some(&after) {
+                    if let Some((
+                        start_at,
+                        duration,
+                        name,
+                        description,
+                        extended,
+                        genre,
+                        free_ca_mode,
+                        audios_json,
+                        video_json,
+                        genres_json,
+                    )) = after
+                    {
+                        let mut visible = p.clone();
+                        visible.start_at = start_at;
+                        visible.duration_secs = duration;
+                        visible.name = name;
+                        visible.description = description;
+                        visible.extended = extended;
+                        visible.genre = genre;
+                        visible.free_ca_mode = free_ca_mode;
+                        visible.audios =
+                            audios_json.and_then(|json| serde_json::from_str(&json).ok());
+                        visible.video =
+                            video_json.and_then(|json| serde_json::from_str(&json).ok());
+                        visible.genres =
+                            genres_json.and_then(|json| serde_json::from_str(&json).ok());
+                        changed.insert(key, visible);
+                    }
                 }
             }
         }
         // A flush may contain p/f and schedule inputs for one DB row. Emit at
         // most one event, preferring a named payload (the client drops unnamed).
-        Ok(changed.into_values().filter(|p| p.name.is_some()).collect())
+        let result = changed.into_values().filter(|p| p.name.is_some()).collect();
+        tx.commit()?;
+        Ok(result)
     }
 
     fn upsert_programs_inner(
-        &mut self,
+        tx: &rusqlite::Transaction<'_>,
         programs: &[ProgramUpsert],
         clocks: Option<&[ProgramUpsertWithClocks]>,
     ) -> Result<usize> {
@@ -145,7 +195,6 @@ impl Database {
             return Ok(0);
         }
 
-        let tx = self.transaction()?;
         let component_json = programs
             .iter()
             .map(|p| {
@@ -263,8 +312,6 @@ impl Database {
                 ])?;
             }
         }
-        tx.commit()?;
-
         Ok(programs.len())
     }
 
@@ -275,7 +322,10 @@ impl Database {
         rows: &[ProgramUpsertWithClocks],
     ) -> Result<usize> {
         let programs: Vec<_> = rows.iter().map(|row| row.program.clone()).collect();
-        self.upsert_programs_inner(&programs, Some(rows))
+        let tx = self.transaction()?;
+        let count = Self::upsert_programs_inner(&tx, &programs, Some(rows))?;
+        tx.commit()?;
+        Ok(count)
     }
 
     /// Read one ordered, resumable page for node-to-node EPG synchronization.
