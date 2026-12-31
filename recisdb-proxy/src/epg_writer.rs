@@ -144,11 +144,7 @@ impl EpgWriter {
     ) {
         let records: Vec<ProgramUpsert> = batch.drain().map(|(_, v)| v).collect();
         let count = records.len();
-        let muxes: HashSet<(u16, u16)> = records
-            .iter()
-            .filter(|record| record.sid != 0 && record.tsid != 0)
-            .map(|record| (record.nid, record.tsid))
-            .collect();
+        let muxes = coverage_muxes(&records);
 
         let mut db = self.database.lock().await;
         match if records.is_empty() {
@@ -229,6 +225,14 @@ fn coverage_refresh_due(last: Option<Instant>, now: Instant, has_upserts: bool) 
     has_upserts && last.is_none_or(|last| now.duration_since(last) >= COVERAGE_REFRESH_INTERVAL)
 }
 
+fn coverage_muxes(records: &[ProgramUpsert]) -> HashSet<(u16, u16)> {
+    records
+        .iter()
+        .filter(|record| record.sid != 0 && record.tsid != 0)
+        .map(|record| (record.nid, record.tsid))
+        .collect()
+}
+
 #[cfg(test)]
 mod coverage_tests {
     use super::*;
@@ -248,6 +252,42 @@ mod coverage_tests {
             true
         ));
         assert!(!coverage_refresh_due(None, start, false));
+    }
+
+    #[test]
+    fn coverage_muxes_from_separate_batches_accumulate_until_refresh() {
+        fn record(nid: u16, sid: u16, tsid: u16) -> ProgramUpsert {
+            ProgramUpsert {
+                nid,
+                sid,
+                tsid,
+                event_id: 1,
+                start_at: 0,
+                duration_secs: 0,
+                free_ca_mode: false,
+                name: None,
+                description: None,
+                extended: None,
+                genre: None,
+                genres: None,
+                audios: None,
+                video: None,
+                updated_at: 1,
+                source: crate::database::EpgSource::Schedule,
+                basic_updated_at: None,
+                extended_updated_at: None,
+                shared_sid: None,
+                shared_event_id: None,
+            }
+        }
+
+        let mut pending = HashSet::new();
+        pending.extend(coverage_muxes(&[record(1, 10, 100)]));
+        pending.extend(coverage_muxes(&[record(2, 20, 200), record(3, 0, 300)]));
+        assert_eq!(pending, HashSet::from([(1, 100), (2, 200)]));
+        // Only a successful coverage refresh clears the accumulated work.
+        pending.clear();
+        assert!(pending.is_empty());
     }
 }
 

@@ -85,10 +85,8 @@ fn patched_libaribb25_dir() -> PathBuf {
     // 3. Windows ARM64 (aarch64-pc-windows-msvc) では multi2_simd.{h,c} が
     //    `__m128i`/`__m256i`/SSE2 intrinsic を無条件 (SIMD 無効時でも) に使っており
     //    ARM64 の MSVC には x86 SIMD 型が存在しないためコンパイルが総崩れになる。
-    //    幸い、libaribb25 の CMakeLists.txt は MSVC 分岐で `USE_AVX2=ON` の時にしか
-    //    `ENABLE_MULTI2_SIMD` を定義せず、b25-sys は x64/ARM64 どちらでもそれを
-    //    有効化していない (x64 は明示的に `USE_AVX2=OFF`)。x86 SIMD 実装は
-    //    x86/x86_64 ターゲットだけで有効化し、ARM64 では引き続き除外する。
+    //    下の x86 パッチで SIMD を有効化するのは x86/x86_64 だけ。
+    //    ARM64 では x86 SIMD を除外し、スカラ実装を使う。
     if var("CARGO_CFG_TARGET_OS").ok().as_deref() == Some("windows")
         && var("CARGO_CFG_TARGET_ARCH").ok().as_deref() == Some("aarch64")
     {
@@ -141,16 +139,6 @@ fn patch_multi2_simd_for_x86(dst: &Path) {
         rotate_pattern,
         "\treturn (value << rotate) | (value >> (32 - rotate));",
     );
-    let supported_pattern =
-        "\tenum INSTRUCTION_TYPE supported_instruction = get_supported_simd_instruction();";
-    assert!(
-        source_patched.contains(supported_pattern),
-        "libaribb25 SIMD capability selection changed; update build.rs patch"
-    );
-    source_patched = source_patched.replace(
-        supported_pattern,
-        "\tenum INSTRUCTION_TYPE supported_instruction = get_supported_simd_instruction();\n#ifndef ENABLE_MULTI2_AVX2\n\tif (supported_instruction == INSTRUCTION_AVX2) supported_instruction = INSTRUCTION_SSSE3;\n#endif",
-    );
     let avx2_check = "\tif (Info[1] & 0x020)\t// bt ebx, 5\n#ifdef _WIN32\n\t\treturn (bool)IsWindows7SP1OrGreater();\n#else\n\t\treturn true;\n#endif";
     assert!(
         source_patched.contains(avx2_check),
@@ -188,13 +176,11 @@ fn patch_multi2_simd_for_x86(dst: &Path) {
     );
     source_patched = source_patched.replace(unaligned_store,
         "#ifndef _M_X64\n\tuint32_t left = _byteswap_ulong(data_key->left), right = _byteswap_ulong(data_key->right);\n\tmemcpy(hex_data, &left, sizeof(left));\n\tmemcpy(hex_data + 4, &right, sizeof(right));\n#else\n\tuint64_t value = _byteswap_uint64(data_key->data64);\n\tmemcpy(hex_data, &value, sizeof(value));\n#endif");
-    std::fs::write(&source_path, source_patched).expect("failed to patch multi2_simd.c");
+    patch_multi2_simd_init(&mut source_patched);
 
     // The upstream 184-byte fast path touches 192 bytes. Give it a bounded
     // stack buffer and copy back only the caller-owned 184 bytes.
-    let source =
-        std::fs::read_to_string(&source_path).expect("failed to read patched multi2_simd.c");
-    let mut source = source;
+    let mut source = source_patched;
     for name in ["sse2", "ssse3"] {
         let start = format!("void decrypt_multi2_with_{name}(");
         let begin = source.find(&start).expect("SIMD decrypt function missing");
@@ -226,9 +212,31 @@ fn patch_multi2_simd_for_x86(dst: &Path) {
         header_original.contains(avx_pattern),
         "libaribb25 AVX2 feature guard changed; update build.rs patch"
     );
-    let header_patched = header_original.replace(
+    let mut header_patched = header_original.replace(
         avx_pattern,
         "#if defined(ENABLE_MULTI2_SSSE3) && defined(_MSC_VER)\n#define ENABLE_MULTI2_AVX2\t\t// enable AVX2 instructions\n#endif",
+    );
+    replace_upstream_block(
+        &mut header_patched,
+        "extern bool is_simd_enabled();\n",
+        "extern bool is_sse2_available();",
+        "",
+    );
+    replace_upstream_block(
+        &mut header_patched,
+        "extern bool initialize_multi2_simd(",
+        "extern enum INSTRUCTION_TYPE get_supported_simd_instruction();",
+        "extern enum INSTRUCTION_TYPE select_multi2_simd_instruction(enum INSTRUCTION_TYPE instruction);\n",
+    );
+    let simd_data = "} MULTI2_SIMD_DATA /* data set for SIMD */;";
+    assert_eq!(header_patched.matches(simd_data).count(), 1);
+    header_patched = header_patched.replace(
+        simd_data,
+        "\tenum INSTRUCTION_TYPE instruction;\n} MULTI2_SIMD_DATA /* data set for SIMD */;",
+    );
+    header_patched = header_patched.replace(
+        "extern void set_round_for_simd(const uint32_t round);\n",
+        "",
     );
     std::fs::write(&header_path, header_patched).expect("failed to patch multi2_simd.h");
 
@@ -274,6 +282,11 @@ fn patch_multi2_simd_for_x86(dst: &Path) {
         "libaribb25 MSVC AVX2 flags changed; update build.rs patch"
     );
     cmake_patched = cmake_patched.replace(msvc_avx, "");
+    // pthread_once is provided by libSystem on macOS. Some other Unix builds
+    // also need the thread library when CMake links the standalone tools.
+    cmake_patched.push_str(
+        "\nif(NOT WIN32)\n\tfind_package(Threads REQUIRED)\n\tforeach(target aribb1-static aribb1-shared aribb25-static aribb25-shared)\n\t\ttarget_link_libraries(${target} PRIVATE Threads::Threads)\n\tendforeach()\nendif()\n",
+    );
     std::fs::write(&cmake_path, cmake_patched).expect("failed to patch CMakeLists.txt");
 
     // set_simd() may be called after set_round(). The SIMD implementation is
@@ -295,41 +308,206 @@ fn patch_multi2_simd_for_x86(dst: &Path) {
         multi2_original.contains(size_type_insert),
         "libaribb25 multi2.c include block changed; update build.rs patch"
     );
-    let multi2_original = multi2_original.replacen(
+    let mut multi2_patched = multi2_original.replacen(
         size_type_insert,
         "#include \"multi2_error_code.h\"\n\n#if defined(_MSC_VER)\ntypedef intptr_t multi2_decrypt_size_t;\n#else\ntypedef int32_t multi2_decrypt_size_t;\n#endif\n",
         1,
     );
-    let dispatch_pattern =
-        "\tr = (MULTI2 *)(prv+1);\n\tif( initialize_multi2_simd(instruction, m2) ){";
-    assert!(
-        multi2_original.contains(dispatch_pattern),
-        "libaribb25 MULTI2 SIMD dispatch changed; update build.rs patch"
-    );
-    let mut multi2_patched = multi2_original.replace(dispatch_pattern,
-        "\tr = (MULTI2 *)(prv+1);\n\tif (prv->round != 4) {\n\t\tr->decrypt = decrypt_multi2;\n\t\trelease_data_for_simd(prv);\n\t\treturn 0;\n\t}\n\tif( initialize_multi2_simd(instruction, m2) ){");
-    let avx_dispatch_pattern = "\t\tif(instruction == INSTRUCTION_AVX2){\n\t\t\tsimd->decrypt = decrypt_multi2_with_avx2;\n\t\t}else if(instruction == INSTRUCTION_SSSE3){";
-    assert!(
-        multi2_patched.contains(avx_dispatch_pattern),
-        "libaribb25 AVX2 decrypt dispatch changed; update build.rs patch"
-    );
-    multi2_patched = multi2_patched.replace(avx_dispatch_pattern,
-        "#ifdef ENABLE_MULTI2_AVX2\n\t\tif(instruction == INSTRUCTION_AVX2){\n\t\t\tsimd->decrypt = decrypt_multi2_with_avx2;\n\t\t}else\n#endif\n\t\tif(instruction == INSTRUCTION_SSSE3){");
-    let avx_key_pattern = "\t\tif(get_simd_instruction() == INSTRUCTION_AVX2){\n\t\t\tset_work_key_for_avx2(simd->wrk+0, (MULTI2_SIMD_SYS_KEY *)(prv->wrk+0));\n\t\t\tset_work_key_for_avx2(simd->wrk+1, (MULTI2_SIMD_SYS_KEY *)(prv->wrk+1));\n\t\t}else{";
-    assert!(
-        multi2_patched.contains(avx_key_pattern),
-        "libaribb25 AVX2 work-key dispatch changed; update build.rs patch"
-    );
-    multi2_patched = multi2_patched.replace(avx_key_pattern,
-        "#ifdef ENABLE_MULTI2_AVX2\n\t\tif(get_simd_instruction() == INSTRUCTION_AVX2){\n\t\t\tset_work_key_for_avx2(simd->wrk+0, (MULTI2_SIMD_SYS_KEY *)(prv->wrk+0));\n\t\t\tset_work_key_for_avx2(simd->wrk+1, (MULTI2_SIMD_SYS_KEY *)(prv->wrk+1));\n\t\t}else\n#endif\n\t\t{");
+    patch_multi2_simd_dispatch(&mut multi2_patched);
     let round_pattern = "\tprv->round = val;\n\tset_round_for_simd(val);";
     assert!(
         multi2_patched.contains(round_pattern),
         "libaribb25 MULTI2 round setter changed; update build.rs patch"
     );
     let multi2_patched = multi2_patched.replace(round_pattern,
-        "\tprv->round = val;\n\tif (val != 4) {\n\t\tMULTI2 *r = (MULTI2 *)(prv+1);\n\t\tr->decrypt = decrypt_multi2;\n\t\trelease_data_for_simd(prv);\n\t}\n\tset_round_for_simd(val);");
+        "\tprv->round = val;\n\tif (val != 4) {\n\t\tMULTI2 *r = (MULTI2 *)(prv+1);\n\t\tr->decrypt = decrypt_multi2;\n\t\trelease_data_for_simd(prv);\n\t}");
     std::fs::write(&multi2_path, multi2_patched).expect("failed to patch multi2.c");
+}
+
+fn replace_upstream_block(source: &mut String, start: &str, end: &str, replacement: &str) {
+    let begin = source
+        .find(start)
+        .unwrap_or_else(|| panic!("libaribb25 block beginning with {start:?} changed"));
+    let finish = source[begin..]
+        .find(end)
+        .map(|offset| begin + offset)
+        .unwrap_or_else(|| panic!("libaribb25 block ending before {end:?} changed"));
+    source.replace_range(begin..finish, replacement);
+}
+
+fn patch_multi2_simd_init(source: &mut String) {
+    let include = "#include <VersionHelpers.h>\n#endif";
+    assert_eq!(source.matches(include).count(), 1);
+    *source = source.replace(
+        include,
+        "#include <VersionHelpers.h>\n#else\n#include <pthread.h>\n#endif",
+    );
+    replace_upstream_block(
+        source,
+        "static uint32_t scramble_round =",
+        "/*+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++\n function prototypes (private method)",
+        "#define MAX_SCRAMBLE_ROUND MULTI2_SIMD_SCRAMBLE_ROUND\n\nstatic enum INSTRUCTION_TYPE max_simd_instruction;\n\n",
+    );
+    replace_upstream_block(
+        source,
+        "bool is_simd_enabled()",
+        "bool is_sse2_available()",
+        "",
+    );
+    replace_upstream_block(
+        source,
+        "void set_round_for_simd(",
+        "void set_system_key_with_bswap(",
+        "",
+    );
+
+    // Preserve the upstream mask values, but publish them once along with
+    // the maximum instruction level this build can use on this CPU.
+    replace_upstream_block(
+        source,
+        "bool initialize_multi2_simd(",
+        "#ifdef ENABLE_MULTI2_AVX2\n\t\tif (supported_instruction",
+        r#"static void initialize_multi2_masks(void)
+{
+	enum INSTRUCTION_TYPE supported_instruction = get_supported_simd_instruction();
+#ifndef ENABLE_MULTI2_AVX2
+	if (supported_instruction == INSTRUCTION_AVX2) supported_instruction = INSTRUCTION_SSSE3;
+#endif
+"#,
+    );
+    let masks_begin = source
+        .find("#ifdef ENABLE_MULTI2_AVX2\n\t\tif (supported_instruction")
+        .expect("libaribb25 SIMD mask initialization changed");
+    let masks_end = masks_begin
+        + source[masks_begin..]
+            .find("\t\tis_mask_initialized = true;")
+            .expect("libaribb25 SIMD mask initialization changed");
+    let masks = source[masks_begin..masks_end]
+        .lines()
+        .map(|line| line.strip_prefix('\t').unwrap_or(line))
+        .collect::<Vec<_>>()
+        .join("\n");
+    source.replace_range(masks_begin..masks_end, &format!("{masks}\n"));
+    replace_upstream_block(
+        source,
+        "\t\tis_mask_initialized = true;",
+        "enum INSTRUCTION_TYPE get_supported_simd_instruction()",
+        r#"	max_simd_instruction = supported_instruction;
+}
+
+#ifdef _WIN32
+static BOOL CALLBACK initialize_multi2_masks_windows(PINIT_ONCE once, PVOID parameter, PVOID *context)
+{
+	(void)once;
+	(void)parameter;
+	(void)context;
+	initialize_multi2_masks();
+	return TRUE;
+}
+#endif
+
+enum INSTRUCTION_TYPE select_multi2_simd_instruction(enum INSTRUCTION_TYPE instruction)
+{
+	if (instruction == INSTRUCTION_NORMAL) return INSTRUCTION_NORMAL;
+#ifdef _WIN32
+	static INIT_ONCE masks_once = INIT_ONCE_STATIC_INIT;
+	if (!InitOnceExecuteOnce(&masks_once, initialize_multi2_masks_windows, NULL, NULL)) {
+		return INSTRUCTION_NORMAL;
+	}
+#else
+	static pthread_once_t masks_once = PTHREAD_ONCE_INIT;
+	if (pthread_once(&masks_once, initialize_multi2_masks) != 0) {
+		return INSTRUCTION_NORMAL;
+	}
+#endif
+	return instruction < max_simd_instruction ? instruction : max_simd_instruction;
+}
+
+"#,
+    );
+}
+
+fn patch_multi2_simd_dispatch(source: &mut String) {
+    replace_upstream_block(
+        source,
+        "static int set_simd_multi2(void *m2, enum INSTRUCTION_TYPE instruction)\n{",
+        "static int set_system_key_multi2(void *m2, uint8_t *val)\n{",
+        r#"#ifdef ENABLE_MULTI2_SIMD
+static void pack_simd_work_keys(MULTI2_PRIVATE_DATA *prv)
+{
+	MULTI2_SIMD_DATA *simd = prv->simd;
+	if (simd == NULL) return;
+
+	for (int key = 0; key < 2; key++) {
+		const MULTI2_SIMD_SYS_KEY *work_key = (const MULTI2_SIMD_SYS_KEY *)(prv->wrk + key);
+#ifdef ENABLE_MULTI2_AVX2
+		if (simd->instruction == INSTRUCTION_AVX2) {
+			set_work_key_for_avx2(simd->wrk + key, work_key);
+			continue;
+		}
+#endif
+		set_work_key_for_simd(simd->wrk + key, work_key);
+	}
+}
+#endif
+
+static int set_simd_multi2(void *m2, enum INSTRUCTION_TYPE instruction)
+{
+#ifdef ENABLE_MULTI2_SIMD
+	MULTI2_PRIVATE_DATA *prv = private_data(m2);
+	if (prv == NULL || (unsigned)instruction > INSTRUCTION_AVX2) {
+		return MULTI2_ERROR_INVALID_PARAMETER;
+	}
+	MULTI2 *r = (MULTI2 *)(prv+1);
+	if (prv->round != 4) {
+		r->decrypt = decrypt_multi2;
+		release_data_for_simd(prv);
+		return 0;
+	}
+
+	enum INSTRUCTION_TYPE selected = select_multi2_simd_instruction(instruction);
+	MULTI2_SIMD_DATA *simd = prv->simd;
+	if (selected == INSTRUCTION_NORMAL) {
+		if (instruction == INSTRUCTION_NORMAL && simd == NULL) return 0;
+		r->decrypt = decrypt_multi2;
+		release_data_for_simd(prv);
+		return MULTI2_ERROR_INVALID_PARAMETER;
+	}
+	if (simd != NULL && simd->instruction == selected) return 0;
+	if (simd == NULL) {
+		alloc_data_for_simd(prv);
+		simd = prv->simd;
+		if (simd == NULL) return MULTI2_ERROR_INVALID_PARAMETER;
+	}
+
+	simd->instruction = selected;
+#ifdef ENABLE_MULTI2_AVX2
+	if (selected == INSTRUCTION_AVX2) {
+		simd->decrypt = decrypt_multi2_with_avx2;
+	} else
+#endif
+	if (selected == INSTRUCTION_SSSE3) {
+		simd->decrypt = decrypt_multi2_with_ssse3;
+	} else {
+		simd->decrypt = decrypt_multi2_with_sse2;
+	}
+	if (prv->state & MULTI2_STATE_SCRAMBLE_KEY_SET) pack_simd_work_keys(prv);
+	r->decrypt = decrypt_with_simd_multi2;
+#endif
+	return 0;
+}
+
+"#,
+    );
+    let local = "#ifdef ENABLE_MULTI2_SIMD\n\tMULTI2_SIMD_DATA *simd;\n#endif\n";
+    assert_eq!(source.matches(local).count(), 1);
+    *source = source.replace(local, "");
+    replace_upstream_block(
+        source,
+        "#ifdef ENABLE_MULTI2_SIMD\n\tsimd = prv->simd;",
+        "\n\tprv->state |= MULTI2_STATE_SCRAMBLE_KEY_SET;",
+        "#ifdef ENABLE_MULTI2_SIMD\n\tpack_simd_work_keys(prv);\n#endif\n",
+    );
 }
 
 /// Route libaribb25's Windows PC/SC calls through the Rust shim so it can add
@@ -423,7 +601,7 @@ fn patch_multi2_simd_for_windows_arm64(dst: &Path) {
     //     ヘルパまで消えてリンクが通らない。これらは `USE_MULTI2_INTRINSIC`
     //     (multi2_simd.h が無条件に #define する) 配下の multi2.c から、
     //     `ENABLE_MULTI2_SIMD` とは無関係に呼ばれる:
-    //       set_system_key_with_bswap / set_data_key_with_bswap / set_round_for_simd
+    //       set_system_key_with_bswap / set_data_key_with_bswap
     //     中身も `_byteswap_ulong` などの MSVC 汎用 intrinsic だけで、ARM64 でも
     //     そのままコンパイルできる。
     //
@@ -435,20 +613,14 @@ fn patch_multi2_simd_for_windows_arm64(dst: &Path) {
         .expect("failed to read multi2_simd.c")
         .replace("\r\n", "\n");
 
-    // scramble_round は set_round_for_simd の定義に必要 (どちらも同ファイル内)。
-    let round_state_marker = "#define MULTI2_SIMD_SCRAMBLE_ROUND";
-    // 残す範囲: set_round_for_simd から、SIMD 実装が始まる直前まで。
+    // 残す範囲: 鍵ヘルパから、SIMD 実装が始まる直前まで。
     // decrypt_multi2_without_simd 以降は ENABLE_MULTI2_SIMD 配下からしか
     // 呼ばれず、__restrict 付きの SIMD 型を引数に取るので落とす。
-    let keep_begin_marker = "void set_round_for_simd(";
+    let keep_begin_marker = "void set_system_key_with_bswap(";
     let keep_end_marker = "void decrypt_multi2_without_simd(";
 
-    let round_state_start = source_original.find(round_state_marker).expect(
-        "libaribb25 の MULTI2_SIMD_SCRAMBLE_ROUND 定義が見つからない。\
-         build.rs の Windows ARM64 パッチを更新すること。",
-    );
     let keep_begin = source_original.find(keep_begin_marker).expect(
-        "libaribb25 の set_round_for_simd 定義が見つからない。\
+        "libaribb25 の set_system_key_with_bswap 定義が見つからない。\
          build.rs の Windows ARM64 パッチを更新すること。",
     );
     let keep_end = source_original.find(keep_end_marker).expect(
@@ -456,21 +628,11 @@ fn patch_multi2_simd_for_windows_arm64(dst: &Path) {
          build.rs の Windows ARM64 パッチを更新すること。",
     );
     assert!(
-        round_state_start < keep_begin && keep_begin < keep_end,
+        keep_begin < keep_end,
         "libaribb25 の multi2_simd.c の並びが想定と違う。\
          build.rs の Windows ARM64 パッチを更新すること。"
     );
 
-    // `#define MULTI2_SIMD_SCRAMBLE_ROUND 4` とその直後の
-    // `static uint32_t scramble_round = MULTI2_SIMD_SCRAMBLE_ROUND;` を原文から取る。
-    let round_state_end = source_original[round_state_start..]
-        .find("static enum INSTRUCTION_TYPE")
-        .map(|offset| round_state_start + offset)
-        .expect(
-            "libaribb25 の scramble_round 宣言まわりが想定と違う。\
-             build.rs の Windows ARM64 パッチを更新すること。",
-        );
-    let round_state = &source_original[round_state_start..round_state_end];
     let bswap_helpers = &source_original[keep_begin..keep_end];
     assert!(
         bswap_helpers.contains("set_system_key_with_bswap")
@@ -489,10 +651,18 @@ fn patch_multi2_simd_for_windows_arm64(dst: &Path) {
          #include \"multi2_simd.h\"\n\
          #include \"multi2_error_code.h\"\n\
          \n\
-         {round_state}\n\
          {bswap_helpers}"
     );
     std::fs::write(&source_path, source_patched).expect("failed to write patched multi2_simd.c");
+
+    let multi2_path = dst.join("aribb25").join("multi2.c");
+    let original = std::fs::read_to_string(&multi2_path)
+        .expect("failed to read multi2.c")
+        .replace("\r\n", "\n");
+    let round_call = "\tset_round_for_simd(val);\n";
+    assert_eq!(original.matches(round_call).count(), 1);
+    std::fs::write(multi2_path, original.replace(round_call, ""))
+        .expect("failed to remove unused SIMD round state on ARM64");
 }
 
 fn copy_dir(src: &Path, dst: &Path) {

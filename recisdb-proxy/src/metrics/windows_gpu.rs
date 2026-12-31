@@ -126,34 +126,21 @@ impl Drop for Counters {
 }
 
 fn values(counter: PDH_HCOUNTER) -> Vec<(String, f64)> {
-    let (mut bytes, mut count) = (0u32, 0u32);
-    // SAFETY: a null buffer asks PDH for the required size.
-    let status = unsafe {
-        PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut bytes, &mut count, None)
-    };
-    if status != PDH_MORE_DATA {
-        return Vec::new();
-    }
-    // The buffer holds the items followed by their names; allocating it as
-    // items gives the alignment PDH expects.
-    let item = std::mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>();
-    let mut buffer = vec![PDH_FMT_COUNTERVALUE_ITEM_W::default(); (bytes as usize).div_ceil(item)];
-    // SAFETY: `buffer` is at least `bytes` long.
-    let status = unsafe {
-        PdhGetFormattedCounterArrayW(
-            counter,
-            PDH_FMT_DOUBLE,
-            &mut bytes,
-            &mut count,
-            Some(buffer.as_mut_ptr()),
-        )
-    };
-    if status != 0 {
-        return Vec::new();
-    }
+    let buffer = read_counter_array(|bytes, count, buffer| {
+        // SAFETY: a null buffer asks for the required size; otherwise the
+        // aligned buffer has at least `*bytes` bytes.
+        unsafe {
+            PdhGetFormattedCounterArrayW(
+                counter,
+                PDH_FMT_DOUBLE,
+                bytes,
+                count,
+                buffer.map(|items| items.as_mut_ptr()),
+            )
+        }
+    });
     buffer
         .iter()
-        .take(count as usize)
         .filter(|item| {
             let status = item.FmtValue.CStatus;
             status == PDH_CSTATUS_VALID_DATA || status == PDH_CSTATUS_NEW_DATA
@@ -169,4 +156,89 @@ fn values(counter: PDH_HCOUNTER) -> Vec<(String, f64)> {
             }
         })
         .collect()
+}
+
+const MAX_ARRAY_ATTEMPTS: usize = 3;
+const MAX_ARRAY_BYTES: u32 = 8 * 1024 * 1024;
+
+fn read_counter_array(
+    mut read: impl FnMut(&mut u32, &mut u32, Option<&mut [PDH_FMT_COUNTERVALUE_ITEM_W]>) -> u32,
+) -> Vec<PDH_FMT_COUNTERVALUE_ITEM_W> {
+    // The buffer holds the items followed by their names; allocating it as
+    // items gives the alignment PDH expects.
+    let item_size = std::mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>();
+    for _ in 0..MAX_ARRAY_ATTEMPTS {
+        let (mut bytes, mut count) = (0, 0);
+        if read(&mut bytes, &mut count, None) != PDH_MORE_DATA
+            || bytes == 0
+            || bytes > MAX_ARRAY_BYTES
+        {
+            break;
+        }
+        let mut buffer =
+            vec![PDH_FMT_COUNTERVALUE_ITEM_W::default(); (bytes as usize).div_ceil(item_size)];
+        match read(&mut bytes, &mut count, Some(&mut buffer)) {
+            0 if count as usize <= buffer.len() => {
+                // Truncation keeps the allocation holding the name pointers.
+                buffer.truncate(count as usize);
+                return buffer;
+            }
+            // Instances can appear between the size probe and the fetch.
+            // Probe with a null buffer again for the new required size.
+            PDH_MORE_DATA => continue,
+            _ => break,
+        }
+    }
+    Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counter_array_retries_after_instances_grow() {
+        let item = std::mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>() as u32;
+        let mut reads = 0;
+        let result = read_counter_array(|bytes, count, buffer| {
+            reads += 1;
+            match reads {
+                1 => {
+                    assert!(buffer.is_none());
+                    *bytes = item;
+                    PDH_MORE_DATA
+                }
+                2 => {
+                    assert_eq!(buffer.unwrap().len(), 1);
+                    PDH_MORE_DATA
+                }
+                3 => {
+                    assert!(buffer.is_none());
+                    assert_eq!(*bytes, 0);
+                    *bytes = item * 2;
+                    PDH_MORE_DATA
+                }
+                4 => {
+                    assert_eq!(buffer.unwrap().len(), 2);
+                    *count = 1;
+                    0
+                }
+                _ => panic!("unexpected PDH read"),
+            }
+        });
+        assert_eq!(result.len(), 1);
+        assert_eq!(reads, 4);
+    }
+
+    #[test]
+    fn counter_array_stops_after_the_retry_limit() {
+        let mut fetches = 0;
+        let result = read_counter_array(|bytes, _, buffer| {
+            *bytes = 64;
+            fetches += usize::from(buffer.is_some());
+            PDH_MORE_DATA
+        });
+        assert!(result.is_empty());
+        assert_eq!(fetches, MAX_ARRAY_ATTEMPTS);
+    }
 }

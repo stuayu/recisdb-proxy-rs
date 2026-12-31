@@ -1169,7 +1169,11 @@ impl SharedTuner {
     }
 
     fn has_ts_receivers(&self) -> bool {
-        self.tx.receiver_count() > self.si_subscriber_count.load(Ordering::Acquire) as usize
+        // The SI counter and Tokio's receiver count cannot be changed
+        // atomically. Treat any receiver as media demand so the transition
+        // window can at worst do extra mux work, never suppress a real TS
+        // subscriber's first media.
+        self.tx.receiver_count() > 0
     }
 
     pub fn incumbent_claim(&self) -> Option<Claim> {
@@ -1280,13 +1284,19 @@ impl SharedTuner {
         // only subscribes once it has selected this tuner), so that is the
         // normal case, not an edge case.
         self.state_tx.send_replace(state);
-        let ran = previous == ReaderState::Running as u8 && state != ReaderState::Running;
+        let finished_run = state == ReaderState::Stopped
+            && matches!(
+                ReaderState::try_from(previous),
+                Ok(ReaderState::Running | ReaderState::Stopping)
+            );
         self.lifecycle_tx.send_modify(|lifecycle| {
             // The current state, not `state`: a concurrent `set_state` may
             // have stored a newer one since.
-            lifecycle.stopped =
-                matches!(self.state(), ReaderState::Stopping | ReaderState::Stopped);
-            if ran {
+            // Stopping is only a request. The reader publishes its final TS
+            // batch after entering that state, so subscriptions must remain
+            // open until the task has drained and reached Stopped.
+            lifecycle.stopped = self.state() == ReaderState::Stopped;
+            if finished_run {
                 lifecycle.ended_runs += 1;
             }
         });
@@ -3354,15 +3364,20 @@ mod tests {
     }
 
     #[test]
-    fn media_demand_ignores_only_si_receivers() {
+    fn media_demand_is_safe_during_si_subscription_counter_races() {
         let tuner = SharedTuner::new(ChannelKey::simple("mmt-demand", 1), 2);
         let _si = tuner.tx.subscribe();
+        // Simulate both sides of the non-atomic subscribe/count update. A
+        // temporarily unaccounted receiver still enables media.
+        assert!(tuner.has_ts_receivers());
         tuner.si_subscriber_count.store(1, Ordering::Release);
-        assert!(!tuner.has_ts_receivers());
+        assert!(tuner.has_ts_receivers());
 
         let _encoder_or_stream = tuner.tx.subscribe();
         assert!(tuner.has_ts_receivers());
         drop(_encoder_or_stream);
+        assert!(tuner.has_ts_receivers());
+        drop(_si);
         assert!(!tuner.has_ts_receivers());
     }
 
@@ -3402,6 +3417,30 @@ mod tests {
         assert_eq!(
             next_chunk(&mut sub).await.unwrap(),
             Bytes::from_static(b"a")
+        );
+        tuner.set_state(ReaderState::Stopped);
+        assert!(matches!(
+            next_chunk(&mut sub).await,
+            Err(broadcast::error::RecvError::Closed)
+        ));
+    }
+
+    #[tokio::test]
+    async fn recv_until_stopped_delivers_final_batch_after_stop_request() {
+        let tuner = running_tuner();
+        let mut sub = tuner.subscribe();
+        tuner.set_state(ReaderState::Stopping);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), sub.recv_until_stopped())
+                .await
+                .is_err(),
+            "Stopping is a request; the reader has not published its final batch yet"
+        );
+        tuner.test_broadcast(Bytes::from_static(b"final"));
+        tuner.set_state(ReaderState::Stopped);
+        assert_eq!(
+            next_chunk(&mut sub).await.unwrap(),
+            Bytes::from_static(b"final")
         );
         assert!(matches!(
             next_chunk(&mut sub).await,

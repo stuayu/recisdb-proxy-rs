@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 use std::io::{self, IoSlice};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -220,6 +221,7 @@ async fn handle_connection(
         writer,
         ts_write_rx,
         ctrl_write_rx,
+        ts_write_queue.generation_handle(),
     ));
 
     // Register the session
@@ -336,12 +338,23 @@ async fn session_writer(
     mut writer: impl AsyncWrite + Unpin,
     mut ts_rx: mpsc::Receiver<QueuedStreamFrame>,
     mut ctrl_rx: mpsc::Receiver<Bytes>,
+    generation: Arc<AtomicU64>,
 ) {
-    let mut frames = VecDeque::with_capacity(STREAM_BATCH_FRAMES);
+    let mut frames: VecDeque<QueuedStreamFrame> = VecDeque::with_capacity(STREAM_BATCH_FRAMES);
     let mut front_offset = 0;
     let mut control_open = true;
 
     loop {
+        // Discard stale frames only at a wire-frame boundary. Once any bytes
+        // of a frame have reached TCP its envelope must be completed.
+        if front_offset == 0 {
+            while frames
+                .front()
+                .is_some_and(|frame| frame.frame.generation != generation.load(Ordering::Acquire))
+            {
+                frames.pop_front();
+            }
+        }
         let event = if !control_open && frames.is_empty() {
             // The session is shutting down. Drain only the frames already
             // queued; do not wait for its producer.
@@ -375,7 +388,9 @@ async fn session_writer(
             }
             WriterEvent::Control(None) => control_open = false,
             WriterEvent::Stream(Some(first)) => {
-                frames.push_back(first);
+                if first.frame.generation == generation.load(Ordering::Acquire) {
+                    frames.push_back(first);
+                }
                 while frames.len() < STREAM_BATCH_FRAMES {
                     match ts_rx.try_recv() {
                         Ok(frame) => frames.push_back(frame),
@@ -459,6 +474,7 @@ mod tests {
     use crate::database::Database;
     use crate::server::ts_queue::{StreamFrame, TsQueueShared};
     use crate::tuner::TunerPoolConfig;
+    use recisdb_protocol::HEADER_SIZE;
     use recisdb_protocol::{encode_server_message, MessageType, ServerMessage};
     use std::pin::Pin;
     use std::task::{Context, Poll};
@@ -470,6 +486,7 @@ mod tests {
         observations: Vec<(usize, usize)>,
         queue: Arc<TsQueueShared>,
         enqueue_control: Option<mpsc::Sender<Bytes>>,
+        generation: Option<Arc<AtomicU64>>,
     }
 
     impl AsyncWrite for ShortWriter {
@@ -502,6 +519,9 @@ mod tests {
             }
             if let Some(sender) = self.enqueue_control.take() {
                 sender.try_send(Bytes::from_static(b"control")).unwrap();
+                if let Some(generation) = &self.generation {
+                    generation.fetch_add(1, Ordering::AcqRel);
+                }
             }
             Poll::Ready(Ok(written))
         }
@@ -542,8 +562,9 @@ mod tests {
             observations: Vec::new(),
             queue: Arc::clone(queue.shared()),
             enqueue_control: Some(ctrl_tx),
+            generation: None,
         };
-        session_writer(1, &mut writer, rx, ctrl_rx).await;
+        session_writer(1, &mut writer, rx, ctrl_rx, queue.generation_handle()).await;
 
         let mut expected = b"first".to_vec();
         expected.extend_from_slice(
@@ -583,9 +604,35 @@ mod tests {
             observations: Vec::new(),
             queue: Arc::clone(queue.shared()),
             enqueue_control: None,
+            generation: None,
         };
-        session_writer(1, &mut writer, rx, ctrl_rx).await;
+        session_writer(1, &mut writer, rx, ctrl_rx, queue.generation_handle()).await;
         assert_eq!(writer.observations, [(STREAM_BATCH_FRAMES * 2, 117)]);
+        assert_eq!(queue.shared().queued(), 0);
+    }
+
+    #[tokio::test]
+    async fn generation_fence_finishes_partial_frame_then_drops_queued_old_frames() {
+        let (queue, rx) = TsWriteQueue::new(1024);
+        let (ctrl_tx, ctrl_rx) = mpsc::channel(1);
+        enqueue_stream_frame(&queue, MessageType::TsData, b"first");
+        enqueue_stream_frame(&queue, MessageType::TsData, b"discard-me");
+        let mut writer = ShortWriter {
+            wire: Vec::new(),
+            limits: VecDeque::from([HEADER_SIZE + 2]),
+            observations: Vec::new(),
+            queue: Arc::clone(queue.shared()),
+            enqueue_control: Some(ctrl_tx),
+            generation: Some(queue.generation_handle()),
+        };
+        session_writer(1, &mut writer, rx, ctrl_rx, queue.generation_handle()).await;
+
+        let first = encode_server_message(&ServerMessage::TsData {
+            data: b"first".to_vec(),
+        })
+        .unwrap();
+        assert_eq!(&writer.wire[..first.len()], &first[..]);
+        assert_eq!(&writer.wire[first.len()..], b"control");
         assert_eq!(queue.shared().queued(), 0);
     }
 

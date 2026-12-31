@@ -274,7 +274,6 @@ mod multi2_simd_tests {
 
     unsafe extern "C" {
         fn create_multi2() -> *mut Multi2Api;
-        fn get_simd_instruction() -> i32;
         fn get_supported_simd_instruction() -> i32;
     }
 
@@ -290,14 +289,32 @@ mod multi2_simd_tests {
             unsafe {
                 let api = create_multi2();
                 assert!(!api.is_null());
-                let m = &mut *api;
-                assert_eq!(m.set_round.unwrap()(api.cast(), 4), 0);
                 let mut cipher = Self(api);
+                cipher.set_round(4);
                 cipher.set_simd(instruction);
-                (m.set_system_key.unwrap())(api.cast(), system.as_mut_ptr());
-                (m.set_init_cbc.unwrap())(api.cast(), cbc.as_mut_ptr());
-                (m.set_scramble_key.unwrap())(api.cast(), scramble.as_mut_ptr());
+                assert_eq!(
+                    ((*api).set_system_key.unwrap())(api.cast(), system.as_mut_ptr()),
+                    0
+                );
+                assert_eq!(
+                    ((*api).set_init_cbc.unwrap())(api.cast(), cbc.as_mut_ptr()),
+                    0
+                );
+                cipher.set_scramble_key(scramble);
                 cipher
+            }
+        }
+
+        fn uses_simd(&self, scalar: &Self) -> bool {
+            unsafe {
+                !std::ptr::fn_addr_eq((*self.0).decrypt.unwrap(), (*scalar.0).decrypt.unwrap())
+            }
+        }
+
+        fn set_scramble_key(&mut self, scramble: &mut [u8; 16]) {
+            unsafe {
+                let set_key = (*self.0).set_scramble_key.unwrap();
+                assert_eq!(set_key(self.0.cast(), scramble.as_mut_ptr()), 0);
             }
         }
 
@@ -369,8 +386,6 @@ mod multi2_simd_tests {
             (system, cbc, scramble)
         });
 
-        // Build every scalar reference before switching the library's global
-        // instruction selector to SIMD.
         let mut vectors = Vec::new();
         for (key_index, (system, cbc, scramble)) in keys.iter().enumerate() {
             for type_ in [0x01i32, 0x02] {
@@ -405,15 +420,10 @@ mod multi2_simd_tests {
             return;
         }
 
-        let selected = unsafe {
-            let mut system = [0u8; 32];
-            let mut cbc = [0u8; 8];
-            let mut scramble = [0u8; 16];
-            let _cipher = Cipher::new(&mut system, &mut cbc, &mut scramble, requested);
-            get_simd_instruction()
-        };
-        eprintln!("MULTI2 SIMD test selected instruction: {selected} (requested {requested})");
-        assert!(selected >= INSTRUCTION_SSSE3);
+        let (mut system, mut cbc, mut scramble) = ([0; 32], [0; 8], [0; 16]);
+        let scalar = Cipher::new(&mut system, &mut cbc, &mut scramble, INSTRUCTION_NORMAL);
+        let simd = Cipher::new(&mut system, &mut cbc, &mut scramble, requested);
+        assert!(simd.uses_simd(&scalar));
 
         for (system, cbc, scramble, type_, ciphertext, expected) in vectors {
             let (mut system, mut cbc, mut scramble) = (system, cbc, scramble);
@@ -436,6 +446,74 @@ mod multi2_simd_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn parallel_multi2_instances_keep_their_own_simd_keys() {
+        use std::{sync::Barrier, thread};
+
+        let supported = unsafe { get_supported_simd_instruction() };
+        if supported < INSTRUCTION_SSSE3 {
+            eprintln!(
+                "MULTI2 SIMD test skipped: CPU supports instruction level {supported}, below SSSE3"
+            );
+            return;
+        }
+
+        const WORKERS: usize = 8;
+        let start = Barrier::new(WORKERS);
+        thread::scope(|scope| {
+            for worker in 0..WORKERS {
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    let instruction = if worker % 2 == 0 {
+                        INSTRUCTION_AVX2
+                    } else {
+                        INSTRUCTION_SSSE3
+                    };
+                    for iteration in 0..64 {
+                        let mut system = [3 + worker as u8; 32];
+                        let mut cbc = [7 + iteration as u8; 8];
+                        let mut scramble =
+                            std::array::from_fn(|i| (worker * 11 + iteration * 7 + i) as u8);
+                        let mut simd =
+                            Cipher::new(&mut system, &mut cbc, &mut scramble, instruction);
+                        let mut scalar =
+                            Cipher::new(&mut system, &mut cbc, &mut scramble, INSTRUCTION_NORMAL);
+                        assert!(simd.uses_simd(&scalar));
+
+                        // Rekey while a scalar decoder is alive. On an AVX2
+                        // build other workers also select a different format.
+                        scramble[0] ^= 1;
+                        scalar.set_scramble_key(&mut scramble);
+                        simd.set_scramble_key(&mut scramble);
+                        let plaintext: [u8; 184] =
+                            std::array::from_fn(|i| (i * 17 + iteration) as u8);
+                        let mut ciphertext = plaintext;
+                        scalar.encrypt(0x01, &mut ciphertext);
+                        let mut result = ciphertext;
+                        simd.decrypt(0x01, &mut result);
+                        assert_eq!(result, plaintext);
+
+                        // Selecting SIMD after a key was set must also pack
+                        // that key for the newly selected decrypt function.
+                        simd.set_simd(INSTRUCTION_NORMAL);
+                        for byte in &mut scramble {
+                            *byte ^= 0xAA;
+                        }
+                        scalar.set_scramble_key(&mut scramble);
+                        simd.set_scramble_key(&mut scramble);
+                        simd.set_simd(instruction);
+                        assert!(simd.uses_simd(&scalar));
+                        let mut ciphertext = plaintext;
+                        scalar.encrypt(0x01, &mut ciphertext);
+                        simd.decrypt(0x01, &mut ciphertext);
+                        assert_eq!(ciphertext, plaintext);
+                    }
+                });
+            }
+        });
     }
 
     #[test]

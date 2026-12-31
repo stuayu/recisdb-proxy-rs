@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::sync::{broadcast, mpsc, Mutex, RwLock};
+use tokio::sync::{broadcast, mpsc, Mutex, RwLock, Semaphore, SemaphorePermit};
 
 use recisdb_protocol::StreamClass;
 
@@ -17,6 +17,19 @@ use crate::metrics::system::SystemMetricsCollector;
 use crate::server::listener::DatabaseHandle;
 use crate::tuner::{EncoderPool, SharedTuner, TunerPool, TunerSubscription};
 use crate::web::auth::AuthConfig;
+
+/// Maximum number of requests that may materialize the full program table at
+/// once. Both program APIs share this process-wide gate so a burst of guide
+/// clients cannot multiply the memory and CPU cost of large EPG responses.
+pub(crate) const MAX_CONCURRENT_PROGRAM_READS: usize = 2;
+static PROGRAM_READS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_PROGRAM_READS);
+
+pub(crate) async fn acquire_program_read_slot() -> SemaphorePermit<'static> {
+    PROGRAM_READS
+        .acquire()
+        .await
+        .expect("program read semaphore is never closed")
+}
 
 /// Scan scheduler configuration (for Web API).
 #[derive(Debug, Clone, Serialize)]
@@ -853,6 +866,17 @@ impl WebState {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn program_read_gate_limits_simultaneous_full_reads() {
+        let gate = Semaphore::new(MAX_CONCURRENT_PROGRAM_READS);
+        let first = gate.acquire().await.unwrap();
+        let second = gate.acquire().await.unwrap();
+        assert!(gate.try_acquire().is_err());
+        drop(first);
+        assert!(gate.try_acquire().is_ok());
+        drop(second);
+    }
 
     #[tokio::test]
     async fn update_stats_propagates_loss_breakdown() {

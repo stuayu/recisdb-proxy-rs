@@ -2098,6 +2098,7 @@ impl Session {
         tuner_path: &str,
         actual_bon_channel: u32,
     ) -> std::io::Result<()> {
+        self.ts_write_queue.advance_generation();
         self.apply_channel_metadata(tuner_path, 0, actual_bon_channel, None)
             .await;
         self.finalize_tuner_switch(tuner).await;
@@ -2150,6 +2151,7 @@ impl Session {
         actual_space: u32,
         actual_bon_channel: u32,
     ) -> std::io::Result<()> {
+        self.ts_write_queue.advance_generation();
         self.apply_channel_metadata(tuner_path, actual_space, actual_bon_channel, None)
             .await;
         self.finalize_tuner_switch(tuner).await;
@@ -2173,6 +2175,7 @@ impl Session {
         channel: u32,
         selected_service: ChannelServiceMetadata,
     ) -> std::io::Result<()> {
+        self.ts_write_queue.advance_generation();
         if self.state == SessionState::Ready {
             self.state = SessionState::TunerOpen;
         }
@@ -2854,6 +2857,11 @@ impl Session {
     /// Handle PurgeStream message.
     async fn handle_purge_stream(&mut self) -> std::io::Result<()> {
         debug!("[Session {}] Purging stream buffer", self.id);
+
+        // The writer may already have pulled old frames into its local batch.
+        // Mark the fence before acknowledging so it drops every untouched old
+        // frame; a partially written one is allowed to finish its envelope.
+        self.ts_write_queue.advance_generation();
 
         // Drain the receiver
         if let Some(rx) = &mut self.ts_receiver {
@@ -3602,7 +3610,8 @@ impl Session {
         data: Bytes,
         message_type: MessageType,
     ) -> std::io::Result<bool> {
-        let frame = StreamFrame::new(message_type, data);
+        let frame =
+            StreamFrame::in_generation(message_type, data, self.ts_write_queue.generation());
         let Some(frames) = self.prefill_buffer.push(frame) else {
             // Still filling: queued, nothing to send yet.
             return Ok(false);

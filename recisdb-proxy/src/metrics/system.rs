@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sysinfo::{Networks, System};
 use tokio::process::Command;
-use tokio::sync::RwLock;
+use tokio::sync::{mpsc, oneshot, RwLock};
 
 pub const SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
 /// Shortest gap between two CPU refreshes. Readings taken closer together than
@@ -18,6 +18,8 @@ pub const SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
 const CPU_SAMPLE_MIN_INTERVAL: Duration = Duration::from_secs(1);
 pub const HISTORY_CAPACITY: usize = 180;
 const GPU_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bound the delay GPU sampling can add to each host metrics update.
+const GPU_SAMPLE_TIMEOUT: Duration = Duration::from_secs(2);
 /// GPUs are only sampled while someone is reading the metrics: within this long
 /// of the last [`SystemMetricsCollector::snapshot`].
 const GPU_DEMAND_WINDOW: Duration = Duration::from_secs(30);
@@ -115,7 +117,9 @@ impl GpuProbe for AmdProbe {
                     return values;
                 }
             }
-            parse_sysfs_gpus("0x1002")
+            tokio::task::spawn_blocking(|| parse_sysfs_gpus("0x1002"))
+                .await
+                .unwrap_or_default()
         })
     }
 }
@@ -126,7 +130,11 @@ struct IntelProbe;
 #[cfg(target_os = "linux")]
 impl GpuProbe for IntelProbe {
     fn sample<'a>(&'a self) -> ProbeFuture<'a> {
-        Box::pin(async { parse_sysfs_gpus("0x8086") })
+        Box::pin(async {
+            tokio::task::spawn_blocking(|| parse_sysfs_gpus("0x8086"))
+                .await
+                .unwrap_or_default()
+        })
     }
 }
 
@@ -428,10 +436,62 @@ async fn discover_probes() -> Vec<Box<dyn GpuProbe>> {
         }
     }
     #[cfg(windows)]
-    if let Some(probe) = WindowsGpuProbe::new() {
+    if let Ok(Some(probe)) = tokio::task::spawn_blocking(WindowsGpuProbe::new).await {
         probes.push(Box::new(probe));
     }
     probes
+}
+
+/// A single worker owns GPU discovery and polling. Timing out a response does
+/// not cancel its work: a blocking driver call can outlive the timeout.
+struct GpuSampler {
+    requests: mpsc::Sender<oneshot::Sender<Vec<GpuMetrics>>>,
+    pending: Option<oneshot::Receiver<Vec<GpuMetrics>>>,
+}
+
+impl GpuSampler {
+    fn new(discover: impl Future<Output = Vec<Box<dyn GpuProbe>>> + Send + 'static) -> Self {
+        let (requests, mut worker) = mpsc::channel::<oneshot::Sender<Vec<GpuMetrics>>>(1);
+        tokio::spawn(async move {
+            let probes = discover.await;
+            while let Some(reply) = worker.recv().await {
+                let mut gpus = Vec::new();
+                for probe in &probes {
+                    gpus.extend(probe.sample().await);
+                }
+                let _ = reply.send(gpus);
+            }
+        });
+        Self {
+            requests,
+            pending: None,
+        }
+    }
+
+    async fn sample(&mut self, deadline: Duration) -> Vec<GpuMetrics> {
+        if let Some(previous) = &mut self.pending {
+            if matches!(
+                previous.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ) {
+                return Vec::new();
+            }
+            // A late result belongs to the sample that already timed out.
+            self.pending = None;
+        }
+        let (reply, result) = oneshot::channel();
+        if self.requests.try_send(reply).is_err() {
+            return Vec::new();
+        }
+        let result = self.pending.insert(result);
+        match tokio::time::timeout(deadline, result).await {
+            Ok(gpus) => {
+                self.pending = None;
+                gpus.unwrap_or_default()
+            }
+            Err(_) => Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -454,7 +514,13 @@ impl SystemMetricsCollector {
     pub fn spawn(self: &Arc<Self>) {
         let collector = Arc::clone(self);
         tokio::spawn(async move {
-            collector.collect_loop().await;
+            collector
+                .collect_loop(
+                    GpuSampler::new(discover_probes()),
+                    SAMPLE_INTERVAL,
+                    GPU_SAMPLE_TIMEOUT,
+                )
+                .await;
         });
     }
     fn gpu_wanted(&self, now: Instant) -> bool {
@@ -472,12 +538,16 @@ impl SystemMetricsCollector {
             history: samples.iter().cloned().collect(),
         }
     }
-    async fn collect_loop(&self) {
+    async fn collect_loop(
+        &self,
+        mut gpu_sampler: GpuSampler,
+        sample_interval: Duration,
+        gpu_timeout: Duration,
+    ) {
         let mut system = System::new_all();
         let mut networks = Networks::new_with_refreshed_list();
-        let probes = discover_probes().await;
         let mut previous_network: Option<(i64, u64, u64)> = None;
-        let mut interval = tokio::time::interval(SAMPLE_INTERVAL);
+        let mut interval = tokio::time::interval(sample_interval);
         loop {
             interval.tick().await;
             system.refresh_memory();
@@ -496,12 +566,11 @@ impl SystemMetricsCollector {
                 .unwrap_or((0.0, 0.0));
             previous_network = Some((now, received, transmitted));
             let (load_average_1, load_average_5, load_average_15) = load_average();
-            let mut gpus = Vec::new();
-            if self.gpu_wanted(Instant::now()) {
-                for probe in &probes {
-                    gpus.extend(probe.sample().await);
-                }
-            }
+            let gpus = if self.gpu_wanted(Instant::now()) {
+                gpu_sampler.sample(gpu_timeout).await
+            } else {
+                Vec::new()
+            };
             let sample = SystemMetricSample {
                 timestamp: now,
                 cpu_usage_percent: cpu_usage_percent().unwrap_or(0.0),
@@ -637,6 +706,8 @@ fn unix_timestamp_millis() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
     #[test]
     fn parses_all_nvidia_rows_and_skips_bad_rows() {
         let result = parse_nvidia_smi("0, RTX 3060, 12, 100, 200\nbad\n1, RX, 0, 1, 2");
@@ -704,6 +775,80 @@ mod tests {
         collector.snapshot().await;
         assert!(collector.gpu_wanted(Instant::now()));
         assert!(!collector.gpu_wanted(Instant::now() + GPU_DEMAND_WINDOW * 2));
+    }
+
+    #[tokio::test]
+    async fn host_history_continues_when_gpu_sampling_times_out() {
+        struct PausingProbe {
+            calls: Arc<AtomicUsize>,
+            release: Arc<Notify>,
+        }
+        impl GpuProbe for PausingProbe {
+            fn sample<'a>(&'a self) -> ProbeFuture<'a> {
+                Box::pin(async {
+                    let call = self.calls.fetch_add(1, Ordering::SeqCst);
+                    if call == 0 {
+                        self.release.notified().await;
+                    }
+                    vec![GpuMetrics {
+                        index: call,
+                        vendor: GpuVendor::Intel,
+                        name: "test GPU".into(),
+                        usage_percent: Some(15.0),
+                        memory_used_bytes: None,
+                        memory_total_bytes: None,
+                    }]
+                })
+            }
+        }
+
+        let collector = SystemMetricsCollector::new();
+        collector.snapshot().await; // Enable GPU polling.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(Notify::new());
+        let probe = Box::new(PausingProbe {
+            calls: Arc::clone(&calls),
+            release: Arc::clone(&release),
+        }) as Box<dyn GpuProbe>;
+        let task = tokio::spawn({
+            let collector = Arc::clone(&collector);
+            async move {
+                collector
+                    .collect_loop(
+                        GpuSampler::new(std::future::ready(vec![probe])),
+                        Duration::from_millis(50),
+                        Duration::from_millis(20),
+                    )
+                    .await;
+            }
+        });
+        let outcome = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let snapshot = collector.snapshot().await;
+                if snapshot.history.len() >= 3 {
+                    assert!(snapshot.history.iter().all(|sample| sample.gpus.is_empty()));
+                    assert_eq!(calls.load(Ordering::SeqCst), 1);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            release.notify_one();
+            loop {
+                let snapshot = collector.snapshot().await;
+                if let Some(gpu) = snapshot
+                    .latest
+                    .as_ref()
+                    .and_then(|sample| sample.gpus.first())
+                {
+                    assert!(gpu.index > 0, "timed out GPU result was published");
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        task.abort();
+        outcome.expect("host history advances and GPU sampling resumes");
     }
     #[cfg(target_os = "linux")]
     #[test]

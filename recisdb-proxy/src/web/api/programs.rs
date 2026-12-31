@@ -5,6 +5,7 @@
 //! (`tuner/epg_collector.rs`). See `web/mirakurun.rs::get_programs` for the
 //! Mirakurun-compatible equivalent.
 
+use axum::response::{IntoResponse, Response};
 use axum::{
     extract::{Query, State},
     Json,
@@ -136,7 +137,10 @@ impl From<ProgramRecord> for ProgramApi {
 pub async fn get_programs(
     State(web_state): State<Arc<WebState>>,
     Query(query): Query<ProgramQuery>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Response, ApiError> {
+    // Keep this permit across the DB read and response materialization,
+    // including the blocking read-only-connection path.
+    let _read_slot = crate::web::state::acquire_program_read_slot().await;
     let since = query.since.unwrap_or(i64::MIN);
     let until = query.until.unwrap_or(i64::MAX);
 
@@ -190,7 +194,8 @@ pub async fn get_programs(
         let db = web_state.database.lock().await;
         read_page(&db).map_err(|e| ApiError::internal(e.to_string()))?
     };
-    Ok(Json(response))
+    // Convert to the response body while the admission permit is still held.
+    Ok(Json(response).into_response())
 }
 
 /// Query parameters for `GET /api/programs/services`.

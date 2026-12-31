@@ -19,7 +19,7 @@
 //! it can be re-sized at runtime as the measured bitrate settles or the class
 //! changes.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -43,16 +43,30 @@ pub const DEFAULT_BUDGET_BYTES: usize = 18_000_000 / 8 * 8;
 pub struct StreamFrame {
     pub(super) header: [u8; HEADER_SIZE],
     pub(super) payload: Bytes,
+    /// Local session epoch. This is not serialized on the wire.
+    pub(super) generation: u64,
 }
 
 impl StreamFrame {
     pub(super) fn new(message_type: MessageType, payload: Bytes) -> Self {
+        Self::in_generation(message_type, payload, 0)
+    }
+
+    pub(super) fn in_generation(
+        message_type: MessageType,
+        payload: Bytes,
+        generation: u64,
+    ) -> Self {
         let mut header = [0; HEADER_SIZE];
         let mut cursor = header.as_mut_slice();
         cursor.put_slice(&MAGIC);
         cursor.put_u32_le(payload.len() as u32);
         cursor.put_u16_le(message_type.into());
-        Self { header, payload }
+        Self {
+            header,
+            payload,
+            generation,
+        }
     }
 
     pub(super) fn wire_len(&self) -> usize {
@@ -188,6 +202,7 @@ impl TsQueueShared {
 pub struct TsWriteQueue {
     tx: mpsc::Sender<QueuedStreamFrame>,
     shared: Arc<TsQueueShared>,
+    generation: Arc<AtomicU64>,
 }
 
 impl TsWriteQueue {
@@ -198,6 +213,7 @@ impl TsWriteQueue {
             Self {
                 tx,
                 shared: Arc::new(TsQueueShared::new(initial_budget_bytes)),
+                generation: Arc::new(AtomicU64::new(0)),
             },
             rx,
         )
@@ -205,6 +221,22 @@ impl TsWriteQueue {
 
     pub fn shared(&self) -> &Arc<TsQueueShared> {
         &self.shared
+    }
+
+    /// Start a new stream epoch. Queued frames from earlier epochs are dropped
+    /// by the writer at frame boundaries; a partially written frame finishes.
+    pub fn advance_generation(&self) -> u64 {
+        self.generation
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    pub fn generation_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.generation)
     }
 
     /// Wait for byte budget while registering the wakeup before each check.
@@ -295,6 +327,7 @@ mod tests {
         let queue = TsWriteQueue {
             tx,
             shared: Arc::new(TsQueueShared::new(128)),
+            generation: Arc::new(AtomicU64::new(0)),
         };
         let frame = || StreamFrame::new(MessageType::TsData, Bytes::from_static(b"abc"));
         let len = frame().wire_len();

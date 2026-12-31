@@ -215,7 +215,7 @@ recisdb-rs
 
 - **CMake統合**: libaribb25をexternalsからビルド
 - **プラットフォーム検出**: Windows (MSVC/MinGW) / Linux
-- **SIMD設定**: x86_64ではAVX2無効化、ARM64ではNEON有効化
+- **SIMD設定**: x86系では実行時に命令セットを選ぶ。MSVCはSSE2・SSSE3・AVX2、GCC・ClangはSSSE3を使用できる。共有マスクと命令レベルの上限はSIMDの初回利用時に初期化し、復号関数と鍵形式はMULTI2インスタンスごとに選ぶ。4ラウンド以外はスカラ実装を使う。
 - **静的リンク**: libaribb25を静的リンク
 
 ### recisdb-rs/build.rs
