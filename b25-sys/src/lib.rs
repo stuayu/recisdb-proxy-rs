@@ -244,6 +244,187 @@ mod decoder_creation_tests {
     }
 }
 
+#[cfg(all(test, any(target_arch = "x86", target_arch = "x86_64")))]
+mod multi2_simd_tests {
+    use std::ffi::c_void;
+
+    const INSTRUCTION_NORMAL: i32 = 0;
+    const INSTRUCTION_SSSE3: i32 = 2;
+    #[cfg(all(target_os = "windows", target_env = "msvc", target_arch = "x86_64"))]
+    const INSTRUCTION_AVX2: i32 = 3;
+
+    #[cfg(all(target_os = "windows", target_env = "msvc"))]
+    type DecryptSize = isize;
+    #[cfg(not(all(target_os = "windows", target_env = "msvc")))]
+    type DecryptSize = i32;
+
+    #[repr(C)]
+    struct Multi2Api {
+        private_data: *mut c_void,
+        release: Option<unsafe extern "C" fn(*mut c_void)>,
+        add_ref: Option<unsafe extern "C" fn(*mut c_void) -> i32>,
+        set_round: Option<unsafe extern "C" fn(*mut c_void, i32) -> i32>,
+        set_simd: Option<unsafe extern "C" fn(*mut c_void, i32) -> i32>,
+        set_system_key: Option<unsafe extern "C" fn(*mut c_void, *mut u8) -> i32>,
+        set_init_cbc: Option<unsafe extern "C" fn(*mut c_void, *mut u8) -> i32>,
+        set_scramble_key: Option<unsafe extern "C" fn(*mut c_void, *mut u8) -> i32>,
+        clear_scramble_key: Option<unsafe extern "C" fn(*mut c_void) -> i32>,
+        encrypt: Option<unsafe extern "C" fn(*mut c_void, i32, *mut u8, i32) -> i32>,
+        decrypt: Option<unsafe extern "C" fn(*mut c_void, i32, *mut u8, DecryptSize) -> i32>,
+    }
+
+    unsafe extern "C" {
+        fn create_multi2() -> *mut Multi2Api;
+        fn get_simd_instruction() -> i32;
+        fn get_supported_simd_instruction() -> i32;
+    }
+
+    struct Cipher(*mut Multi2Api);
+
+    impl Cipher {
+        fn new(
+            system: &mut [u8; 32],
+            cbc: &mut [u8; 8],
+            scramble: &mut [u8; 16],
+            instruction: i32,
+        ) -> Self {
+            unsafe {
+                let api = create_multi2();
+                assert!(!api.is_null());
+                let m = &mut *api;
+                assert_eq!(m.set_round.unwrap()(api.cast(), 4), 0);
+                let mut cipher = Self(api);
+                cipher.set_simd(instruction);
+                (m.set_system_key.unwrap())(api.cast(), system.as_mut_ptr());
+                (m.set_init_cbc.unwrap())(api.cast(), cbc.as_mut_ptr());
+                (m.set_scramble_key.unwrap())(api.cast(), scramble.as_mut_ptr());
+                cipher
+            }
+        }
+
+        fn set_simd(&mut self, instruction: i32) {
+            unsafe {
+                let api = &mut *self.0;
+                let result = (api.set_simd.unwrap())(self.0.cast(), instruction);
+                // The scalar selector returns a legacy error when SIMD is
+                // compiled in; it still installs the scalar decrypt path.
+                if instruction != INSTRUCTION_NORMAL {
+                    assert_eq!(result, 0);
+                }
+            }
+        }
+
+        fn encrypt(&mut self, type_: i32, bytes: &mut [u8]) {
+            unsafe {
+                let api = &mut *self.0;
+                assert_eq!(
+                    (api.encrypt.unwrap())(
+                        self.0.cast(),
+                        type_,
+                        bytes.as_mut_ptr(),
+                        bytes.len() as i32
+                    ),
+                    0
+                );
+            }
+        }
+
+        fn decrypt(&mut self, type_: i32, bytes: &mut [u8]) {
+            unsafe {
+                let api = &mut *self.0;
+                assert_eq!(
+                    (api.decrypt.unwrap())(
+                        self.0.cast(),
+                        type_,
+                        bytes.as_mut_ptr(),
+                        bytes.len() as DecryptSize
+                    ),
+                    0
+                );
+            }
+        }
+    }
+
+    impl Drop for Cipher {
+        fn drop(&mut self) {
+            unsafe {
+                let api = &mut *self.0;
+                (api.release.unwrap())(self.0.cast());
+            }
+        }
+    }
+
+    #[test]
+    fn simd_matches_scalar_for_all_short_lengths_keys_and_scramble_types() {
+        let keys = [0x11u8, 0x53, 0xa7].map(|seed| {
+            let system = std::array::from_fn(|i| seed.wrapping_add((i * 7) as u8));
+            let cbc = std::array::from_fn(|i| seed.wrapping_mul(3).wrapping_add(i as u8));
+            let scramble = std::array::from_fn(|i| seed.wrapping_add((i * 13) as u8));
+            (system, cbc, scramble)
+        });
+
+        // Build every scalar reference before switching the library's global
+        // instruction selector to SIMD.
+        let mut vectors = Vec::new();
+        for (key_index, (system, cbc, scramble)) in keys.iter().enumerate() {
+            for type_ in [0x01i32, 0x02] {
+                for len in 1..=184 {
+                    let mut plaintext: Vec<u8> = (0..len)
+                        .map(|i| {
+                            (i as u8)
+                                .wrapping_mul(37)
+                                .wrapping_add((key_index * 19 + type_ as usize) as u8)
+                        })
+                        .collect();
+                    let mut cipher = Cipher::new(
+                        &mut system.clone(),
+                        &mut cbc.clone(),
+                        &mut scramble.clone(),
+                        INSTRUCTION_NORMAL,
+                    );
+                    cipher.encrypt(type_, &mut plaintext);
+                    let ciphertext = plaintext.clone();
+                    cipher.decrypt(type_, &mut plaintext);
+                    vectors.push((*system, *cbc, *scramble, type_, ciphertext, plaintext));
+                }
+            }
+        }
+
+        #[cfg(all(target_os = "windows", target_env = "msvc", target_arch = "x86_64"))]
+        let requested = INSTRUCTION_AVX2;
+        #[cfg(not(all(target_os = "windows", target_env = "msvc", target_arch = "x86_64")))]
+        let requested = INSTRUCTION_SSSE3;
+        let supported = unsafe { get_supported_simd_instruction() };
+        assert!(
+            supported >= requested,
+            "CI CPU lacks requested SIMD level: supported={supported}, requested={requested}"
+        );
+
+        let selected = unsafe {
+            let mut system = [0u8; 32];
+            let mut cbc = [0u8; 8];
+            let mut scramble = [0u8; 16];
+            let _cipher = Cipher::new(&mut system, &mut cbc, &mut scramble, requested);
+            get_simd_instruction()
+        };
+        eprintln!("MULTI2 SIMD test selected instruction: {selected} (requested {requested})");
+        assert_eq!(selected, requested);
+
+        for (system, cbc, scramble, type_, ciphertext, expected) in vectors {
+            let (mut system, mut cbc, mut scramble) = (system, cbc, scramble);
+            let mut actual = ciphertext;
+            let mut cipher = Cipher::new(&mut system, &mut cbc, &mut scramble, requested);
+            cipher.decrypt(type_, &mut actual);
+            assert_eq!(
+                actual,
+                expected,
+                "SIMD mismatch for type {type_}, len {}",
+                actual.len()
+            );
+        }
+    }
+}
+
 impl Read for StreamDecoder {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         self.inner.lock().unwrap().read(buf).map(|value| {

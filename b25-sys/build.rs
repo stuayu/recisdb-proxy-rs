@@ -4,8 +4,8 @@ use std::env::var;
 use std::path::{Path, PathBuf};
 
 /// libaribb25 のソースは submodule (upstream tsukumijima/libaribb25) なので
-/// リポジトリ内では直せない。ビルド時に OUT_DIR へコピーしてから、下記2件の
-/// 不具合を潰したものを cmake に食わせる。
+/// リポジトリ内では直せない。ビルド時に OUT_DIR へコピーし、プラットフォーム固有
+/// の不具合修正と SIMD ビルド設定を適用してから cmake に食わせる。
 ///
 /// 1. **PC/SC の出力引数の型** — `b_cas_card.c` は `SCardListReaders` /
 ///    `SCardTransmit` の長さ引数に `unsigned long` のアドレスを渡している。
@@ -96,8 +96,180 @@ fn patched_libaribb25_dir() -> PathBuf {
         patch_multi2_simd_for_windows_arm64(&dst);
     }
 
+    // x86/x86_64 use libaribb25's C MULTI2 implementation with runtime
+    // dispatch. Keep the compiler-specific ISA flags local to multi2_simd.c:
+    // adding -mavx2 to the whole library would make the SSE fallback unsafe on
+    // older CPUs. ARM targets keep the upstream C++ implementation untouched.
+    if matches!(
+        var("CARGO_CFG_TARGET_ARCH").ok().as_deref(),
+        Some("x86") | Some("x86_64")
+    ) {
+        patch_multi2_simd_for_x86(&dst);
+    }
+
     println!("cargo:rerun-if-changed=externals/libaribb25");
     dst
+}
+
+fn patch_multi2_simd_for_x86(dst: &Path) {
+    let aribb25 = dst.join("aribb25");
+
+    let portable_path = aribb25.join("portable.h");
+    let portable_original = std::fs::read_to_string(&portable_path)
+        .expect("failed to read portable.h")
+        .replace("\r\n", "\n");
+    let portable_pattern = "#define mem_aligned_alloc(s) aligned_alloc(s, 32)";
+    assert!(
+        portable_original.contains(portable_pattern),
+        "libaribb25 aligned_alloc definition changed; update build.rs patch"
+    );
+    let portable_patched = portable_original.replace(
+        portable_pattern,
+        "#define mem_aligned_alloc(s) aligned_alloc(32, (((s) + 31) & ~(size_t)31))",
+    );
+    std::fs::write(&portable_path, portable_patched).expect("failed to patch portable.h");
+
+    let source_path = aribb25.join("multi2_simd.c");
+    let source_original = std::fs::read_to_string(&source_path)
+        .expect("failed to read multi2_simd.c")
+        .replace("\r\n", "\n");
+    let rotate_pattern = "\treturn _lrotl(value, rotate);";
+    assert!(
+        source_original.contains(rotate_pattern),
+        "libaribb25 MULTI2 rotate implementation changed; update build.rs patch"
+    );
+    let mut source_patched = source_original.replace(
+        rotate_pattern,
+        "\treturn (value << rotate) | (value >> (32 - rotate));",
+    );
+    let supported_pattern =
+        "\tenum INSTRUCTION_TYPE supported_instruction = get_supported_simd_instruction();";
+    assert!(
+        source_patched.contains(supported_pattern),
+        "libaribb25 SIMD capability selection changed; update build.rs patch"
+    );
+    source_patched = source_patched.replace(
+        supported_pattern,
+        "\tenum INSTRUCTION_TYPE supported_instruction = get_supported_simd_instruction();\n#ifndef ENABLE_MULTI2_AVX2\n\tif (supported_instruction == INSTRUCTION_AVX2) supported_instruction = INSTRUCTION_SSSE3;\n#endif",
+    );
+    std::fs::write(&source_path, source_patched).expect("failed to patch multi2_simd.c");
+
+    // AVX2 intrinsics are available to MSVC without /arch:AVX2, and dispatch
+    // remains runtime guarded. GCC/Clang compile this translation unit for
+    // SSSE3 only; AVX2 is deliberately excluded there.
+    let header_path = aribb25.join("multi2_simd.h");
+    let header_original = std::fs::read_to_string(&header_path)
+        .expect("failed to read multi2_simd.h")
+        .replace("\r\n", "\n");
+    let avx_pattern = "#ifdef ENABLE_MULTI2_SSSE3\n#define ENABLE_MULTI2_AVX2\t\t// enable AVX2 instructions\n#endif";
+    assert!(
+        header_original.contains(avx_pattern),
+        "libaribb25 AVX2 feature guard changed; update build.rs patch"
+    );
+    let header_patched = header_original.replace(
+        avx_pattern,
+        "#if defined(ENABLE_MULTI2_SSSE3) && defined(_MSC_VER)\n#define ENABLE_MULTI2_AVX2\t\t// enable AVX2 instructions\n#endif",
+    );
+    std::fs::write(&header_path, header_patched).expect("failed to patch multi2_simd.h");
+
+    // The non-MSVC CMake path selects the newer C++ implementation and never
+    // compiles multi2_simd.c. Replace both object-library source lists with
+    // the C implementation, then enable SIMD library-wide and scope SSSE3 to
+    // the SIMD translation unit only.
+    let cmake_path = dst.join("CMakeLists.txt");
+    let cmake_original = std::fs::read_to_string(&cmake_path)
+        .expect("failed to read libaribb25 CMakeLists.txt")
+        .replace("\r\n", "\n");
+    let cmake_pattern = "else()\n\tadd_library(aribb1-objlib OBJECT aribb25/arib_std_b25.c aribb25/b_cas_card.c aribb25/multi2.cc aribb25/ts_section_parser.c aribb25/version_b1.c)\nendif()";
+    assert!(
+        cmake_original.contains(cmake_pattern),
+        "libaribb25 non-MSVC aribb1 source list changed; update build.rs patch"
+    );
+    let cmake_patched = cmake_original.replace(cmake_pattern,
+        "else()\n\tadd_library(aribb1-objlib OBJECT aribb25/arib_std_b25.c aribb25/b_cas_card.c aribb25/multi2.c aribb25/multi2_simd.c aribb25/ts_section_parser.c aribb25/version_b1.c)\nendif()");
+    let b25_pattern = "else()\n\tadd_library(aribb25-objlib OBJECT aribb25/arib_std_b25.c aribb25/b_cas_card.c aribb25/multi2.cc aribb25/ts_section_parser.c aribb25/version_b25.c)\nendif()";
+    assert!(
+        cmake_patched.contains(b25_pattern),
+        "libaribb25 non-MSVC aribb25 source list changed; update build.rs patch"
+    );
+    let mut cmake_patched = cmake_patched.replace(b25_pattern,
+        "else()\n\tadd_library(aribb25-objlib OBJECT aribb25/arib_std_b25.c aribb25/b_cas_card.c aribb25/multi2.c aribb25/multi2_simd.c aribb25/ts_section_parser.c aribb25/version_b25.c)\nendif()");
+    let avx_flags = "\tif(USE_AVX2)\n\t\tset(CMAKE_C_FLAGS   \"-mavx2 ${CMAKE_C_FLAGS}\")\n\t\tset(CMAKE_CXX_FLAGS \"-mavx2 ${CMAKE_CXX_FLAGS}\")\n\tendif()";
+    assert!(
+        cmake_patched.contains(avx_flags),
+        "libaribb25 GCC AVX2 flags changed; update build.rs patch"
+    );
+    cmake_patched = cmake_patched.replace(avx_flags,
+        "\tadd_definitions(\"-DENABLE_MULTI2_SIMD\")\n\tset_source_files_properties(aribb25/multi2_simd.c PROPERTIES COMPILE_OPTIONS \"-mssse3\")");
+    let msvc_guard = "elseif(CMAKE_C_COMPILER_ID MATCHES \"MSVC\")\n\tadd_definitions(\"-D_CRT_SECURE_NO_WARNINGS\")";
+    assert!(
+        cmake_patched.contains(msvc_guard),
+        "libaribb25 MSVC CMake branch changed; update build.rs patch"
+    );
+    cmake_patched = cmake_patched.replace(msvc_guard,
+        "elseif(CMAKE_C_COMPILER_ID MATCHES \"MSVC\")\n\tadd_definitions(\"-D_CRT_SECURE_NO_WARNINGS\" \"-DENABLE_MULTI2_SIMD\")");
+    let msvc_avx = "\tif(USE_AVX2)\n\t\tadd_definitions(\"-DENABLE_MULTI2_SIMD\")\n\t\tset(CMAKE_C_FLAGS   \"/arch:AVX2 ${CMAKE_C_FLAGS}\")\n\t\tset(CMAKE_CXX_FLAGS \"/arch:AVX2 ${CMAKE_CXX_FLAGS}\")\n\tendif()";
+    assert!(
+        cmake_patched.contains(msvc_avx),
+        "libaribb25 MSVC AVX2 flags changed; update build.rs patch"
+    );
+    cmake_patched = cmake_patched.replace(msvc_avx, "");
+    std::fs::write(&cmake_path, cmake_patched).expect("failed to patch CMakeLists.txt");
+
+    // set_simd() may be called after set_round(). The SIMD implementation is
+    // fixed at four rounds, so retain correct behavior for other values by
+    // selecting the scalar implementation for that decoder.
+    let multi2_path = aribb25.join("multi2.c");
+    let multi2_original = std::fs::read_to_string(&multi2_path)
+        .expect("failed to read multi2.c")
+        .replace("\r\n", "\n");
+    let size_type_pattern = "intptr_t size";
+    assert_eq!(
+        multi2_original.matches(size_type_pattern).count(),
+        4,
+        "libaribb25 MULTI2 decrypt size declarations changed; update build.rs patch"
+    );
+    let multi2_original = multi2_original.replace(size_type_pattern, "multi2_decrypt_size_t size");
+    let size_type_insert = "#include \"multi2_error_code.h\"\n";
+    assert!(
+        multi2_original.contains(size_type_insert),
+        "libaribb25 multi2.c include block changed; update build.rs patch"
+    );
+    let multi2_original = multi2_original.replacen(
+        size_type_insert,
+        "#include \"multi2_error_code.h\"\n\n#if defined(_MSC_VER)\ntypedef intptr_t multi2_decrypt_size_t;\n#else\ntypedef int32_t multi2_decrypt_size_t;\n#endif\n",
+        1,
+    );
+    let dispatch_pattern =
+        "\tr = (MULTI2 *)(prv+1);\n\tif( initialize_multi2_simd(instruction, m2) ){";
+    assert!(
+        multi2_original.contains(dispatch_pattern),
+        "libaribb25 MULTI2 SIMD dispatch changed; update build.rs patch"
+    );
+    let mut multi2_patched = multi2_original.replace(dispatch_pattern,
+        "\tr = (MULTI2 *)(prv+1);\n\tif (prv->round != 4) {\n\t\tr->decrypt = decrypt_multi2;\n\t\trelease_data_for_simd(prv);\n\t\treturn 0;\n\t}\n\tif( initialize_multi2_simd(instruction, m2) ){");
+    let avx_dispatch_pattern = "\t\tif(instruction == INSTRUCTION_AVX2){\n\t\t\tsimd->decrypt = decrypt_multi2_with_avx2;\n\t\t}else if(instruction == INSTRUCTION_SSSE3){";
+    assert!(
+        multi2_patched.contains(avx_dispatch_pattern),
+        "libaribb25 AVX2 decrypt dispatch changed; update build.rs patch"
+    );
+    multi2_patched = multi2_patched.replace(avx_dispatch_pattern,
+        "#ifdef ENABLE_MULTI2_AVX2\n\t\tif(instruction == INSTRUCTION_AVX2){\n\t\t\tsimd->decrypt = decrypt_multi2_with_avx2;\n\t\t}else\n#endif\n\t\tif(instruction == INSTRUCTION_SSSE3){");
+    let avx_key_pattern = "\t\tif(get_simd_instruction() == INSTRUCTION_AVX2){\n\t\t\tset_work_key_for_avx2(simd->wrk+0, (MULTI2_SIMD_SYS_KEY *)(prv->wrk+0));\n\t\t\tset_work_key_for_avx2(simd->wrk+1, (MULTI2_SIMD_SYS_KEY *)(prv->wrk+1));\n\t\t}else{";
+    assert!(
+        multi2_patched.contains(avx_key_pattern),
+        "libaribb25 AVX2 work-key dispatch changed; update build.rs patch"
+    );
+    multi2_patched = multi2_patched.replace(avx_key_pattern,
+        "#ifdef ENABLE_MULTI2_AVX2\n\t\tif(get_simd_instruction() == INSTRUCTION_AVX2){\n\t\t\tset_work_key_for_avx2(simd->wrk+0, (MULTI2_SIMD_SYS_KEY *)(prv->wrk+0));\n\t\t\tset_work_key_for_avx2(simd->wrk+1, (MULTI2_SIMD_SYS_KEY *)(prv->wrk+1));\n\t\t}else\n#endif\n\t\t{");
+    let round_pattern = "\tprv->round = val;\n\tset_round_for_simd(val);";
+    assert!(
+        multi2_patched.contains(round_pattern),
+        "libaribb25 MULTI2 round setter changed; update build.rs patch"
+    );
+    let multi2_patched = multi2_patched.replace(round_pattern,
+        "\tprv->round = val;\n\tif (val != 4) {\n\t\tMULTI2 *r = (MULTI2 *)(prv+1);\n\t\tr->decrypt = decrypt_multi2;\n\t\trelease_data_for_simd(prv);\n\t}\n\tset_round_for_simd(val);");
+    std::fs::write(&multi2_path, multi2_patched).expect("failed to patch multi2.c");
 }
 
 /// Route libaribb25's Windows PC/SC calls through the Rust shim so it can add
