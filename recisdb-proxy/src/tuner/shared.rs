@@ -200,6 +200,11 @@ pub(crate) const BROADCAST_CAPACITY: usize = 4096;
 /// Increased to 256KB to handle BonDrivers (like FukuDLL) that may return
 /// data in larger chunks than standard 64KB.
 const TS_CHUNK_SIZE: usize = 262144; // 256KB buffer
+const OPERATIONAL_INFO_LOG_INTERVAL: Duration = Duration::from_secs(60);
+
+fn operational_info_log_due(elapsed: Duration) -> bool {
+    elapsed >= OPERATIONAL_INFO_LOG_INTERVAL
+}
 /// A corrupt or runaway driver must not make the reader allocate without
 /// bound. Crossing this limit fails the whole reader so the tuner is reopened;
 /// no prefix of the oversized native chunk is broadcast or silently dropped.
@@ -1920,6 +1925,7 @@ impl SharedTuner {
         let mut consecutive_empty = 0u64;
         let mut total_bytes_read = 0u64;
         let mut last_log_time = std::time::Instant::now();
+        let mut last_signal_time = std::time::Instant::now();
         let mut last_status_log = std::time::Instant::now();
         let mut reader_first_read = true;
         let reader_start_time = std::time::Instant::now();
@@ -1935,8 +1941,8 @@ impl SharedTuner {
                 break;
             }
 
-            // Log status every 5 seconds for debugging
-            if last_status_log.elapsed().as_secs() >= 5 {
+            // Log operational status once per minute.
+            if operational_info_log_due(last_status_log.elapsed()) {
                 let level = tuner.get_signal_level();
                 info!("[SharedTuner] LOOP_STATUS: total_bytes={}, consecutive_empty={}, signal={:.1}dB, subscribers={}, state={:?}, elapsed={}s",
                       total_bytes_read, consecutive_empty, level, shared.subscriber_count(), shared.state(), reader_start_time.elapsed().as_secs());
@@ -2310,15 +2316,19 @@ impl SharedTuner {
                         b25_last_attempt = Some(std::time::Instant::now());
                     }
 
-                    // Update signal level and log periodically
-                    if last_log_time.elapsed().as_secs() >= 5 {
+                    // The signal level stays fresh every 5 seconds; only the
+                    // log line is once per minute.
+                    if last_signal_time.elapsed().as_secs() >= 5 {
                         let level = tuner.get_signal_level();
                         shared.set_signal_level(level);
-                        info!(
-                            "[SharedTuner] {:?}: {} bytes sent, signal={:.1}dB",
-                            shared.key, total_bytes_read, level
-                        );
-                        last_log_time = std::time::Instant::now();
+                        last_signal_time = std::time::Instant::now();
+                        if operational_info_log_due(last_log_time.elapsed()) {
+                            info!(
+                                "[SharedTuner] {:?}: {} bytes sent, signal={:.1}dB",
+                                shared.key, total_bytes_read, level
+                            );
+                            last_log_time = std::time::Instant::now();
+                        }
                     }
                 }
                 Ok(Err(e)) => {
@@ -3163,6 +3173,13 @@ fn test_startup_config() -> ReaderStartupConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn operational_info_logs_are_due_once_per_minute() {
+        assert!(!operational_info_log_due(Duration::from_secs(59)));
+        assert!(operational_info_log_due(Duration::from_secs(60)));
+        assert!(operational_info_log_due(Duration::from_secs(61)));
+    }
 
     fn running_tuner() -> Arc<SharedTuner> {
         let tuner = SharedTuner::new(ChannelKey::simple("until-stopped", 1), 2);

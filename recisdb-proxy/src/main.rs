@@ -10,6 +10,9 @@ use clap::{Parser, Subcommand};
 use log::warn;
 use std::sync::Arc;
 
+#[global_allocator]
+static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use recisdb_proxy::alert;
 use recisdb_proxy::database;
 use recisdb_proxy::epg_writer;
