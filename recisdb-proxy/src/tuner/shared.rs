@@ -42,6 +42,35 @@ fn should_log_empty_streak(streak: u64) -> bool {
     streak >= EMPTY_STREAK_LOG_THRESHOLD && streak % EMPTY_STREAK_LOG_THRESHOLD == 0
 }
 
+// 合成器が停止を検出して位相を取り直す 20 秒と、読み出し周期の余裕。
+const BONDED_RECOVERY_GRACE_MS: u64 = 21_000;
+// 初回は 20 秒後に取り直し、さらに 10 秒待つ。
+const BONDED_STARTUP_GRACE_MS: u64 = 31_000;
+
+/// 合成 TLV が途切れたときだけ、合成器の復旧猶予を watchdog に優先する。
+/// TLV が継続しているのに変換後の TS が出ない場合は watchdog が停止する。
+fn bonded_watchdog_may_stop(source_at: u64, previous_source_at: u64, now: u64) -> bool {
+    source_at > previous_source_at || now.saturating_sub(source_at) >= BONDED_RECOVERY_GRACE_MS
+}
+
+fn bonded_startup_grace_ms(configured_ms: u64) -> u64 {
+    if configured_ms == 0 {
+        0
+    } else {
+        configured_ms.max(BONDED_STARTUP_GRACE_MS)
+    }
+}
+
+fn bonded_timeout_ms(configured_secs: u64) -> u64 {
+    if configured_secs == 0 {
+        0
+    } else {
+        configured_secs
+            .saturating_mul(1_000)
+            .max(BONDED_RECOVERY_GRACE_MS)
+    }
+}
+
 /// Lifecycle state of a [`SharedTuner`]'s background reader
 /// (docs/TUNER_PIPELINE_REDESIGN.md §4 P1).
 ///
@@ -1775,6 +1804,11 @@ impl SharedTuner {
         // distribute remains the only work in the blocking loop.
         let watchdog_shared = Arc::clone(&shared);
         let timeout_secs = startup_config.no_data_timeout_secs;
+        let is_bonded = crate::bondriver::bonded::is_bond_path(&tuner_path);
+        // set_channel の完了後から数える。選局前のヘッダー待ちは含めない。
+        let watchdog_started_at = monotonic_millis();
+        let source_data_at = Arc::new(AtomicU64::new(watchdog_started_at));
+        let watchdog_source_data_at = Arc::clone(&source_data_at);
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(1));
             // Soft deadline: long enough to be a real gap, short of the hard
@@ -1784,13 +1818,18 @@ impl SharedTuner {
             let stall_ms = timing::soft_stall_threshold_ms(timeout_secs);
             let first_data_grace_ms = watchdog_shared.startup_grace_ms();
             let mut stall_counted_for_gap = false;
+            let mut previous_source_at = watchdog_started_at;
             loop {
                 interval.tick().await;
                 if watchdog_shared.state() != ReaderState::Running {
                     break;
                 }
                 let last = watchdog_shared.last_data_at.load(Ordering::Acquire);
-                let gap_ms = monotonic_millis().saturating_sub(last);
+                let now = monotonic_millis();
+                let gap_ms = now.saturating_sub(last);
+                let source_at = watchdog_source_data_at.load(Ordering::Acquire);
+                let bonded_may_stop = bonded_watchdog_may_stop(source_at, previous_source_at, now);
+                previous_source_at = source_at;
 
                 // Starting a reader is a real state, even after SetChannel
                 // has completed: MMT/TLV converters and network drivers can
@@ -1798,15 +1837,27 @@ impl SharedTuner {
                 // turn that expected silence into a stall. Once the derived
                 // deadline expires, use the ordinary failure path.
                 if watchdog_shared.awaiting_first_ts() {
-                    let startup_gap_ms = watchdog_shared
-                        .startup_elapsed_ms()
-                        .unwrap_or(first_data_grace_ms);
-                    if first_data_grace_ms == 0 || startup_gap_ms < first_data_grace_ms {
+                    let startup_gap_ms = if is_bonded {
+                        now.saturating_sub(watchdog_started_at)
+                    } else {
+                        watchdog_shared
+                            .startup_elapsed_ms()
+                            .unwrap_or(first_data_grace_ms)
+                    };
+                    let effective_grace_ms = if is_bonded && first_data_grace_ms > 0 {
+                        bonded_startup_grace_ms(first_data_grace_ms)
+                    } else {
+                        first_data_grace_ms
+                    };
+                    if effective_grace_ms == 0
+                        || startup_gap_ms < effective_grace_ms
+                        || (is_bonded && !bonded_may_stop)
+                    {
                         continue;
                     }
                     warn!(
                         "[SharedTuner] first TS did not arrive within {}ms; stopping {:?}",
-                        first_data_grace_ms, watchdog_shared.key
+                        effective_grace_ms, watchdog_shared.key
                     );
                     watchdog_shared.note_no_data_timeout();
                     watchdog_shared.set_stop_reason(StopReason::ReaderFailed);
@@ -1830,10 +1881,20 @@ impl SharedTuner {
                     stall_counted_for_gap = false;
                 }
 
-                if timeout_secs > 0 && gap_ms >= timeout_secs.saturating_mul(1_000) {
+                let timeout_ms = timeout_secs.saturating_mul(1_000);
+                let effective_timeout_ms = if is_bonded && timeout_secs > 0 {
+                    bonded_timeout_ms(timeout_secs)
+                } else {
+                    timeout_ms
+                };
+                if timeout_secs > 0
+                    && gap_ms >= effective_timeout_ms
+                    && (!is_bonded || bonded_may_stop)
+                {
                     warn!(
                         "[SharedTuner] no TS data for {}s; stopping {:?}",
-                        timeout_secs, watchdog_shared.key
+                        effective_timeout_ms / 1_000,
+                        watchdog_shared.key
                     );
                     watchdog_shared.note_no_data_timeout();
                     watchdog_shared.set_stop_reason(StopReason::ReaderFailed);
@@ -1979,6 +2040,10 @@ impl SharedTuner {
                         continue;
                     }
 
+                    // 合成器からの出力時刻を、変換後 TS とは別に記録する。
+                    if is_bonded {
+                        source_data_at.store(monotonic_millis(), Ordering::Release);
+                    }
                     // Got data!
                     if reader_first_read {
                         info!("[SharedTuner] FIRST_DATA_RECEIVED: {} bytes after {} empty reads, elapsed={}ms, STARTUP_SUCCESSFUL",
@@ -2261,7 +2326,9 @@ impl SharedTuner {
                     // the corresponding read says there is no data, resume
                     // the bounded wait instead of spinning on the old hint.
                     remaining_hint = 0;
-                    if e.kind() == std::io::ErrorKind::InvalidData {
+                    if e.kind() == std::io::ErrorKind::InvalidData
+                        || crate::bondriver::bonded::is_bond_stalled(&e)
+                    {
                         error!(
                             "[SharedTuner] Fatal TS source data error for {:?}: {}",
                             shared.key, e
@@ -3037,9 +3104,9 @@ impl SharedTuner {
     /// Returns the task handle (already stashed into `self.reader_handle` so
     /// `stop_reader()` works exactly as it would for a real reader) and the
     /// ready-signal receiver.
-    pub(crate) async fn spawn_fake_reader(
+    pub(crate) async fn spawn_fake_reader<T: TsSource + Send + 'static>(
         self: &Arc<Self>,
-        source: crate::tuner::ts_source::FakeTsSource,
+        source: T,
         space: u32,
         channel: u32,
         startup_config: ReaderStartupConfig,
@@ -3056,11 +3123,16 @@ impl SharedTuner {
 
         let shared = Arc::clone(self);
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<ReadyResult>();
+        let tuner_path = if crate::bondriver::bonded::is_bond_path(&shared.key.tuner_path) {
+            shared.key.tuner_path.clone()
+        } else {
+            "fake://test".to_string()
+        };
         let handle = tokio::task::spawn_blocking(move || {
             SharedTuner::run_bondriver_reader_with_tuner(
                 shared,
                 source,
-                "fake://test".to_string(),
+                tuner_path,
                 space,
                 channel,
                 startup_config,
@@ -3350,6 +3422,60 @@ mod tests {
 
     use crate::tuner::ts_source::FakeTsSource;
 
+    struct タイムアウトする受信源 {
+        合成停止: bool,
+    }
+
+    impl TsSource for タイムアウトする受信源 {
+        fn set_channel(&self, _: u32, _: u32) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn purge_ts_stream(&self) {}
+        fn wait_ts_stream(&self, _: u32) -> bool {
+            true
+        }
+        fn get_ts_stream(&self, _: &mut [u8]) -> std::io::Result<(usize, usize)> {
+            if self.合成停止 {
+                Err(crate::bondriver::bonded::test_bond_stalled())
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "一時的なタイムアウト",
+                ))
+            }
+        }
+        fn get_signal_level(&self) -> f32 {
+            30.0
+        }
+    }
+
+    #[tokio::test]
+    async fn 合成停止は初回受信前でも終了し通常のタイムアウトは継続する() {
+        for 合成停止 in [true, false] {
+            let shared = SharedTuner::new(ChannelKey::simple("test-timeout", 1), 1);
+            let mut config = test_startup_config();
+            config.b25_enabled = false;
+            let ready = shared
+                .spawn_fake_reader(タイムアウトする受信源 { 合成停止 }, 0, 1, config)
+                .await;
+            assert!(ready.await.unwrap().is_ok());
+            if 合成停止 {
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while shared.state() != ReaderState::Stopped {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("合成停止後にリーダーが終了しない");
+                assert_eq!(shared.stop_reason(), StopReason::ReaderFailed);
+            } else {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                assert_eq!(shared.state(), ReaderState::Running);
+                shared.stop_reader().await;
+            }
+        }
+    }
+
     #[tokio::test]
     async fn reader_state_transitions_idle_starting_running_stopped_on_success() {
         let key = ChannelKey::simple("/dev/test", 1);
@@ -3520,6 +3646,48 @@ mod tests {
         shared.mark_data_sent();
         assert!(shared.last_data_at.load(Ordering::Acquire) >= before);
         assert_eq!(shared.subscriber_count(), 0);
+    }
+
+    #[test]
+    fn 合成受信の監視は選局完了後の猶予と無効設定を守る() {
+        assert_eq!(bonded_startup_grace_ms(0), 0);
+        assert_eq!(bonded_timeout_ms(0), 0);
+        assert_eq!(bonded_startup_grace_ms(1_000), 31_000);
+        assert_eq!(bonded_timeout_ms(1), 21_000);
+        assert_eq!(bonded_startup_grace_ms(60_000), 60_000);
+        assert_eq!(bonded_timeout_ms(60), 60_000);
+        // 選局に 25 秒かかっても、完了時刻を起点に初回の猶予を数える。
+        let 選局完了 = 25_000u64;
+        assert!(選局完了 + 30_000 - 選局完了 < bonded_startup_grace_ms(1));
+        assert!(選局完了 + 31_000 - 選局完了 >= bonded_startup_grace_ms(1));
+    }
+
+    #[tokio::test]
+    async fn 合成受信は遅い選局後も監視猶予を確保する() {
+        let shared = SharedTuner::new(ChannelKey::simple("tsmfbond:0/1,2|a|b", 0), 1);
+        let config = ReaderStartupConfig {
+            first_data_grace_ms: 100,
+            no_data_timeout_secs: 1,
+            b25_enabled: false,
+            ..test_startup_config()
+        };
+        let source = FakeTsSource::new().with_startup_delay(Duration::from_millis(1_200));
+        let ready = shared.spawn_fake_reader(source, 0, 0, config).await;
+        assert!(ready.await.unwrap().is_ok());
+        assert!(shared.startup_elapsed_ms().unwrap() >= 1_000);
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        assert_eq!(shared.state(), ReaderState::Running);
+        assert_eq!(shared.no_data_timeouts(), 0);
+        shared.stop_reader().await;
+    }
+
+    #[test]
+    fn 合成出力停止は復旧猶予を待ち変換停止は監視する() {
+        // 最後の合成出力から 20 秒は停止させない。
+        assert!(!bonded_watchdog_may_stop(10_000, 10_000, 30_000));
+        assert!(bonded_watchdog_may_stop(10_000, 10_000, 31_000));
+        // 合成出力が流れていて変換 TS だけ止まった場合は停止できる。
+        assert!(bonded_watchdog_may_stop(30_000, 29_000, 30_500));
     }
 
     #[test]

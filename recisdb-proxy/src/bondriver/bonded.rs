@@ -23,9 +23,8 @@
 //! 受信機側で復号していない (B61 は合成の後でしか掛けられない)。登録は
 //! `stream_format='mmttlv'` で、復号には `[mmttlv] bond_descrambler_command` を使う。
 //!
-//! 搬送波が 1 本でも欠けると合成できない。欠けたまま待ち続けず、[`STALL_LIMIT`] の
-//! 間 TLV が出なければ読み出しをエラーにして、リーダーを止める (録画側は失敗として
-//! 扱い、取り直せる)。
+//! 搬送波が 1 本でも欠けると合成できない。一定時間 TLV が出なければ位相を
+//! 取り直し、それでも出力が戻らなければ読み出しをエラーにしてリーダーを止める。
 
 use std::cell::RefCell;
 use std::io;
@@ -43,6 +42,32 @@ pub const PATH_PREFIX: &str = "tsmfbond:";
 const HEADER_WAIT: Duration = Duration::from_secs(5);
 /// 合成した TLV がこの間まったく出なければ、搬送波が欠けたとみなす。
 pub const STALL_LIMIT: Duration = Duration::from_secs(10);
+/// 起動直後は位相の取得に時間がかかるため、最初の取り直しまで長く待つ。
+const STARTUP_STALL_LIMIT: Duration = Duration::from_secs(20);
+
+/// 合成停止は一時的な読み出しタイムアウトではなく、リーダーを閉じて取り直す。
+#[derive(Debug)]
+struct BondStalled(String);
+
+impl std::fmt::Display for BondStalled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BondStalled {}
+
+pub(crate) fn is_bond_stalled(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|e| e.is::<BondStalled>())
+}
+
+#[cfg(test)]
+pub(crate) fn test_bond_stalled() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        BondStalled("テスト用の合成停止".into()),
+    )
+}
 /// 1 搬送波の読み出し 1 回の大きさ。
 const SCRATCH: usize = 1 << 20;
 /// 1 回の `get_ts_stream` で、1 搬送波から読む回数の上限 (他の搬送波を待たせない)。
@@ -163,7 +188,9 @@ struct State {
     last_output: Instant,
     /// 最後に TLV を出してから受け取った入力のバイト数 (搬送波ごと)。
     input_since_output: Vec<u64>,
-    stall_reported: bool,
+    /// 出力が戻るまでの位相取り直しの有無。
+    resync_attempted: bool,
+    has_output: bool,
 }
 
 /// 搬送波ごとの BonDriver を合成して、1 本の TLV を読ませる。
@@ -188,7 +215,8 @@ impl<T: TsSource> BondedSource<T> {
                 scratch: vec![0u8; SCRATCH],
                 last_output: Instant::now(),
                 input_since_output: vec![0; n],
-                stall_reported: false,
+                resync_attempted: false,
+                has_output: false,
             }),
             clock: Box::new(Instant::now),
         }
@@ -265,7 +293,8 @@ impl<T: TsSource> TsSource for BondedSource<T> {
         st.order = Some(order);
         st.last_output = (self.clock)();
         st.input_since_output.iter_mut().for_each(|b| *b = 0);
-        st.stall_reported = false;
+        st.resync_attempted = false;
+        st.has_output = false;
         Ok(())
     }
 
@@ -277,6 +306,7 @@ impl<T: TsSource> TsSource for BondedSource<T> {
         st.combiner.clear();
         st.last_output = (self.clock)();
         st.input_since_output.iter_mut().for_each(|b| *b = 0);
+        st.resync_attempted = false;
     }
 
     fn wait_ts_stream(&self, timeout_ms: u32) -> bool {
@@ -314,15 +344,20 @@ impl<T: TsSource> TsSource for BondedSource<T> {
         if n > 0 {
             st.last_output = now;
             st.input_since_output.iter_mut().for_each(|b| *b = 0);
-            if st.stall_reported {
+            st.has_output = true;
+            if st.resync_attempted {
                 info!("[tsmfbond] carriers are combining again");
-                st.stall_reported = false;
+                st.resync_attempted = false;
             }
-        } else if st.input_since_output.iter().any(|&b| b > 0)
-            && now.duration_since(st.last_output) >= STALL_LIMIT
+        } else if now.duration_since(st.last_output)
+            >= if !st.has_output && !st.resync_attempted {
+                STARTUP_STALL_LIMIT
+            } else {
+                STALL_LIMIT
+            }
         {
-            // 受信は続いているのに合成できない: どれかの搬送波が来ていないか、
-            // 位相が取れない。黙って空を返し続けず、リーダーを止める。
+            // 出力が止まった: 搬送波が来ていないか、位相が取れない。
+            // まず位相を取り直し、それでも戻らなければ終了する。
             // 最後に出してからの入力が、一番多い搬送波の 4 分の 1 に満たない搬送波を
             // 「来ていない」とみなす (止まる直前に少し届いた分があるので 0 とは限らない)。
             let most = st.input_since_output.iter().copied().max().unwrap_or(0);
@@ -330,20 +365,26 @@ impl<T: TsSource> TsSource for BondedSource<T> {
                 .input_since_output
                 .iter()
                 .enumerate()
-                .filter(|(_, &b)| b < most / 4)
+                .filter(|(_, &b)| most == 0 || b < most / 4)
                 .map(|(k, _)| k + 1)
                 .collect();
             let stats = st.combiner.stats();
-            warn!(
-                "[tsmfbond] no TLV for {:?}; silent carriers {:?}, input {:?}, stats {:?}",
-                STALL_LIMIT, silent, st.input_since_output, stats
-            );
+            if !st.resync_attempted {
+                warn!(
+                    "[tsmfbond] no TLV for {:?}; retrying phase alignment; silent carriers {:?}, input {:?}, stats {:?}",
+                    now.duration_since(st.last_output), silent, st.input_since_output, stats
+                );
+                st.combiner.clear();
+                st.resync_attempted = true;
+                st.last_output = now;
+                return Ok((0, 0));
+            }
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                format!(
+                BondStalled(format!(
                     "tsmfbond: carriers stopped combining (carriers without data: {silent:?}, resyncs {})",
                     stats.resyncs
-                ),
+                )),
             ));
         }
         Ok((n, st.combiner.pending()))
@@ -827,11 +868,153 @@ mod tests {
             assert!(tries < 1000, "never reported the dead carrier");
             match src.get_ts_stream(&mut buf) {
                 Ok((n, _)) if n > 0 => src.state.borrow_mut().last_output -= STALL_LIMIT,
+                Ok(_) if src.state.borrow().resync_attempted => {
+                    src.state.borrow_mut().last_output -= STALL_LIMIT;
+                }
                 Ok(_) => {}
                 Err(e) => break e,
             }
         };
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         assert!(err.to_string().contains("[2]"), "{err}");
+        assert!(is_bond_stalled(&err));
+        assert!(!is_bond_stalled(&io::Error::new(
+            io::ErrorKind::TimedOut,
+            "通常の読み出しタイムアウト"
+        )));
+    }
+
+    #[test]
+    fn 初回出力前は三十秒待ち位相を取り直してから停止する() {
+        let t0 = Instant::now();
+        let now = std::rc::Rc::new(Cell::new(t0));
+        let clock = now.clone();
+        let fakes = [
+            FakeCarrier::new(vec![0; 188 * 8], 188),
+            FakeCarrier::new(Vec::new(), 188),
+        ];
+        let spec = parse_path("tsmfbond:0/1,2|a|b").unwrap();
+        let src = BondedSource::new(spec, fakes.iter().collect()).with_clock(move || clock.get());
+        {
+            let mut st = src.state.borrow_mut();
+            st.order = Some(vec![0, 1]);
+            st.last_output = t0;
+        }
+        let mut buf = [0; 188];
+        now.set(t0 + Duration::from_secs(19));
+        assert_eq!(src.get_ts_stream(&mut buf).unwrap().0, 0);
+        assert!(!src.state.borrow().resync_attempted);
+        now.set(t0 + Duration::from_secs(20));
+        assert_eq!(src.get_ts_stream(&mut buf).unwrap().0, 0);
+        assert!(src.state.borrow().resync_attempted);
+        now.set(t0 + Duration::from_secs(29));
+        assert_eq!(src.get_ts_stream(&mut buf).unwrap().0, 0);
+        now.set(t0 + Duration::from_secs(30));
+        assert!(is_bond_stalled(&src.get_ts_stream(&mut buf).unwrap_err()));
+    }
+
+    #[test]
+    fn 全搬送波が無入力でも位相を取り直してから停止する() {
+        for (出力済み, 取り直し秒, 終了秒) in [(false, 20, 30), (true, 10, 20)] {
+            let t0 = Instant::now();
+            let now = std::rc::Rc::new(Cell::new(t0));
+            let clock = now.clone();
+            let fakes = [
+                FakeCarrier::new(Vec::new(), 188),
+                FakeCarrier::new(Vec::new(), 188),
+            ];
+            let spec = parse_path("tsmfbond:0/1,2|a|b").unwrap();
+            let src =
+                BondedSource::new(spec, fakes.iter().collect()).with_clock(move || clock.get());
+            {
+                let mut st = src.state.borrow_mut();
+                st.order = Some(vec![0, 1]);
+                st.last_output = t0;
+                st.has_output = 出力済み;
+            }
+            let mut buf = [0; 188];
+            now.set(t0 + Duration::from_secs(取り直し秒 - 1));
+            assert_eq!(src.get_ts_stream(&mut buf).unwrap().0, 0);
+            assert!(!src.state.borrow().resync_attempted);
+            now.set(t0 + Duration::from_secs(取り直し秒));
+            assert_eq!(src.get_ts_stream(&mut buf).unwrap().0, 0);
+            assert!(src.state.borrow().resync_attempted);
+            now.set(t0 + Duration::from_secs(終了秒 - 1));
+            assert_eq!(src.get_ts_stream(&mut buf).unwrap().0, 0);
+            now.set(t0 + Duration::from_secs(終了秒));
+            let err = src.get_ts_stream(&mut buf).unwrap_err();
+            assert!(is_bond_stalled(&err));
+            assert!(err.to_string().contains("[1, 2]"), "{err}");
+        }
+    }
+
+    #[test]
+    fn 出力後の停止は二十秒待ってから終了する() {
+        let t0 = Instant::now();
+        let now = std::rc::Rc::new(Cell::new(t0));
+        let clock = now.clone();
+        let fakes = [
+            FakeCarrier::new(vec![0; 188 * 8], 188),
+            FakeCarrier::new(Vec::new(), 188),
+        ];
+        let spec = parse_path("tsmfbond:0/1,2|a|b").unwrap();
+        let src = BondedSource::new(spec, fakes.iter().collect()).with_clock(move || clock.get());
+        {
+            let mut st = src.state.borrow_mut();
+            st.order = Some(vec![0, 1]);
+            st.last_output = t0;
+            st.has_output = true;
+        }
+        let mut buf = [0; 188];
+        now.set(t0 + Duration::from_secs(9));
+        assert_eq!(src.get_ts_stream(&mut buf).unwrap().0, 0);
+        assert!(!src.state.borrow().resync_attempted);
+        now.set(t0 + Duration::from_secs(10));
+        assert_eq!(src.get_ts_stream(&mut buf).unwrap().0, 0);
+        assert!(src.state.borrow().resync_attempted);
+        now.set(t0 + Duration::from_secs(19));
+        assert_eq!(src.get_ts_stream(&mut buf).unwrap().0, 0);
+        now.set(t0 + Duration::from_secs(20));
+        assert!(is_bond_stalled(&src.get_ts_stream(&mut buf).unwrap_err()));
+    }
+
+    #[test]
+    fn 出力が戻れば次の停止でも位相を取り直す() {
+        let mut rng = Rng(23);
+        let raw = carriers(&tlv_stream(&mut rng, 3_000_000), 3);
+        let fakes: Vec<FakeCarrier> = raw
+            .into_iter()
+            .map(|d| FakeCarrier::new(d, 188 * 16))
+            .collect();
+        let spec = parse_path("tsmfbond:0/1,2,3|a|b|c").unwrap();
+        let src = BondedSource::new(spec, fakes.iter().collect()).with_clock(stepping_clock());
+        src.set_channel(0, 0).unwrap();
+        assert!(!drain_all(&src, 100).unwrap().is_empty());
+        fakes[1].dead.set(true);
+        let mut buf = vec![0; 1 << 20];
+        for _ in 0..1000 {
+            src.state.borrow_mut().last_output -= STALL_LIMIT;
+            src.get_ts_stream(&mut buf).unwrap();
+            if src.state.borrow().resync_attempted {
+                break;
+            }
+        }
+        assert!(src.state.borrow().resync_attempted);
+        fakes[1].dead.set(false);
+        for _ in 0..1000 {
+            if src.get_ts_stream(&mut buf).unwrap().0 > 0 {
+                break;
+            }
+        }
+        assert!(!src.state.borrow().resync_attempted);
+        fakes[1].dead.set(true);
+        for _ in 0..1000 {
+            src.state.borrow_mut().last_output -= STALL_LIMIT;
+            src.get_ts_stream(&mut buf).unwrap();
+            if src.state.borrow().resync_attempted {
+                break;
+            }
+        }
+        assert!(src.state.borrow().resync_attempted);
     }
 }

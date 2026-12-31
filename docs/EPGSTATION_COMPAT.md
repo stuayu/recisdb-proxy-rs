@@ -304,6 +304,14 @@ TS への写像は `docs/FOURK_SETUP.md` の根拠を参照。
 `event_id` で行う。MH-EIT 自体は API へ直接出さず、`mmt_si` が TS EIT へ
 組み直した後に通常の EPG 収集・programs UPSERT を通る。
 
+`/services` では高度 BS/CS の `service_type` が DB 上で未取得の場合に限り、
+テレビを表す `type: 1` を返す。既知の種別はそのまま返す。EPGStation は
+取得したサービスの `type: 0` と SID 0 を除外し、過去に登録済みの同じ条件の
+局も削除するため、未取得を 0 として返すと局一覧から欠ける
+(`src/model/epgUpdater/EPGUpdateManageModel.ts:365-377`,
+`src/model/db/ChannelDB.ts:307-317`)。この確認はコードの静的解析であり、
+実機での一覧・番組表の受信確認は含まない。
+
 **入力としては `BS` も `BS4K` / `CS4K` も受け付ける。**
 `type=BS` の候補バンドに `FourK` を残してあるので、この変更より前に発行された
 `.ch2` エクスポート・EPGStation の行・ブックマークが持つ `type=BS` の 4K
