@@ -91,6 +91,8 @@ sevenz-rust2 = { version = "0.23", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 libloading = "0.8.0"
+# GPU 使用率の取得 (DXGI と PDH)。
+windows = { version = "0.62", features = ["Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_System_Performance"] }
 # OSサービス登録 (recisdb-proxy service install/...): Windows SCM 連携。
 windows-service = "0.7"
 # インストール先フォルダ選択の「参照…」ボタン用のネイティブフォルダ選択
