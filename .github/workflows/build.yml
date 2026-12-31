@@ -84,6 +84,12 @@ jobs:
           $env:RUSTFLAGS="-C target-feature=+crt-static -C link-arg=-fuse-ld=lld"
           cargo build --workspace --release --target ${{ matrix.arch }}
 
+      # SIMD MULTI2 must decrypt exactly like the scalar path (AVX2 is only
+      # reachable with MSVC, so it can only be checked here).
+      - name: Verify MULTI2 SIMD
+        if: matrix.label != 'win-arm64'
+        run: cargo test -p b25-sys --release --target ${{ matrix.arch }} multi2_simd -- --nocapture
+
       - name: Prepare artifacts
         shell: pwsh
         run: |
@@ -181,6 +187,10 @@ jobs:
           npm run build
       - name: Build (Release)
         run: cargo build --workspace --release -F dvb
+
+      - name: Verify MULTI2 SIMD
+        if: matrix.label == 'linux-amd64'
+        run: cargo test -p b25-sys --release multi2_simd -- --nocapture
 
       - name: Prepare artifacts
         run: |
