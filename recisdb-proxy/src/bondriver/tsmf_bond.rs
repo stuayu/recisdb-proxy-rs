@@ -151,6 +151,11 @@ struct CarrierInput {
     building: Option<Frame>,
     frames: VecDeque<Frame>,
     gap: bool,
+    headers: u64,
+    complete_frames: u64,
+    incomplete_frames: u64,
+    discarded_frames: u64,
+    sync_losses: u64,
 }
 
 impl CarrierInput {
@@ -166,6 +171,7 @@ impl CarrierInput {
                         && (i + PACKET >= len || self.partial[i + PACKET] == 0x47)
                 });
                 self.gap = true;
+                self.sync_losses += 1;
                 self.building = None;
                 match next {
                     Some(i) => {
@@ -188,15 +194,19 @@ impl CarrierInput {
 
     fn packet(&mut self, p: &[u8; PACKET], now: Instant) {
         if let Some(header) = parse_header(p) {
+            self.headers += 1;
             if let Some(frame) = self.building.take() {
                 if frame.slots.len() == FRAME_BYTES {
                     self.frames.push_back(frame);
+                    self.complete_frames += 1;
                 } else {
                     self.gap = true;
+                    self.incomplete_frames += 1;
                 }
             }
             if self.frames.len() > MAX_BUFFERED_FRAMES {
                 self.frames.pop_front();
+                self.discarded_frames += 1;
                 if let Some(front) = self.frames.front_mut() {
                     front.gap_before = true;
                 }
@@ -215,6 +225,7 @@ impl CarrierInput {
                 // ヘッダーが欠けて 52 スロットを超えた。
                 self.building = None;
                 self.gap = true;
+                self.incomplete_frames += 1;
             }
             None => {}
         }
@@ -350,11 +361,23 @@ fn score_links(packets: &[&[u8]]) -> (usize, usize) {
 
 /// 合成の状況 (ログ用)。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CarrierStats {
+    pub headers: u64,
+    pub complete_frames: u64,
+    pub incomplete_frames: u64,
+    pub discarded_frames: u64,
+    pub sync_losses: u64,
+    pub queued_frames: usize,
+}
+
+/// 合成の状況 (ログ用)。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BondStats {
     pub synced: bool,
     pub resyncs: u64,
     pub tlv_good: u64,
     pub tlv_bad: u64,
+    pub carriers: Vec<CarrierStats>,
 }
 
 /// 複数搬送波の生 TS (TSMF ヘッダーを含む全スロット) を受け取り、TLV を出力する。
@@ -463,6 +486,18 @@ impl BondCombiner {
             resyncs: self.resyncs,
             tlv_good: self.tlv.good,
             tlv_bad: self.tlv.bad,
+            carriers: self
+                .carriers
+                .iter()
+                .map(|c| CarrierStats {
+                    headers: c.headers,
+                    complete_frames: c.complete_frames,
+                    incomplete_frames: c.incomplete_frames,
+                    discarded_frames: c.discarded_frames,
+                    sync_losses: c.sync_losses,
+                    queued_frames: c.frames.len(),
+                })
+                .collect(),
         }
     }
 
@@ -705,6 +740,31 @@ mod tests {
         let crc = crc32_mpeg2(&p[4..184]);
         p[184..].copy_from_slice(&crc.to_be_bytes());
         p
+    }
+
+    #[test]
+    fn 搬送波ごとの正常フレームと不完全フレームを診断できる() {
+        let mut combiner = BondCombiner::new(2);
+        let now = Instant::now();
+        let mut input = Vec::new();
+        input.extend_from_slice(&header(8, 2, 1, 0));
+        let mut slot = [0u8; PACKET];
+        slot[0] = 0x47;
+        for _ in 0..SLOTS {
+            input.extend_from_slice(&slot);
+        }
+        input.extend_from_slice(&header(8, 2, 1, 1));
+        input.extend_from_slice(&slot);
+        input.extend_from_slice(&header(8, 2, 1, 2));
+        combiner.push(0, &input, now);
+        let stats = combiner.stats();
+        assert_eq!(stats.carriers[0].headers, 3);
+        assert_eq!(stats.carriers[0].complete_frames, 1);
+        assert_eq!(stats.carriers[0].incomplete_frames, 1);
+        assert_eq!(stats.carriers[0].queued_frames, 1);
+        assert_eq!(stats.carriers[1], CarrierStats::default());
+        combiner.clear();
+        assert_eq!(combiner.stats().carriers[0], CarrierStats::default());
     }
 
     /// 合成済みの分割 TLV パケット列を `carriers` 波へ配り、各搬送波の生 TS を作る。

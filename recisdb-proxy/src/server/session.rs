@@ -949,6 +949,8 @@ impl Session {
         self.session_registry.unbind_tuner_claim(self.id).await;
         self.ts_receiver = None;
         self.stream_source = None;
+        self.tlv_packetizer.reset();
+        self.tlv_packetizer_claim = None;
 
         if let Some(tuner) = self.current_tuner.take() {
             self.reader_state_rx = None;
@@ -1019,27 +1021,32 @@ impl Session {
         if !crate::server::channel_resolve::should_try_remote_fallback(error) {
             return None;
         }
-        crate::server::channel_resolve::open_remote_source_for_mux(
-            &self.database,
-            nid,
-            tsid,
-            sid,
-            self.stream_class,
-            crate::tuner::EffectiveClaim::new(
-                self.tuner_claim_priority,
-                self.tuner_claim_exclusive,
-            ),
-        )
-        .await
-        .map_err(|e| {
-            // Without this the caller only reports the local AtCapacity, so a
-            // fallback that never reaches the peer is invisible.
-            warn!(
-                "[Session {}] remote fallback for NID 0x{:04X} TSID 0x{:04X} failed: {}",
-                self.id, nid, tsid, e
-            );
+        let claim = crate::tuner::EffectiveClaim::new(
+            self.tuner_claim_priority,
+            self.tuner_claim_exclusive,
+        );
+        let result = open_preferred_remote(nid, self.wants_raw_tlv(), |payload| {
+            crate::server::channel_resolve::open_remote_source_for_mux_with_payload(
+                &self.database,
+                nid,
+                tsid,
+                sid,
+                self.stream_class,
+                claim,
+                payload,
+            )
         })
-        .ok()
+        .await;
+        result
+            .map_err(|e| {
+                // Without this the caller only reports the local AtCapacity, so a
+                // fallback that never reaches the peer is invisible.
+                warn!(
+                    "[Session {}] remote fallback for NID 0x{:04X} TSID 0x{:04X} failed: {}",
+                    self.id, nid, tsid, e
+                );
+            })
+            .ok()
     }
 
     /// チューナに紐づく「実スペース一覧」を DB から構築してキャッシュする
@@ -3236,12 +3243,15 @@ impl Session {
         self.client_capabilities & CAP_RAW_TLV != 0
     }
 
-    /// The local subscription delivers raw MMT/TLV (decided per tune by
-    /// [`SharedTuner::subscribe_for_client`]).
+    /// ローカル購読または遠隔リースが raw MMT/TLV を配信している。
     fn receiving_tlv(&self) -> bool {
         self.ts_receiver
             .as_ref()
             .is_some_and(|subscription| subscription.is_tlv())
+            || remote_payload_is_tlv(self.stream_source.as_ref().and_then(|source| match source {
+                SessionStreamSource::Remote { stream, .. } => Some(stream.payload()),
+                SessionStreamSource::Local => None,
+            }))
     }
 
     /// Send a raw MMT/TLV chunk as whole-packet `TlvData` frames.
@@ -3943,6 +3953,29 @@ fn is_aligned_passthrough(carry_is_empty: bool, data: &[u8]) -> bool {
     carry_is_empty && !data.is_empty() && data.len() % 188 == 0 && data[0] == 0x47
 }
 
+fn remote_payload_is_tlv(payload: Option<crate::node::StreamPayload>) -> bool {
+    payload == Some(crate::node::StreamPayload::Tlv)
+}
+
+async fn open_preferred_remote<T, F, Fut>(
+    nid: u16,
+    want_tlv: bool,
+    mut open: F,
+) -> Result<T, crate::node::ConsumeError>
+where
+    F: FnMut(crate::node::StreamPayload) -> Fut,
+    Fut: std::future::Future<Output = Result<T, crate::node::ConsumeError>>,
+{
+    use crate::node::{ConsumeError, StreamPayload};
+    if want_tlv && classify_nid(nid).0 == recisdb_protocol::types::BroadcastType::FourK {
+        match open(StreamPayload::Tlv).await {
+            Err(ConsumeError::FormatUnavailable(_)) => {}
+            result => return result,
+        }
+    }
+    open(StreamPayload::Ts).await
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         debug!("[Session {}] Session dropped", self.id);
@@ -3953,6 +3986,73 @@ impl Drop for Session {
 mod tests {
     use super::*;
     use crate::server::ts_queue::budget_bytes;
+
+    #[tokio::test]
+    async fn 遠隔選局はtlv優先で形式非対応時のみtsへ戻る() {
+        use crate::node::{ConsumeError, StreamPayload};
+        let calls = std::sync::Mutex::new(Vec::new());
+        let result = open_preferred_remote(0x000B, true, |payload| {
+            calls.lock().unwrap().push(payload);
+            async move {
+                match payload {
+                    StreamPayload::Tlv => Err(ConsumeError::FormatUnavailable("非対応".into())),
+                    StreamPayload::Ts => Ok(payload),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, StreamPayload::Ts);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [StreamPayload::Tlv, StreamPayload::Ts]
+        );
+
+        let calls = std::sync::Mutex::new(Vec::new());
+        let result = open_preferred_remote(0x000C, true, |payload| {
+            calls.lock().unwrap().push(payload);
+            async move { Ok::<_, ConsumeError>(payload) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, StreamPayload::Tlv);
+        assert_eq!(*calls.lock().unwrap(), [StreamPayload::Tlv]);
+        assert!(remote_payload_is_tlv(Some(result)));
+        assert!(!remote_payload_is_tlv(Some(StreamPayload::Ts)));
+        assert!(!remote_payload_is_tlv(None));
+
+        let result = open_preferred_remote(0x000B, false, |payload| async move {
+            Ok::<_, ConsumeError>(payload)
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, StreamPayload::Ts);
+
+        let calls = std::sync::Mutex::new(Vec::new());
+        let result = open_preferred_remote(0x000B, true, |payload| {
+            calls.lock().unwrap().push(payload);
+            async { Err::<(), _>(ConsumeError::Transport("通信失敗".into())) }
+        })
+        .await;
+        assert!(matches!(result, Err(ConsumeError::Transport(_))));
+        assert_eq!(*calls.lock().unwrap(), [StreamPayload::Tlv]);
+    }
+
+    #[tokio::test]
+    async fn 遠隔選局は2k局でtlv対応クライアントにもtsだけを要求する() {
+        use crate::node::{ConsumeError, StreamPayload};
+        for nid in [0x0004, 0x0006, 0x7880] {
+            let calls = std::sync::Mutex::new(Vec::new());
+            let result = open_preferred_remote(nid, true, |payload| {
+                calls.lock().unwrap().push(payload);
+                async move { Ok::<_, ConsumeError>(payload) }
+            })
+            .await
+            .unwrap();
+            assert_eq!(result, StreamPayload::Ts);
+            assert_eq!(*calls.lock().unwrap(), [StreamPayload::Ts]);
+        }
+    }
 
     #[test]
     fn sid_placeholder_session_uses_only_the_current_service() {

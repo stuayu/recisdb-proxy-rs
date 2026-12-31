@@ -615,17 +615,6 @@ fn spawn_pump(
                 // The connection ended cleanly; for a lease that is still
                 // alive this is a transport event, so reconnect and resume.
                 Ok(()) => {}
-                Err(ConsumeError::LeaseGone) if sender_receiver_count(&sender) == 0 => {
-                    // Every local consumer is gone, so this node released the
-                    // lease itself (channel change / close). A normal end,
-                    // not a failure worth an ERROR line.
-                    log::info!(
-                        "[node] lease {} on {} ended after local release",
-                        lease.lease_id,
-                        base_url
-                    );
-                    return;
-                }
                 Err(ConsumeError::RecordGap) | Err(ConsumeError::LeaseGone) => {
                     // Terminal. Take the sole sender owner. Dropping only the
                     // pump clone cannot close subscribers while the stream
@@ -666,16 +655,23 @@ fn spawn_pump(
     });
 }
 
-fn sender_receiver_count(sender: &Arc<StdMutex<Option<broadcast::Sender<Bytes>>>>) -> usize {
-    sender
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .map_or(0, broadcast::Sender::receiver_count)
-}
-
 fn close_sender(sender: &Arc<StdMutex<Option<broadcast::Sender<Bytes>>>>) {
     sender.lock().unwrap_or_else(|e| e.into_inner()).take();
+}
+
+fn publish_frame(
+    sender: &Arc<StdMutex<Option<broadcast::Sender<Bytes>>>>,
+    payload: Bytes,
+) -> Result<(), ConsumeError> {
+    let sender = sender.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(sender) = sender.as_ref() else {
+        return Err(ConsumeError::LeaseGone);
+    };
+    // SetChannel と StartStream の間、また StopStream 中は購読者がいない。
+    // リースの寿命は RemoteMuxStream の Drop が管理するため、空の間は
+    // データを捨てて受信を続け、次の購読に備える。
+    let _ = sender.send(payload);
+    Ok(())
 }
 
 /// One connection's worth of streaming. Returns `Ok(())` when the connection
@@ -783,18 +779,7 @@ async fn pump_once(
             }
             first_data_received = true;
             last_data_at_ms.store(unix_now_ms(), Ordering::Release);
-            // A closed channel means every local consumer went away; there is
-            // nothing left to feed, so stop rather than keep the peer's tuner.
-            let (sent, receivers) = {
-                let sender = sender.lock().unwrap_or_else(|e| e.into_inner());
-                let Some(sender) = sender.as_ref() else {
-                    return Err(ConsumeError::LeaseGone);
-                };
-                (sender.send(frame.payload).is_ok(), sender.receiver_count())
-            };
-            if !sent && receivers == 0 {
-                return Err(ConsumeError::LeaseGone);
-            }
+            publish_frame(sender, frame.payload)?;
         }
     }
 }
@@ -962,6 +947,36 @@ mod tests {
         assert!(matches!(
             receiver.recv().await,
             Err(broadcast::error::RecvError::Closed)
+        ));
+    }
+
+    #[tokio::test]
+    async fn 選局直後と停止中の未購読を越えて再購読できる() {
+        let (tx, _) = broadcast::channel(4);
+        let sender = Arc::new(StdMutex::new(Some(tx)));
+
+        // SetChannel 後、StartStream より先に到着したフレーム。
+        publish_frame(&sender, Bytes::from_static(b"before start")).unwrap();
+        let mut first = sender.lock().unwrap().as_ref().unwrap().subscribe();
+        publish_frame(&sender, Bytes::from_static(b"first")).unwrap();
+        assert_eq!(first.recv().await.unwrap(), Bytes::from_static(b"first"));
+
+        // StopStream で受信器を破棄しても、StartStream で再購読できる。
+        drop(first);
+        publish_frame(&sender, Bytes::from_static(b"while stopped")).unwrap();
+        let mut second = sender.lock().unwrap().as_ref().unwrap().subscribe();
+        publish_frame(&sender, Bytes::from_static(b"second")).unwrap();
+        assert_eq!(second.recv().await.unwrap(), Bytes::from_static(b"second"));
+
+        // 本当にリースが閉じた場合は次の受信者にも終了を伝える。
+        close_sender(&sender);
+        assert!(matches!(
+            second.recv().await,
+            Err(broadcast::error::RecvError::Closed)
+        ));
+        assert!(matches!(
+            publish_frame(&sender, Bytes::new()),
+            Err(ConsumeError::LeaseGone)
         ));
     }
 

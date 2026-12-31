@@ -458,7 +458,10 @@ preserving compatibility while retaining the cached-route caveat.
 The three BNDP selection paths (`SetChannelSpace`, v1 `SetChannel`, and
 `SelectLogicalChannel`) use the same `tuner::acquire::AcquireError` admission
 predicate (`channel_resolve::should_try_remote_fallback`) and the same
-`open_remote_source_for_mux` helper. The mux identity comes from the resolved
+remote lease helper. For a mux classified as FourK by its NID, a BNDP client
+advertising raw TLV tries a TLV lease first and falls back to TS when the
+format is unavailable. Other muxes request TS directly; the actual lease
+payload determines whether BNDP sends `TlvData` or `TsData`. The mux identity comes from the resolved
 channel map entry (`NID`, `TSID`); the session's canonical claim and
 `StreamClass` are passed through unchanged. This permits the operator to keep
 the site-a-side site-b `channels` rows while setting that driver's
@@ -470,7 +473,9 @@ Session delivery is an exclusive `SessionStreamSource`: local mode owns a
 `TunerSubscription`; remote mode owns a `RemoteMuxStream` and its
 `broadcast::Receiver<Bytes>`. Replacing or dropping the remote variant sends
 lease release (with the lease TTL as backstop), including channel switches,
-`StopStream`, `PurgeStream`, `CloseTuner`, and disconnect cleanup. RECORD keeps
+`CloseTuner`, and disconnect cleanup. `StopStream` and `PurgeStream` retain
+the lease; while no receiver is attached, frames are discarded until the next
+`StartStream` or until the handle is dropped. RECORD keeps
 the existing fatal `broadcast::Lagged` behavior. Remote BNDP signal level is
 20 dB while frames arrived within the active window, otherwise 0 dB; this
 avoids scan code treating a live peer as an absent channel.
