@@ -1076,6 +1076,17 @@ pub async fn get_channels(State(web_state): State<Arc<WebState>>) -> Response {
     Json(result).into_response()
 }
 
+/// SDT を解析せずに登録した行は `service_type` が NULL になる。EPGStation は
+/// 種別 0 のサービスを取り込まず局一覧から消えるため、4K/8K (高度 BS / CS) の
+/// 未設定はテレビ (0x01) として返す。他の帯域はプレースホルダ行があるので 0 のまま。
+fn mirakurun_service_type(c: &ChannelRecord) -> i32 {
+    match c.service_type {
+        Some(v) => v as i32,
+        None if BandType::from_nid(c.nid) == BandType::FourK => 0x01,
+        None => 0,
+    }
+}
+
 /// `GET /mirakurun/api/services`. See [`get_channels`] on response shape
 /// (bare array, not this project's usual envelope).
 pub async fn get_services(State(web_state): State<Arc<WebState>>) -> Response {
@@ -1107,7 +1118,7 @@ pub async fn get_services(State(web_state): State<Arc<WebState>>) -> Response {
                 service_id: c.sid,
                 network_id: c.nid,
                 name: c.channel_name.clone().unwrap_or_default(),
-                service_type: c.service_type.map(|v| v as i32).unwrap_or(0),
+                service_type: mirakurun_service_type(c),
                 remote_control_key_id: remote_control_key_id(c),
                 // Single-element array — see `MirakurunService::channel` doc
                 // comment.
@@ -2250,6 +2261,18 @@ mod tests {
             created_at: 0,
             updated_at: 0,
         }
+    }
+
+    #[test]
+    fn four_k_service_without_type_is_listed_as_tv() {
+        let mut record = make_channel_record(Some(3), None, Some(328));
+        record.nid = 0x000B;
+        assert_eq!(mirakurun_service_type(&record), 1);
+        record.service_type = Some(0xC0);
+        assert_eq!(mirakurun_service_type(&record), 0xC0);
+        record.service_type = None;
+        record.nid = 0x0004;
+        assert_eq!(mirakurun_service_type(&record), 0);
     }
 
     #[test]
