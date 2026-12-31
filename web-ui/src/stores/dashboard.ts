@@ -6,6 +6,7 @@ export const useDashboardStore = defineStore('dashboard', {
     stats: {} as JsonRecord,
     clients: [] as JsonRecord[],
     loading: false,
+    refreshQueued: false,
     error: '',
     lastUpdated: 0,
     timer: 0 as number,
@@ -14,7 +15,10 @@ export const useDashboardStore = defineStore('dashboard', {
   }),
   actions: {
     async refresh() {
-      if (this.loading) return
+      if (this.loading) {
+        this.refreshQueued = true
+        return
+      }
       this.loading = true
       try {
         const [stats, clients] = await Promise.all([
@@ -31,6 +35,10 @@ export const useDashboardStore = defineStore('dashboard', {
         this.error = error instanceof Error ? error.message : String(error)
       } finally {
         this.loading = false
+        if (this.refreshQueued) {
+          this.refreshQueued = false
+          queueMicrotask(() => void this.refresh())
+        }
       }
     },
     start() {
@@ -56,19 +64,31 @@ export const useDashboardStore = defineStore('dashboard', {
       const token = localStorage.getItem('recisdbApiToken')
       if (token) headers.set('Authorization', `Bearer ${token}`)
       try {
-        const response = await fetch('/api/events', { headers, signal: controller.signal })
-        if (!response.ok || !response.body) throw new Error(`SSE ${response.status}`)
-        const reader = response.body.getReader()
-        const decoder = new TextDecoder()
-        let buffer = ''
+        let retryMs = 1000
         while (!controller.signal.aborted) {
-          const result = await reader.read()
-          if (result.done) break
-          buffer += decoder.decode(result.value, { stream: true })
-          const events = buffer.split('\n\n')
-          buffer = events.pop() || ''
-          if (!document.hidden && events.some((event) => event.includes('event: refresh')))
-            await this.refresh()
+          try {
+            const response = await fetch('/api/events', { headers, signal: controller.signal })
+            if (!response.ok || !response.body) throw new Error(`SSE ${response.status}`)
+            retryMs = 1000
+            const reader = response.body.getReader()
+            const decoder = new TextDecoder()
+            let buffer = ''
+            while (!controller.signal.aborted) {
+              const result = await reader.read()
+              if (result.done) break
+              buffer += decoder.decode(result.value, { stream: true })
+              const events = buffer.split('\n\n')
+              buffer = events.pop() || ''
+              if (!document.hidden && events.some((event) => event.includes('event: refresh')))
+                await this.refresh()
+            }
+          } catch (error) {
+            if (controller.signal.aborted) break
+            console.warn('dashboard SSE reconnecting', error)
+          }
+          if (controller.signal.aborted) break
+          await new Promise((resolve) => window.setTimeout(resolve, retryMs))
+          retryMs = Math.min(retryMs * 2, 30000)
         }
       } catch (error) {
         if (!controller.signal.aborted)

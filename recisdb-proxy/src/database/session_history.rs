@@ -38,12 +38,8 @@ impl Database {
 
     /// Delete one bounded batch when a retention cutoff is configured. `None`
     /// means retention is disabled and performs no DELETE at all.
-    pub fn prune_session_history_batch(
-        &self,
-        cutoff: Option<i64>,
-        batch_size: u32,
-    ) -> Result<usize> {
-        let Some(cutoff) = cutoff else {
+    pub fn prune_session_history_batch(&self, now: i64, batch_size: u32) -> Result<usize> {
+        let Some(cutoff) = self.session_history_retention_cutoff(now)? else {
             return Ok(0);
         };
         if batch_size == 0 {
@@ -53,8 +49,8 @@ impl Database {
             "DELETE FROM session_history
              WHERE id IN (
                  SELECT id FROM session_history
-                 WHERE ended_at IS NOT NULL AND started_at < ?1
-                 ORDER BY started_at ASC
+                 WHERE ended_at IS NOT NULL AND ended_at < ?1
+                 ORDER BY ended_at ASC
                  LIMIT ?2
              )",
             params![cutoff, i64::from(batch_size)],
@@ -271,14 +267,7 @@ mod tests {
         assert_eq!(db.get_session_history_retention_days().unwrap(), 0);
         // The same batch method used by the scheduler performs no DELETE
         // when the configured policy returns no cutoff.
-        assert_eq!(
-            db.prune_session_history_batch(
-                db.session_history_retention_cutoff(200).unwrap(),
-                2_000
-            )
-            .unwrap(),
-            0
-        );
+        assert_eq!(db.prune_session_history_batch(200, 2_000).unwrap(), 0);
         assert_eq!(db.get_total_session_count().unwrap(), 1);
     }
 
@@ -294,17 +283,41 @@ mod tests {
         let active = db
             .insert_session_start(3, "127.0.0.1", None, None, None, 50)
             .unwrap();
-        for id in [old, recent] {
-            db.update_session_end(
-                id, 200, 0, 0, 0, 0, 0, 0, None, None, None, None, None, None, None, None,
-            )
-            .unwrap();
-        }
-        assert_eq!(db.prune_session_history_batch(Some(150), 1).unwrap(), 1);
-        assert_eq!(db.prune_session_history_batch(Some(150), 1).unwrap(), 0);
+        db.set_session_history_retention_days(1).unwrap();
+        db.update_session_end(
+            old, 100, 0, 0, 0, 0, 0, 0, None, None, None, None, None, None, None, None,
+        )
+        .unwrap();
+        db.update_session_end(
+            recent, 200, 0, 0, 0, 0, 0, 0, None, None, None, None, None, None, None, None,
+        )
+        .unwrap();
+        // Retention is measured from the end time: the long-running session
+        // started before the cutoff but ended recently, so it must survive.
+        assert_eq!(db.prune_session_history_batch(86_550, 1).unwrap(), 1);
+        assert_eq!(db.prune_session_history_batch(86_550, 1).unwrap(), 0);
         let (rows, total) = db.get_session_history(1, 10, None).unwrap();
         assert_eq!(total, 2);
         assert!(rows.iter().any(|row| row.id == recent));
         assert!(rows.iter().any(|row| row.id == active));
+    }
+
+    #[test]
+    fn retention_setting_is_reloaded_for_each_delete_batch() {
+        let db = Database::open_in_memory().unwrap();
+        db.set_session_history_retention_days(1).unwrap();
+        for session_id in [11, 12] {
+            let id = db
+                .insert_session_start(session_id, "127.0.0.1", None, None, None, 1)
+                .unwrap();
+            db.update_session_end(
+                id, 9, 8, 0, 0, 0, 0, 0, None, None, None, None, None, None, None, None,
+            )
+            .unwrap();
+        }
+        assert_eq!(db.prune_session_history_batch(86_410, 1).unwrap(), 1);
+        db.set_session_history_retention_days(0).unwrap();
+        assert_eq!(db.prune_session_history_batch(86_410, 1).unwrap(), 0);
+        assert_eq!(db.get_total_session_count().unwrap(), 1);
     }
 }

@@ -143,42 +143,54 @@ pub async fn get_programs(
     let services = query.services.as_deref().map(parse_services).transpose()?;
     let limit = query.limit.unwrap_or(20_000).min(50_000);
     let offset = query.offset.unwrap_or(0);
-    let db = web_state.database.lock().await;
-    let (records, total) = db.get_programs_page(
-        since,
-        until,
-        query.nid,
-        query.sid,
-        services.as_deref().unwrap_or(&[]),
-        limit,
-        offset,
-    )?;
-    let truncated = offset as u64 + (records.len() as u64) < total;
-    let programs = if query.brief.unwrap_or(false) {
-        serde_json::to_value(
-            records
-                .into_iter()
-                .map(BriefProgramApi::from)
-                .collect::<Vec<_>>(),
-        )
+    let path = {
+        let db = web_state.database.lock().await;
+        db.file_path().map(std::path::Path::to_path_buf)
+    };
+    let brief = query.brief.unwrap_or(false);
+    let (nid, sid) = (query.nid, query.sid);
+    let services = services.unwrap_or_default();
+    let read_page =
+        move |db: &crate::database::Database| -> crate::database::Result<serde_json::Value> {
+            let (records, total) =
+                db.get_programs_page(since, until, nid, sid, &services, limit, offset)?;
+            let truncated = offset as u64 + (records.len() as u64) < total;
+            let programs = if brief {
+                serde_json::to_value(
+                    records
+                        .into_iter()
+                        .map(BriefProgramApi::from)
+                        .collect::<Vec<_>>(),
+                )
+            } else {
+                serde_json::to_value(
+                    records
+                        .into_iter()
+                        .map(ProgramApi::from)
+                        .collect::<Vec<_>>(),
+                )
+            }?;
+            Ok(serde_json::json!({
+                "success": true,
+                "count": programs.as_array().map_or(0, Vec::len),
+                "total": total,
+                "truncated": truncated,
+                "programs": programs,
+            }))
+        };
+    let response = if let Some(path) = path {
+        tokio::task::spawn_blocking(move || {
+            let db = crate::database::Database::open_read_only(path)?;
+            read_page(&db)
+        })
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
         .map_err(|e| ApiError::internal(e.to_string()))?
     } else {
-        serde_json::to_value(
-            records
-                .into_iter()
-                .map(ProgramApi::from)
-                .collect::<Vec<_>>(),
-        )
-        .map_err(|e| ApiError::internal(e.to_string()))?
+        let db = web_state.database.lock().await;
+        read_page(&db).map_err(|e| ApiError::internal(e.to_string()))?
     };
-
-    Ok(Json(serde_json::json!({
-        "success": true,
-        "count": programs.as_array().map_or(0, Vec::len),
-        "total": total,
-        "truncated": truncated,
-        "programs": programs,
-    })))
+    Ok(Json(response))
 }
 
 /// Query parameters for `GET /api/programs/services`.

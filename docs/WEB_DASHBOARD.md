@@ -145,10 +145,10 @@ responsive確認スクリプトはfile URLをPlaywright Chromiumで実測しま�
 | NVIDIA (Linux / Windows) | `nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits` | index、名前、使用率、VRAM使用量・総量 | コマンドがPATH上にあり、終了ステータスが成功する必要がある。全行を対象にし、壊れた行だけ破棄する |
 | AMD (Linux) | 第一候補 `rocm-smi --showuse --showmeminfo vram --json`、フォールバック `/sys/class/drm/card*/device/{vendor,gpu_busy_percent,mem_info_vram_used,mem_info_vram_total}` | 名前 (ROCm未提供時は `AMD GPU N`)、使用率、VRAM使用量・総量 | sysfsのvendorが `0x1002` である必要がある。ファイルが無い項目は未取得。ROCm/sysfsとも無い場合は非表示 |
 | Intel (Linux) | `/sys/class/drm/card*/device/vendor` (`0x8086`)、任意の `gpu_busy_percent` | 存在、名前 ( `Intel GPU N` )、使用率 (ファイルがある場合) | VRAMは未取得。使用率ファイルが無い場合もGPU自体は表示する。`intel_gpu_top` は使用しない |
-| AMD / Intel (Windows) | PowerShell `Get-Counter "\\GPU Engine(*)\\Utilization Percentage"` | アダプタ単位の使用率 | VRAM、名前、ベンダーは未取得。PowerShellが無い・権限不足・タイムアウト時は非表示 |
+| AMD / Intel (Windows) | PDH `GPU Engine` と `GPU Adapter Memory` のカウンタ | アダプタ単位の使用率、専用/共有メモリ | NVIDIAは `nvidia-smi` を優先。PDHの値を取得できない項目は未取得 |
 | Apple (macOS) | 対応なし | なし | 開発機ではGPU情報を表示しない |
 
-外部コマンドは2秒のタイムアウト付き。起動時探索で失敗したプローブは以後呼ばない。Windowsの共通カウンタはサンプリング間隔内で実行し、失敗しても他のメトリクス収集を止めない。
+外部コマンドは2秒のタイムアウト付き。起動時探索で失敗したプローブは以後呼ばない。Windows GPUはPDHをblocking workerで取得し、閲覧要求がある間だけ5秒周期でサンプルする。
 
 **チューナー状況**
 - 登録されたすべてのBonDriverを表示
@@ -533,7 +533,9 @@ created_at は最古、updated_at は最新をマージ)。地上波の広域局
 ### GET /api/session-history-config / POST /api/session-history-config
 
 セッション履歴の保持日数を取得・更新する。JSONの `retention_days` は `0` が既定値で、
-自動削除を無効にする。1以上では保持期限を過ぎた終了済み履歴を定期的に削除する。
+自動削除を無効にする。1以上では終了時刻 (`ended_at`) から設定日数を過ぎた終了済み履歴を
+定期的に削除する。大量削除は小分けに実行し、各バッチで保持日数を読み直すため、削除中に
+保持設定を変更した場合は次のバッチから反映される。
 実行中のセッション行は削除対象にしない。
 
 ### GET /api/client-view?tuner=&lt;名前&gt;

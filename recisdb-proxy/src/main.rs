@@ -862,26 +862,14 @@ async fn run_server(
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60 * 60));
         loop {
             ticker.tick().await;
-            let cutoff = {
-                let db = history_db.lock().await;
-                match db.session_history_retention_cutoff(chrono::Utc::now().timestamp()) {
-                    Ok(cutoff) => cutoff,
-                    Err(error) => {
-                        warn!("Could not read session history retention: {error}");
-                        continue;
-                    }
-                }
-            };
-            if cutoff.is_none() {
-                continue;
-            }
             loop {
                 let deleted = {
                     let db = history_db.lock().await;
-                    match db.prune_session_history_batch(cutoff, BATCH_SIZE) {
+                    match db.prune_session_history_batch(chrono::Utc::now().timestamp(), BATCH_SIZE)
+                    {
                         Ok(deleted) => deleted,
                         Err(error) => {
-                            warn!("Could not prune session history: {error}");
+                            warn!("Could not read retention or prune session history: {error}");
                             break;
                         }
                     }

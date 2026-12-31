@@ -178,7 +178,7 @@ struct Parser {
 		for (const auto& g : x.groups) w.bytes(g.data(), g.size());
 	}
 
-	// 映像と音声を使うときだけ MPT とアクセスユニットを渡す
+	// MPT は媒体停止中も追跡する。再開時の PAT/PMT に最新のトラック構成が必要。
 	bool media = false;
 
 	static int64_t To90k(const Timestamp& t) {
@@ -187,7 +187,7 @@ struct Parser {
 	}
 
 	void OnMpt(const MptSnapshot& s) {
-		if (!media || s.package_id.size() < 2) return;
+		if (s.package_id.size() < 2) return;
 		std::vector<const TrackInfo*> tracks;
 		for (const TrackInfo& t : s.tracks) {
 			if (t.kind == TrackKind::Video || t.kind == TrackKind::Audio) tracks.push_back(&t);
@@ -294,11 +294,15 @@ int mmtsi_push(void* parser, const uint8_t* data, size_t size) {
 	try { static_cast<Parser*>(parser)->tlv.push(data, size); return 0; } catch (...) { return -1; }
 }
 
-void mmtsi_enable_media(void* parser) { static_cast<Parser*>(parser)->media = true; }
+void mmtsi_enable_media(void* parser) {
+	try { static_cast<Parser*>(parser)->media = true; } catch (...) {}
+}
 void mmtsi_set_media_enabled(void* parser, bool enabled) {
 	try { static_cast<Parser*>(parser)->media = enabled; } catch (...) {}
 }
 
-void mmtsi_free(void* parser) { delete static_cast<Parser*>(parser); }
+void mmtsi_free(void* parser) {
+	try { delete static_cast<Parser*>(parser); } catch (...) {}
+}
 
 }

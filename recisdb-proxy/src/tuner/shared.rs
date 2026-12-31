@@ -8,7 +8,7 @@ use std::time::Duration;
 use crate::tuner::b25_pipe::B25Pipe; // 作った場所に合わせて
 use b25_sys::DecoderOptions; // 鍵が必要な場合
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use log::{debug, error, info, warn};
 use tokio::sync::{broadcast, watch};
 
@@ -204,7 +204,7 @@ const TS_BROADCAST_BATCH_DELAY: Duration = Duration::from_millis(20);
 
 #[derive(Default)]
 struct TsBroadcastBatch {
-    bytes: Vec<u8>,
+    bytes: BytesMut,
     started_at: Option<std::time::Instant>,
 }
 
@@ -217,13 +217,15 @@ impl TsBroadcastBatch {
         (remaining.as_millis() as u64).clamp(1, timing::WAIT_TS_STREAM_POLL_MS.min(20))
     }
 
-    fn push(&mut self, data: Bytes, now: std::time::Instant) -> Vec<Bytes> {
-        let mut ready = Vec::with_capacity(2);
+    fn push(&mut self, data: Bytes, now: std::time::Instant) -> [Option<Bytes>; 2] {
+        let mut ready = [None, None];
         if data.len() >= TS_BROADCAST_BATCH_BYTES {
             if let Some(previous) = self.take() {
-                ready.push(previous);
+                ready[0] = Some(previous);
+                ready[1] = Some(data);
+            } else {
+                ready[0] = Some(data);
             }
-            ready.push(data);
             return ready;
         }
 
@@ -233,7 +235,7 @@ impl TsBroadcastBatch {
         self.bytes.extend_from_slice(&data);
         if self.bytes.len() >= TS_BROADCAST_BATCH_BYTES {
             if let Some(batch) = self.take() {
-                ready.push(batch);
+                ready[0] = Some(batch);
             }
         }
         ready
@@ -252,7 +254,8 @@ impl TsBroadcastBatch {
             return None;
         }
         self.started_at = None;
-        Some(Bytes::from(std::mem::take(&mut self.bytes)))
+        let len = self.bytes.len();
+        Some(self.bytes.split_to(len).freeze())
     }
 }
 
@@ -2136,7 +2139,12 @@ impl SharedTuner {
                             debug!("[SharedTuner] Still waiting for TS data after {} empty reads, total_bytes={}, signal={:.1}dB, elapsed={}ms",
                                    consecutive_empty, total_bytes_read, signal, reader_start_time.elapsed().as_millis());
                         }
-                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        if !ts_batch
+                            .started_at
+                            .is_some_and(|started| started.elapsed() >= TS_BROADCAST_BATCH_DELAY)
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
                         continue;
                     }
 
@@ -2316,7 +2324,11 @@ impl SharedTuner {
                                     let data = Bytes::from(decoded);
 
                                     let ready = ts_batch.push(data, std::time::Instant::now());
-                                    publish_ts_batches(&shared, ready, &mut broadcast_send_errors);
+                                    publish_ts_batches(
+                                        &shared,
+                                        ready.into_iter().flatten(),
+                                        &mut broadcast_send_errors,
+                                    );
                                 }
                                 Ok(Err(_)) => {
                                     consecutive_b25_errors += 1;
@@ -2338,7 +2350,11 @@ impl SharedTuner {
                                     }
                                     let data = Bytes::copy_from_slice(raw);
                                     let ready = ts_batch.push(data, std::time::Instant::now());
-                                    publish_ts_batches(&shared, ready, &mut broadcast_send_errors);
+                                    publish_ts_batches(
+                                        &shared,
+                                        ready.into_iter().flatten(),
+                                        &mut broadcast_send_errors,
+                                    );
                                 }
                                 Err(_panic_err) => {
                                     error!("[SharedTuner] PANIC in B25 decoder push - disabling decoder and falling back to raw TS");
@@ -2352,7 +2368,11 @@ impl SharedTuner {
                                     }
                                     let data = Bytes::copy_from_slice(raw);
                                     let ready = ts_batch.push(data, std::time::Instant::now());
-                                    publish_ts_batches(&shared, ready, &mut broadcast_send_errors);
+                                    publish_ts_batches(
+                                        &shared,
+                                        ready.into_iter().flatten(),
+                                        &mut broadcast_send_errors,
+                                    );
                                 }
                             }
                         } else {
@@ -2363,7 +2383,11 @@ impl SharedTuner {
                             }
                             let data = Bytes::copy_from_slice(raw);
                             let ready = ts_batch.push(data, std::time::Instant::now());
-                            publish_ts_batches(&shared, ready, &mut broadcast_send_errors);
+                            publish_ts_batches(
+                                &shared,
+                                ready.into_iter().flatten(),
+                                &mut broadcast_send_errors,
+                            );
                         }
                     } else {
                         // No B25 decoder, use raw TS
@@ -2376,7 +2400,11 @@ impl SharedTuner {
                             None => Bytes::copy_from_slice(tlv),
                         };
                         let ready = ts_batch.push(data, std::time::Instant::now());
-                        publish_ts_batches(&shared, ready, &mut broadcast_send_errors);
+                        publish_ts_batches(
+                            &shared,
+                            ready.into_iter().flatten(),
+                            &mut broadcast_send_errors,
+                        );
                     }
 
                     if b25_needs_reset {
@@ -2466,7 +2494,12 @@ impl SharedTuner {
                         shared.set_stop_reason(StopReason::ReaderFailed);
                         break;
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    if !ts_batch
+                        .started_at
+                        .is_some_and(|started| started.elapsed() >= TS_BROADCAST_BATCH_DELAY)
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
                 }
                 Err(panic_err) => {
                     error!("[SharedTuner] PANIC during get_ts_stream: {:?}", panic_err);
@@ -3279,8 +3312,12 @@ mod tests {
     fn ts_broadcast_batch_flushes_on_size_and_preserves_order() {
         let now = std::time::Instant::now();
         let mut batch = TsBroadcastBatch::default();
-        assert!(batch.push(Bytes::from(vec![1; 40_000]), now).is_empty());
+        assert!(batch
+            .push(Bytes::from(vec![1; 40_000]), now)
+            .iter()
+            .all(Option::is_none));
         let ready = batch.push(Bytes::from(vec![2; 30_000]), now);
+        let ready = ready.into_iter().flatten().collect::<Vec<_>>();
         assert_eq!(ready.len(), 1);
         assert_eq!(ready[0].len(), 70_000);
         assert!(ready[0][..40_000].iter().all(|byte| *byte == 1));
@@ -3291,7 +3328,10 @@ mod tests {
     fn ts_broadcast_batch_flushes_on_deadline_and_before_large_chunk() {
         let now = std::time::Instant::now();
         let mut batch = TsBroadcastBatch::default();
-        assert!(batch.push(Bytes::from_static(b"short"), now).is_empty());
+        assert!(batch
+            .push(Bytes::from_static(b"short"), now)
+            .iter()
+            .all(Option::is_none));
         assert!(batch
             .take_if_due(now + TS_BROADCAST_BATCH_DELAY - Duration::from_millis(1))
             .is_none());
@@ -3300,9 +3340,16 @@ mod tests {
             Some(Bytes::from_static(b"short"))
         );
 
-        assert!(batch.push(Bytes::from_static(b"pending"), now).is_empty());
+        assert!(batch
+            .push(Bytes::from_static(b"pending"), now)
+            .iter()
+            .all(Option::is_none));
         let large = Bytes::from(vec![3; TS_BROADCAST_BATCH_BYTES]);
-        let ready = batch.push(large.clone(), now);
+        let ready = batch
+            .push(large.clone(), now)
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
         assert_eq!(ready, vec![Bytes::from_static(b"pending"), large]);
     }
 

@@ -1173,9 +1173,8 @@ impl Session {
                         break;
                     }
 
-                    // Our tuner's reader changed state. Anything that is not
-                    // `Running` while we are streaming means the stream is
-                    // over — react immediately rather than on a poll tick.
+                    // Stopping is a stop request, not end-of-stream. The reader
+                    // publishes its final TS batch before moving to Stopped.
                     changed = async {
                         match self.reader_state_rx.as_mut() {
                             Some(rx) => rx.changed().await.is_ok(),
@@ -1186,7 +1185,20 @@ impl Session {
                             // Sender dropped: the SharedTuner is gone.
                             self.reader_state_rx = None;
                         } else if let Some(tuner) = self.current_tuner.clone() {
-                            if !tuner.is_running() {
+                            if tuner.state() == crate::tuner::shared::ReaderState::Stopped {
+                                // The last read may have been published just
+                                // before this state notification. Drain it into
+                                // the socket writer before sending shutdown.
+                                loop {
+                                    let received = self.ts_receiver.as_mut().map(|rx| rx.try_recv());
+                                    match received {
+                                        Some(Ok(data)) => {
+                                            if self.send_ts_data(data).await? { break; }
+                                        }
+                                        Some(Err(broadcast::error::TryRecvError::Lagged(_))) => continue,
+                                        _ => break,
+                                    }
+                                }
                                 let reason = tuner.stop_reason();
                                 match reason {
                                     StopReason::Evicted => warn!(
@@ -3795,9 +3807,19 @@ impl Session {
             &mut self.ctrl_write_tx,
             mpsc::channel(1).0,
         ));
-        if let Some(handle) = self.writer_handle.take() {
+        if let Some(mut handle) = self.writer_handle.take() {
             // Give the writer a few seconds to flush remaining data.
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), handle).await;
+            if tokio::time::timeout(std::time::Duration::from_secs(3), &mut handle)
+                .await
+                .is_err()
+            {
+                warn!(
+                    "[Session {}] Writer did not stop within 3s; aborting",
+                    self.id
+                );
+                handle.abort();
+                let _ = handle.await;
+            }
         }
 
         self.stop_warm_tuner().await;

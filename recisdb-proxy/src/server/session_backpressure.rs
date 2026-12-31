@@ -62,21 +62,15 @@ pub(super) async fn send_ts_frame(
         }
         StreamClass::Record => {
             let deadline = Instant::now() + record_overflow_timeout;
-            loop {
-                if queue.try_reserve(len) {
-                    break;
-                }
-                let now = Instant::now();
-                if now >= deadline {
-                    return TsFrameSendOutcome::RecordOverflowTimeout;
-                }
-                // Wake as soon as the writer frees room; the timeout is only a
-                // ceiling, not a poll interval.
-                queue.shared().wait_drained(deadline - now).await;
+            if !queue.reserve_until(len, deadline).await {
+                return TsFrameSendOutcome::RecordOverflowTimeout;
             }
 
-            match tokio::time::timeout(record_overflow_timeout, queue.send_reserved_blocking(frame))
-                .await
+            match tokio::time::timeout_at(
+                tokio::time::Instant::from_std(deadline),
+                queue.send_reserved_blocking(frame),
+            )
+            .await
             {
                 Ok(Ok(())) => TsFrameSendOutcome::Sent,
                 Ok(Err(_)) => TsFrameSendOutcome::WriterClosed,

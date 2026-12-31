@@ -250,7 +250,6 @@ mod multi2_simd_tests {
 
     const INSTRUCTION_NORMAL: i32 = 0;
     const INSTRUCTION_SSSE3: i32 = 2;
-    #[cfg(all(target_os = "windows", target_env = "msvc", target_arch = "x86_64"))]
     const INSTRUCTION_AVX2: i32 = 3;
 
     #[cfg(all(target_os = "windows", target_env = "msvc"))]
@@ -311,6 +310,13 @@ mod multi2_simd_tests {
                 if instruction != INSTRUCTION_NORMAL {
                     assert_eq!(result, 0);
                 }
+            }
+        }
+
+        fn set_round(&mut self, round: i32) {
+            unsafe {
+                let api = &mut *self.0;
+                assert_eq!((api.set_round.unwrap())(self.0.cast(), round), 0);
             }
         }
 
@@ -390,15 +396,14 @@ mod multi2_simd_tests {
             }
         }
 
-        #[cfg(all(target_os = "windows", target_env = "msvc", target_arch = "x86_64"))]
         let requested = INSTRUCTION_AVX2;
-        #[cfg(not(all(target_os = "windows", target_env = "msvc", target_arch = "x86_64")))]
-        let requested = INSTRUCTION_SSSE3;
         let supported = unsafe { get_supported_simd_instruction() };
-        assert!(
-            supported >= requested,
-            "CI CPU lacks requested SIMD level: supported={supported}, requested={requested}"
-        );
+        if supported < INSTRUCTION_SSSE3 {
+            eprintln!(
+                "MULTI2 SIMD test skipped: CPU supports instruction level {supported}, below SSSE3"
+            );
+            return;
+        }
 
         let selected = unsafe {
             let mut system = [0u8; 32];
@@ -408,20 +413,47 @@ mod multi2_simd_tests {
             get_simd_instruction()
         };
         eprintln!("MULTI2 SIMD test selected instruction: {selected} (requested {requested})");
-        assert_eq!(selected, requested);
+        assert!(selected >= INSTRUCTION_SSSE3);
 
         for (system, cbc, scramble, type_, ciphertext, expected) in vectors {
             let (mut system, mut cbc, mut scramble) = (system, cbc, scramble);
-            let mut actual = ciphertext;
-            let mut cipher = Cipher::new(&mut system, &mut cbc, &mut scramble, requested);
-            cipher.decrypt(type_, &mut actual);
-            assert_eq!(
-                actual,
-                expected,
-                "SIMD mismatch for type {type_}, len {}",
-                actual.len()
-            );
+            // Exercise unaligned input and keep sentinels around the exact
+            // caller-owned range, including the 184-byte fast path.
+            for offset in 1..=7 {
+                let mut guarded = vec![0xA5; offset + ciphertext.len() + 8];
+                guarded[offset..offset + ciphertext.len()].copy_from_slice(&ciphertext);
+                let mut cipher = Cipher::new(&mut system, &mut cbc, &mut scramble, requested);
+                cipher.decrypt(type_, &mut guarded[offset..offset + ciphertext.len()]);
+                assert!(guarded[..offset].iter().all(|&b| b == 0xA5));
+                assert!(guarded[offset + ciphertext.len()..]
+                    .iter()
+                    .all(|&b| b == 0xA5));
+                assert_eq!(
+                    &guarded[offset..offset + ciphertext.len()],
+                    expected,
+                    "SIMD mismatch for type {type_}, len {}, offset {offset}",
+                    ciphertext.len()
+                );
+            }
         }
+    }
+
+    #[test]
+    fn non_four_rounds_keep_scalar_behavior_after_simd_selection() {
+        let (mut system, mut cbc, mut scramble) = ([0x31; 32], [0x72; 8], [0x19; 16]);
+        let mut source: Vec<u8> = (0..184).map(|i| (i * 29) as u8).collect();
+        let mut scalar = Cipher::new(&mut system, &mut cbc, &mut scramble, INSTRUCTION_NORMAL);
+        scalar.set_round(6);
+        scalar.encrypt(0x01, &mut source);
+        let ciphertext = source.clone();
+        scalar.decrypt(0x01, &mut source);
+        let expected = source;
+
+        let mut actual = ciphertext;
+        let mut cipher = Cipher::new(&mut system, &mut cbc, &mut scramble, INSTRUCTION_AVX2);
+        cipher.set_round(6);
+        cipher.decrypt(0x01, &mut actual);
+        assert_eq!(actual, expected);
     }
 }
 

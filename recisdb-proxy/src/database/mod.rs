@@ -367,6 +367,10 @@ impl Database {
             "044_session_history_retention",
             Database::migration_044_session_history_retention,
         ),
+        (
+            "045_session_history_retention_index",
+            Database::migration_045_session_history_retention_index,
+        ),
     ];
 
     /// EPG automatic collection is runtime state. Keep it in SQLite so a
@@ -395,6 +399,15 @@ impl Database {
                 retention_days INTEGER NOT NULL DEFAULT 0 CHECK (retention_days >= 0)
             );
             INSERT OR IGNORE INTO session_history_config (id, retention_days) VALUES (1, 0);",
+        )?;
+        Ok(())
+    }
+
+    fn migration_045_session_history_retention_index(&self) -> Result<()> {
+        self.conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_session_history_retention
+             ON session_history(ended_at, id)
+             WHERE ended_at IS NOT NULL;",
         )?;
         Ok(())
     }
@@ -2704,6 +2717,8 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         db.migration_044_session_history_retention().unwrap();
         db.migration_044_session_history_retention().unwrap();
+        db.migration_045_session_history_retention_index().unwrap();
+        db.migration_045_session_history_retention_index().unwrap();
         let (count, days): (i64, i64) = db
             .connection()
             .query_row(
@@ -2713,6 +2728,11 @@ mod tests {
             )
             .unwrap();
         assert_eq!((count, days), (1, 0));
+        let index_exists: i64 = db.connection().query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_session_history_retention'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(index_exists, 1);
     }
 
     #[test]

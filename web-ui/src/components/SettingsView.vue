@@ -1222,7 +1222,7 @@ onMounted(load)
               <span class="set-number"><input type="number" min="0" step="1" :value="numberValue('/session-history-config', field)" @input="setNumber('/session-history-config', field.key, $event, field.scale)" /><small>{{ field.unit }}</small></span>
             </label>
           </template>
-          <p class="muted">0 にすると自動削除しません。期限を過ぎた終了済みの履歴だけが定期的に削除されます。</p>
+          <p class="muted">0 にすると自動削除しません。終了時刻から設定日数を過ぎた履歴を定期削除します。削除中の設定変更は次の削除バッチから反映されます。</p>
         </div>
       </template>
 

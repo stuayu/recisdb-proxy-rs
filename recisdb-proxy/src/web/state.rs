@@ -406,22 +406,27 @@ impl SessionRegistry {
     /// Update session tuner path.
     pub async fn update_tuner(&self, id: u64, tuner_path: Option<String>) {
         if let Some(info) = self.sessions.write().await.get_mut(&id) {
-            info.tuner_path = tuner_path;
-            self.notify_dashboard_changed();
+            if info.tuner_path != tuner_path {
+                info.tuner_path = tuner_path;
+                self.notify_dashboard_changed();
+            }
         }
     }
 
     /// Update session channel info.
     pub async fn update_channel(&self, id: u64, channel_info: Option<String>) {
         if let Some(info) = self.sessions.write().await.get_mut(&id) {
-            info.channel_info = channel_info;
-            self.notify_dashboard_changed();
+            if info.channel_info != channel_info {
+                info.channel_info = channel_info;
+                self.notify_dashboard_changed();
+            }
         }
     }
 
     /// Update session streaming status.
     pub async fn update_streaming(&self, id: u64, is_streaming: bool) {
         if let Some(info) = self.sessions.write().await.get_mut(&id) {
+            let changed = info.is_streaming != is_streaming;
             info.is_streaming = is_streaming;
             if is_streaming && info.startup_state == "idle" {
                 info.startup_state = "starting".to_string();
@@ -429,64 +434,82 @@ impl SessionRegistry {
                 info.startup_state = "idle".to_string();
                 info.startup_elapsed_seconds = 0;
             }
-            self.notify_dashboard_changed();
+            if changed {
+                self.notify_dashboard_changed();
+            }
         }
     }
 
     pub async fn update_startup_policy(&self, id: u64, grace_ms: u64, slow: bool) {
         if let Some(info) = self.sessions.write().await.get_mut(&id) {
-            info.startup_grace_seconds = grace_ms / 1_000;
-            info.startup_slow = slow;
-            self.notify_dashboard_changed();
+            let grace_seconds = grace_ms / 1_000;
+            if info.startup_grace_seconds != grace_seconds || info.startup_slow != slow {
+                info.startup_grace_seconds = grace_seconds;
+                info.startup_slow = slow;
+                self.notify_dashboard_changed();
+            }
         }
     }
 
     pub async fn mark_first_data(&self, id: u64) {
         if let Some(info) = self.sessions.write().await.get_mut(&id) {
-            info.startup_state = "streaming".to_string();
-            info.startup_elapsed_seconds = 0;
-            self.notify_dashboard_changed();
+            if info.startup_state != "streaming" || info.startup_elapsed_seconds != 0 {
+                info.startup_state = "streaming".to_string();
+                info.startup_elapsed_seconds = 0;
+                self.notify_dashboard_changed();
+            }
         }
     }
 
     /// Update session channel name.
     pub async fn update_channel_name(&self, id: u64, channel_name: Option<String>) {
         if let Some(info) = self.sessions.write().await.get_mut(&id) {
-            info.channel_name = channel_name;
-            self.notify_dashboard_changed();
+            if info.channel_name != channel_name {
+                info.channel_name = channel_name;
+                self.notify_dashboard_changed();
+            }
         }
     }
 
     /// Update session stream reliability class (STREAMING_DESIGN.md §2).
     pub async fn update_stream_class(&self, id: u64, stream_class: StreamClass) {
         if let Some(info) = self.sessions.write().await.get_mut(&id) {
-            info.stream_class = stream_class.as_str().to_string();
-            self.notify_dashboard_changed();
+            let value = stream_class.as_str().to_string();
+            if info.stream_class != value {
+                info.stream_class = value;
+                self.notify_dashboard_changed();
+            }
         }
     }
 
     /// Update the body container shown for a session ("ts" / "tlv").
     pub async fn update_stream_format(&self, id: u64, stream_format: &str) {
         if let Some(info) = self.sessions.write().await.get_mut(&id) {
-            info.stream_format = stream_format.to_string();
-            self.notify_dashboard_changed();
+            if info.stream_format != stream_format {
+                info.stream_format = stream_format.to_string();
+                self.notify_dashboard_changed();
+            }
         }
     }
 
     /// Update session prefill/jitter buffer status (STREAMING_DESIGN.md §4 P3).
     pub async fn update_prefilling(&self, id: u64, prefilling: bool) {
         if let Some(info) = self.sessions.write().await.get_mut(&id) {
-            info.prefilling = prefilling;
-            self.notify_dashboard_changed();
+            if info.prefilling != prefilling {
+                info.prefilling = prefilling;
+                self.notify_dashboard_changed();
+            }
         }
     }
 
     /// Update session channel NID/SID (for logo display on dashboard).
     pub async fn update_channel_ids(&self, id: u64, nid: Option<u16>, sid: Option<u16>) {
         if let Some(info) = self.sessions.write().await.get_mut(&id) {
-            info.channel_nid = nid;
-            info.channel_sid = sid;
-            self.notify_dashboard_changed();
+            if info.channel_nid != nid || info.channel_sid != sid {
+                info.channel_nid = nid;
+                info.channel_sid = sid;
+                self.notify_dashboard_changed();
+            }
         }
     }
 
@@ -528,12 +551,17 @@ impl SessionRegistry {
         exclusive: Option<bool>,
     ) {
         if let Some(info) = self.sessions.write().await.get_mut(&id) {
+            let mut changed = false;
             if let Some(p) = priority {
+                changed |= info.client_priority != Some(p);
                 info.client_priority = Some(p);
             }
-            self.notify_dashboard_changed();
             if let Some(e) = exclusive {
+                changed |= info.client_exclusive != e;
                 info.client_exclusive = e;
+            }
+            if changed {
+                self.notify_dashboard_changed();
             }
         }
         let (priority, exclusive) = self
@@ -551,12 +579,17 @@ impl SessionRegistry {
         override_exclusive: Option<Option<bool>>,
     ) {
         if let Some(info) = self.sessions.write().await.get_mut(&id) {
+            let mut changed = false;
             if let Some(p) = override_priority {
+                changed |= info.override_priority != p;
                 info.override_priority = p;
             }
-            self.notify_dashboard_changed();
             if let Some(e) = override_exclusive {
+                changed |= info.override_exclusive != e;
                 info.override_exclusive = e;
+            }
+            if changed {
+                self.notify_dashboard_changed();
             }
         }
         let (priority, exclusive) = self
@@ -819,6 +852,7 @@ impl WebState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[tokio::test]
     async fn update_stats_propagates_loss_breakdown() {
@@ -938,5 +972,30 @@ mod tests {
         registry.unregister(1).await;
         changes.changed().await.unwrap();
         assert!(!registry.has_streaming_sessions().await);
+    }
+
+    #[tokio::test]
+    async fn unchanged_prefill_status_does_not_emit_dashboard_event() {
+        let registry = SessionRegistry::new();
+        let addr: SocketAddr = "127.0.0.1:12347".parse().unwrap();
+        let _shutdown_rx = registry.register(2, addr, SessionProtocol::Bndp).await;
+        let mut changes = registry.subscribe_dashboard_changes();
+        registry.update_prefilling(2, false).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), changes.changed())
+                .await
+                .is_err()
+        );
+        registry.update_prefilling(2, true).await;
+        tokio::time::timeout(Duration::from_secs(1), changes.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        registry.update_prefilling(2, true).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), changes.changed())
+                .await
+                .is_err()
+        );
     }
 }

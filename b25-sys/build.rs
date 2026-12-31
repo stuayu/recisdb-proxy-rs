@@ -87,9 +87,8 @@ fn patched_libaribb25_dir() -> PathBuf {
     //    ARM64 の MSVC には x86 SIMD 型が存在しないためコンパイルが総崩れになる。
     //    幸い、libaribb25 の CMakeLists.txt は MSVC 分岐で `USE_AVX2=ON` の時にしか
     //    `ENABLE_MULTI2_SIMD` を定義せず、b25-sys は x64/ARM64 どちらでもそれを
-    //    有効化していない (x64 は明示的に `USE_AVX2=OFF`)。つまり Windows ビルドでは
-    //    元々 SIMD 実装は使われておらず、ARM64 で無効化しても挙動もパフォーマンスも
-    //    変わらない。
+    //    有効化していない (x64 は明示的に `USE_AVX2=OFF`)。x86 SIMD 実装は
+    //    x86/x86_64 ターゲットだけで有効化し、ARM64 では引き続き除外する。
     if var("CARGO_CFG_TARGET_OS").ok().as_deref() == Some("windows")
         && var("CARGO_CFG_TARGET_ARCH").ok().as_deref() == Some("aarch64")
     {
@@ -152,7 +151,68 @@ fn patch_multi2_simd_for_x86(dst: &Path) {
         supported_pattern,
         "\tenum INSTRUCTION_TYPE supported_instruction = get_supported_simd_instruction();\n#ifndef ENABLE_MULTI2_AVX2\n\tif (supported_instruction == INSTRUCTION_AVX2) supported_instruction = INSTRUCTION_SSSE3;\n#endif",
     );
+    let avx2_check = "\tif (Info[1] & 0x020)\t// bt ebx, 5\n#ifdef _WIN32\n\t\treturn (bool)IsWindows7SP1OrGreater();\n#else\n\t\treturn true;\n#endif";
+    assert!(
+        source_patched.contains(avx2_check),
+        "libaribb25 AVX2 capability check changed; update build.rs patch"
+    );
+    source_patched = source_patched.replace(avx2_check,
+        "\tif ((Info[1] & 0x020) && ((Info[2] & 0x18000000) == 0x18000000)) {\t// AVX2, OSXSAVE, and AVX\n\t\tuint64_t xcr0;\n#ifdef _MSC_VER\n\t\txcr0 = _xgetbv(0);\n#else\n\t\t__asm__ volatile (\"xgetbv\" : \"=a\"(((uint32_t *)&xcr0)[0]), \"=d\"(((uint32_t *)&xcr0)[1]) : \"c\"(0));\n#endif\n\t\tif ((xcr0 & 0x6) == 0x6) {\n#ifdef _WIN32\n\t\t\treturn (bool)IsWindows7SP1OrGreater();\n#else\n\t\t\treturn true;\n#endif\n\t\t}\n\t}");
+    // GCC/Clang compile this translation unit with SSSE3 instructions. Do not
+    // advertise the SSE2 fallback on those builds: it could execute SSSE3 ops.
+    let sse2_fallback = "\t} else if (is_sse2_available()) {\n\t\treturn INSTRUCTION_SSE2;\n\t}\n\treturn INSTRUCTION_NORMAL;";
+    assert!(
+        source_patched.contains(sse2_fallback),
+        "libaribb25 SIMD fallback selection changed; update build.rs patch"
+    );
+    source_patched = source_patched.replace(sse2_fallback,
+        "\t}\n#if defined(_MSC_VER)\n\telse if (is_sse2_available()) { return INSTRUCTION_SSE2; }\n#endif\n\treturn INSTRUCTION_NORMAL;");
+    let unaligned32 = "\tconst uint32_t *p = (const uint32_t *)hex_data;\n\tsys_key->key1 = _byteswap_ulong(p[0]);\n\tsys_key->key2 = _byteswap_ulong(p[1]);\n\tsys_key->key3 = _byteswap_ulong(p[2]);\n\tsys_key->key4 = _byteswap_ulong(p[3]);\n\tsys_key->key5 = _byteswap_ulong(p[4]);\n\tsys_key->key6 = _byteswap_ulong(p[5]);\n\tsys_key->key7 = _byteswap_ulong(p[6]);\n\tsys_key->key8 = _byteswap_ulong(p[7]);";
+    assert!(
+        source_patched.contains(unaligned32),
+        "libaribb25 system-key conversion changed; update build.rs patch"
+    );
+    source_patched = source_patched.replace(unaligned32,
+        "\tuint32_t words[8];\n\tmemcpy(words, hex_data, sizeof(words));\n\tsys_key->key1 = _byteswap_ulong(words[0]);\n\tsys_key->key2 = _byteswap_ulong(words[1]);\n\tsys_key->key3 = _byteswap_ulong(words[2]);\n\tsys_key->key4 = _byteswap_ulong(words[3]);\n\tsys_key->key5 = _byteswap_ulong(words[4]);\n\tsys_key->key6 = _byteswap_ulong(words[5]);\n\tsys_key->key7 = _byteswap_ulong(words[6]);\n\tsys_key->key8 = _byteswap_ulong(words[7]);");
+    let unaligned64 = "#ifndef _M_X64\n\tdata_key->left  = _byteswap_ulong(*(const uint32_t *)(hex_data + 0));\n\tdata_key->right = _byteswap_ulong(*(const uint32_t *)(hex_data + 4));\n#else\n\tdata_key->data64 = _byteswap_uint64(*(const uint64_t *)(hex_data));\n#endif";
+    assert!(
+        source_patched.contains(unaligned64),
+        "libaribb25 data-key conversion changed; update build.rs patch"
+    );
+    source_patched = source_patched.replace(unaligned64,
+        "#ifndef _M_X64\n\tuint32_t left, right;\n\tmemcpy(&left, hex_data, sizeof(left));\n\tmemcpy(&right, hex_data + 4, sizeof(right));\n\tdata_key->left = _byteswap_ulong(left);\n\tdata_key->right = _byteswap_ulong(right);\n#else\n\tuint64_t value;\n\tmemcpy(&value, hex_data, sizeof(value));\n\tdata_key->data64 = _byteswap_uint64(value);\n#endif");
+    let unaligned_store = "#ifndef _M_X64\n\t*(uint32_t *)(hex_data + 0) = _byteswap_ulong(data_key->left);\n\t*(uint32_t *)(hex_data + 4) = _byteswap_ulong(data_key->right);\n#else\n\t*(uint64_t *)(hex_data) = _byteswap_uint64(data_key->data64);\n#endif";
+    assert!(
+        source_patched.contains(unaligned_store),
+        "libaribb25 data-key output changed; update build.rs patch"
+    );
+    source_patched = source_patched.replace(unaligned_store,
+        "#ifndef _M_X64\n\tuint32_t left = _byteswap_ulong(data_key->left), right = _byteswap_ulong(data_key->right);\n\tmemcpy(hex_data, &left, sizeof(left));\n\tmemcpy(hex_data + 4, &right, sizeof(right));\n#else\n\tuint64_t value = _byteswap_uint64(data_key->data64);\n\tmemcpy(hex_data, &value, sizeof(value));\n#endif");
     std::fs::write(&source_path, source_patched).expect("failed to patch multi2_simd.c");
+
+    // The upstream 184-byte fast path touches 192 bytes. Give it a bounded
+    // stack buffer and copy back only the caller-owned 184 bytes.
+    let source =
+        std::fs::read_to_string(&source_path).expect("failed to read patched multi2_simd.c");
+    let mut source = source;
+    for name in ["sse2", "ssse3"] {
+        let start = format!("void decrypt_multi2_with_{name}(");
+        let begin = source.find(&start).expect("SIMD decrypt function missing");
+        let tail = &source[begin..];
+        let old = "\t\t// copy and zero-fill last 8 bytes, because this proccess descrambles 192 bytes\n\t\tALIGNAS(16) uint8_t backup[8];\n\t\tmemcpy(backup, data + 184, 8);\n\t\tmemset(data + 184, 0, 8);";
+        let at = tail.find(old).expect("184-byte SIMD path changed");
+        let abs = begin + at;
+        source.replace_range(abs..abs + old.len(), "\t\t// Process in-bounds scratch storage; callers only provide 184 bytes.\n\t\tALIGNAS(16) uint8_t scratch[192] = {0};\n\t\tmemcpy(scratch, data, 184);\n\t\tp = scratch;");
+        let tail = &source[abs..];
+        let restore = "\t\t// restore last 8 bytes from backup\n\t\tmemcpy(data + 184, backup, 8);";
+        let at = tail.find(restore).expect("184-byte SIMD restore changed");
+        let abs_restore = abs + at;
+        source.replace_range(
+            abs_restore..abs_restore + restore.len(),
+            "\t\tmemcpy(data, scratch, 184);",
+        );
+    }
+    std::fs::write(&source_path, source).expect("failed to patch bounded SIMD fast path");
 
     // AVX2 intrinsics are available to MSVC without /arch:AVX2, and dispatch
     // remains runtime guarded. GCC/Clang compile this translation unit for
@@ -482,7 +542,7 @@ fn prep_cmake(cx: TargetVar) -> cmake::Config {
     cm.very_verbose(true);
     cm.define("CMAKE_POLICY_VERSION_MINIMUM", "3.5");
 
-    // Disble AVX2 for x64
+    // Keep the non-MSVC build on the SSSE3 path; AVX2 dispatch is MSVC-only.
     if matches!(cx.arch, Some(ref arch) if arch == "x86_64") {
         cm.define("USE_AVX2", "OFF");
     }

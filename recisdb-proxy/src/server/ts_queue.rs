@@ -22,6 +22,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use std::time::Instant;
 
 use bytes::{BufMut, Bytes};
 use recisdb_protocol::{MessageType, HEADER_SIZE, MAGIC};
@@ -206,6 +207,29 @@ impl TsWriteQueue {
         &self.shared
     }
 
+    /// Wait for byte budget while registering the wakeup before each check.
+    /// The absolute deadline covers both budget and channel-slot waits.
+    pub async fn reserve_until(&self, len: usize, deadline: Instant) -> bool {
+        loop {
+            let notified = self.shared.drained.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.shared.try_reserve(len) {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            if tokio::time::timeout(deadline - now, notified)
+                .await
+                .is_err()
+            {
+                return false;
+            }
+        }
+    }
+
     pub fn try_reserve(&self, len: usize) -> bool {
         self.shared.try_reserve(len)
     }
@@ -376,6 +400,19 @@ mod tests {
         shared.release(1000);
 
         assert!(task.await.unwrap(), "waiter must resume once room appears");
+    }
+
+    #[tokio::test]
+    async fn reserve_until_registers_before_check_and_observes_immediate_release() {
+        let (queue, _rx) = TsWriteQueue::new(1000);
+        assert!(queue.try_reserve(1000));
+        let waiter = queue.clone();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let task = tokio::spawn(async move { waiter.reserve_until(500, deadline).await });
+        tokio::task::yield_now().await;
+        queue.shared().release(1000);
+        assert!(task.await.unwrap());
+        queue.shared().release(500);
     }
 
     #[tokio::test]
