@@ -219,6 +219,12 @@ impl EpgCollector {
                 continue;
             }
 
+            let packet_pid = ((data[offset + 1] as u16 & 0x1F) << 8) | data[offset + 2] as u16;
+            if !is_eit_pid(packet_pid) {
+                offset += TS_PACKET_SIZE;
+                continue;
+            }
+
             let packet_end = offset + TS_PACKET_SIZE;
             match TsPacket::parse(&data[offset..packet_end]) {
                 Ok(packet) => {

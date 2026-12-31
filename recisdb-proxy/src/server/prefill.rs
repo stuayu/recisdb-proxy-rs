@@ -11,10 +11,11 @@
 
 use std::collections::VecDeque;
 
-use bytes::Bytes;
 use log::warn;
 
 use recisdb_protocol::BandType;
+
+use super::ts_queue::StreamFrame;
 
 /// STREAMING_DESIGN.md §4.2: per-band default bitrate assumption (bits per
 /// second), used to size the prefill buffer when no better estimate is
@@ -57,7 +58,7 @@ pub fn prefill_target_bytes(bitrate_bps: u64, prefill_ms: u64, safety_factor: f6
 enum PrefillState {
     /// Accumulating frames until `queued_bytes` reaches `target_bytes`.
     Filling {
-        queued: VecDeque<Bytes>,
+        queued: VecDeque<StreamFrame>,
         queued_bytes: usize,
         target_bytes: usize,
     },
@@ -102,7 +103,7 @@ impl PrefillBuffer {
     /// prefill setting), not an ongoing leak — the target-reached check
     /// below fires on every push, so queued bytes can never silently grow
     /// past `target_bytes` across multiple pushes.
-    pub fn push(&mut self, frame: Bytes) -> Option<Vec<Bytes>> {
+    pub fn push(&mut self, frame: StreamFrame) -> Option<Vec<StreamFrame>> {
         let PrefillState::Filling {
             queued,
             queued_bytes,
@@ -112,7 +113,7 @@ impl PrefillBuffer {
             return Some(vec![frame]);
         };
 
-        let frame_len = frame.len();
+        let frame_len = frame.wire_len();
         queued.push_back(frame);
         *queued_bytes += frame_len;
 
@@ -128,7 +129,7 @@ impl PrefillBuffer {
             );
         }
 
-        let drained: Vec<Bytes> = queued.drain(..).collect();
+        let drained = queued.drain(..).collect();
         self.state = PrefillState::Passthrough;
         Some(drained)
     }
@@ -172,9 +173,14 @@ impl Default for PrefillBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytes::Bytes;
+    use recisdb_protocol::{MessageType, HEADER_SIZE};
 
-    fn frame(len: usize) -> Bytes {
-        Bytes::from(vec![0u8; len])
+    fn frame(wire_len: usize) -> StreamFrame {
+        StreamFrame::new(
+            MessageType::TsData,
+            Bytes::from(vec![0u8; wire_len - HEADER_SIZE]),
+        )
     }
 
     #[test]
@@ -231,7 +237,7 @@ mod tests {
         assert!(!buf.is_filling());
         buf.clear();
         assert!(!buf.is_filling());
-        assert_eq!(buf.push(frame(10)), Some(vec![frame(10)]));
+        assert_eq!(buf.push(frame(20)), Some(vec![frame(20)]));
     }
 
     #[test]
@@ -250,7 +256,7 @@ mod tests {
         // Single frame far exceeds 2x the target in one push.
         let flushed = buf.push(frame(500)).expect("force-flush");
         assert_eq!(flushed.len(), 1);
-        assert_eq!(flushed[0].len(), 500);
+        assert_eq!(flushed[0].wire_len(), 500);
         assert!(!buf.is_filling());
     }
 

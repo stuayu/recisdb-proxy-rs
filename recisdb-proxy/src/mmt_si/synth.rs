@@ -90,6 +90,10 @@ pub struct SiSynthesizer {
 }
 
 impl SiSynthesizer {
+    pub(super) fn force_psi(&mut self) {
+        self.psi_sent = false;
+    }
+
     pub fn sdr_video(&self) -> Option<bool> {
         self.muxer.sdr_video()
     }

@@ -1,7 +1,5 @@
 //! TS packet quality analyzer.
 
-use std::collections::HashMap;
-
 use crate::tuner::ts_parser::{SYNC_BYTE, TS_PACKET_SIZE};
 
 /// Maximum number of distinct PIDs tracked individually.
@@ -12,6 +10,7 @@ use crate::tuner::ts_parser::{SYNC_BYTE, TS_PACKET_SIZE};
 /// beyond this cap are still counted in the aggregate totals but are not
 /// tracked individually (see [`TsPacketAnalyzer::overflow_packets`]).
 pub const MAX_TRACKED_PIDS: usize = 256;
+const PID_COUNT: usize = 1 << 13;
 
 /// NULL packet PID (padding), excluded from continuity-counter checks.
 const NULL_PID: u16 = 0x1FFF;
@@ -62,14 +61,33 @@ struct PidTrack {
 }
 
 /// TS packet analyzer for continuity and error tracking.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct TsPacketAnalyzer {
-    pid_tracks: HashMap<u16, PidTrack>,
+    /// Direct PID lookup to a dense slot (stored as slot + 1; zero is empty).
+    /// A 16 KiB table avoids hashing every packet while keeping the bounded
+    /// per-PID state compact.
+    pid_slots: [u16; PID_COUNT],
+    tracked_pids: [u16; MAX_TRACKED_PIDS],
+    pid_tracks: [PidTrack; MAX_TRACKED_PIDS],
+    tracked_len: usize,
     quality: TsStreamQuality,
     /// Packets belonging to PIDs seen after the [`MAX_TRACKED_PIDS`] cap was
     /// reached. These are counted in `quality`/delta totals but not tracked
     /// per-PID (continuity is not checked for them).
     overflow_packets: u64,
+}
+
+impl Default for TsPacketAnalyzer {
+    fn default() -> Self {
+        Self {
+            pid_slots: [0; PID_COUNT],
+            tracked_pids: [0; MAX_TRACKED_PIDS],
+            pid_tracks: [PidTrack::default(); MAX_TRACKED_PIDS],
+            tracked_len: 0,
+            quality: TsStreamQuality::default(),
+            overflow_packets: 0,
+        }
+    }
 }
 
 impl TsPacketAnalyzer {
@@ -125,22 +143,25 @@ impl TsPacketAnalyzer {
             let discontinuity =
                 has_adaptation && packet.len() > 5 && packet[4] > 0 && (packet[5] & 0x80) != 0;
 
-            let track = match self.pid_tracks.get_mut(&pid) {
-                Some(t) => Some(t),
-                None => {
-                    if self.pid_tracks.len() < MAX_TRACKED_PIDS {
-                        Some(self.pid_tracks.entry(pid).or_default())
-                    } else {
-                        None
-                    }
-                }
+            let encoded_slot = self.pid_slots[pid as usize];
+            let slot = if encoded_slot != 0 {
+                Some((encoded_slot - 1) as usize)
+            } else if self.tracked_len < MAX_TRACKED_PIDS {
+                let slot = self.tracked_len;
+                self.tracked_len += 1;
+                self.tracked_pids[slot] = pid;
+                self.pid_slots[pid as usize] = (slot + 1) as u16;
+                Some(slot)
+            } else {
+                None
             };
 
-            let Some(track) = track else {
+            let Some(slot) = slot else {
                 // Per-PID tracking capacity exhausted; count in aggregate only.
                 self.overflow_packets += 1;
                 continue;
             };
+            let track = &mut self.pid_tracks[slot];
 
             track.stat.packets += 1;
 
@@ -186,11 +207,14 @@ impl TsPacketAnalyzer {
     /// errors are omitted. Intended for periodic (≈1s) reporting only —
     /// not called from the packet hot path.
     pub fn top_loss_pids(&self, n: usize) -> Vec<(u16, u64)> {
-        let mut pids: Vec<(u16, u64)> = self
-            .pid_tracks
-            .iter()
-            .filter(|(_, t)| t.stat.cc_errors > 0)
-            .map(|(pid, t)| (*pid, t.stat.cc_errors))
+        let mut pids: Vec<(u16, u64)> = (0..self.tracked_len)
+            .filter(|&slot| self.pid_tracks[slot].stat.cc_errors > 0)
+            .map(|slot| {
+                (
+                    self.tracked_pids[slot],
+                    self.pid_tracks[slot].stat.cc_errors,
+                )
+            })
             .collect();
         pids.sort_by(|a, b| b.1.cmp(&a.1));
         pids.truncate(n);
@@ -200,7 +224,8 @@ impl TsPacketAnalyzer {
     /// Get the published stat for a single PID (test/debug use).
     #[cfg(test)]
     fn pid_stat(&self, pid: u16) -> Option<PidStat> {
-        self.pid_tracks.get(&pid).map(|t| t.stat)
+        let encoded_slot = self.pid_slots[pid as usize];
+        (encoded_slot != 0).then(|| self.pid_tracks[(encoded_slot - 1) as usize].stat)
     }
 
     /// Number of packets counted in the PID-tracking overflow bucket.
@@ -219,7 +244,7 @@ impl TsPacketAnalyzer {
     /// left intact — this is not a reset, only a resync barrier so the gap's
     /// unavoidable CC break is not double-counted as `packets_dropped`.
     pub fn mark_discontinuity(&mut self) {
-        for track in self.pid_tracks.values_mut() {
+        for track in &mut self.pid_tracks[..self.tracked_len] {
             track.last_cc = None;
             track.dup_used = false;
         }
@@ -228,7 +253,9 @@ impl TsPacketAnalyzer {
     /// Reset counters.
     pub fn reset(&mut self) {
         self.quality = TsStreamQuality::default();
-        self.pid_tracks.clear();
+        self.pid_slots.fill(0);
+        self.tracked_len = 0;
+        self.pid_tracks.fill(PidTrack::default());
         self.overflow_packets = 0;
     }
 }
@@ -442,7 +469,7 @@ mod tests {
 
         let delta = analyzer.analyze(&concat_packets(&all_packets));
         assert_eq!(delta.packets_total, (MAX_TRACKED_PIDS + 1) as u64);
-        assert_eq!(analyzer.pid_tracks.len(), MAX_TRACKED_PIDS);
+        assert_eq!(analyzer.tracked_len, MAX_TRACKED_PIDS);
         assert_eq!(analyzer.overflow_packets(), 1);
         // The overflowing PID must not have been inserted into the map.
         assert!(analyzer.pid_stat(MAX_TRACKED_PIDS as u16).is_none());

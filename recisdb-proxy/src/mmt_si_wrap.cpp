@@ -295,6 +295,9 @@ int mmtsi_push(void* parser, const uint8_t* data, size_t size) {
 }
 
 void mmtsi_enable_media(void* parser) { static_cast<Parser*>(parser)->media = true; }
+void mmtsi_set_media_enabled(void* parser, bool enabled) {
+	try { static_cast<Parser*>(parser)->media = enabled; } catch (...) {}
+}
 
 void mmtsi_free(void* parser) { delete static_cast<Parser*>(parser); }
 

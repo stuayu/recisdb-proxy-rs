@@ -1,17 +1,19 @@
 //! TCP listener for accepting client connections.
 
+use std::collections::VecDeque;
+use std::io::{self, IoSlice};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
 use bytes::Bytes;
 use log::{error, info, warn};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Semaphore};
 
 use crate::database::Database;
 use crate::server::session::Session;
-use crate::server::ts_queue::{TsQueueShared, TsWriteQueue};
+use crate::server::ts_queue::{QueuedStreamFrame, TsWriteQueue};
 use crate::tuner::{EncoderPool, TunerPool, TunerPoolConfig};
 use crate::web::SessionRegistry;
 
@@ -207,7 +209,7 @@ async fn handle_connection(
     // TS data  :  bounded by a byte budget (see `ts_queue`), sized in seconds
     //             of stream once the session knows its class and bitrate.
     // Control  :  bounded but generous, uses send().await (low volume).
-    let (ts_write_queue, ts_write_rx, ts_queue_shared) =
+    let (ts_write_queue, ts_write_rx) =
         TsWriteQueue::new(crate::server::ts_queue::DEFAULT_BUDGET_BYTES);
     let (ctrl_write_tx, ctrl_write_rx) =
         mpsc::channel::<Bytes>(Session::CTRL_WRITE_BUFFER_CAPACITY);
@@ -218,7 +220,6 @@ async fn handle_connection(
         writer,
         ts_write_rx,
         ctrl_write_rx,
-        ts_queue_shared,
     ));
 
     // Register the session
@@ -287,110 +288,131 @@ fn configure_keepalive(socket: &TcpStream, session_id: u64) {
     }
 }
 
-/// Dedicated per-session writer task.
+/// Limit each write to sixteen slices so control can run between batches.
+const STREAM_BATCH_FRAMES: usize = 8;
+
+/// Write ready stream frames (header and payload slices) in one syscall.
 ///
-/// Drains two channels (control messages with priority, TS data) and writes
-/// the pre-encoded frames to the socket.  By running in its own task the
-/// socket write calls — which may block for an extended period during
-/// network congestion — never stall the session's broadcast receiver or
-/// command handler.
-///
-/// The function exits when both channels are closed (session drop) or when a
-/// socket write error occurs.
-async fn session_writer(
-    session_id: u64,
-    mut writer: tokio::net::tcp::OwnedWriteHalf,
-    mut ts_rx: mpsc::Receiver<Bytes>,
-    mut ctrl_rx: mpsc::Receiver<Bytes>,
-    ts_queue: Arc<TsQueueShared>,
-) {
-    // Every TS frame that leaves this task must give its bytes back to the
-    // queue budget, including on the error paths — otherwise the budget leaks
-    // and the session throttles itself to a standstill.
-    macro_rules! write_ts {
-        ($data:expr) => {{
-            let data = $data;
-            let len = data.len();
-            let result = writer.write_all(&data).await;
-            ts_queue.release(len);
-            result
-        }};
+/// If the previous write split a frame, finish only that frame. A control
+/// message can then take priority at the next valid wire boundary.
+async fn write_stream_batch(
+    writer: &mut (impl AsyncWrite + Unpin),
+    frames: &VecDeque<QueuedStreamFrame>,
+    front_offset: usize,
+) -> io::Result<usize> {
+    let mut slices = [IoSlice::new(&[]); STREAM_BATCH_FRAMES * 2];
+    let mut count = 0;
+    let limit = if front_offset == 0 { frames.len() } else { 1 };
+    for entry in frames.iter().take(limit) {
+        let frame = &entry.frame;
+        if front_offset < frame.header.len() {
+            slices[count] = IoSlice::new(&frame.header[front_offset..]);
+            count += 1;
+        }
+        let payload_start = front_offset.saturating_sub(frame.header.len());
+        if payload_start < frame.payload.len() {
+            slices[count] = IoSlice::new(&frame.payload[payload_start..]);
+            count += 1;
+        }
     }
 
-    loop {
-        tokio::select! {
-            biased;
+    match writer.write_vectored(&slices[..count]).await {
+        Ok(0) => Err(io::ErrorKind::WriteZero.into()),
+        result => result,
+    }
+}
 
-            // --- Priority: control messages first ---
-            msg = ctrl_rx.recv() => {
-                match msg {
-                    Some(data) => {
-                        if let Err(e) = writer.write_all(&data).await {
-                            warn!("[Session {} writer] Control write error: {}", session_id, e);
-                            return;
-                        }
-                        if let Err(e) = writer.flush().await {
-                            warn!("[Session {} writer] Flush error after ctrl: {}", session_id, e);
-                            return;
-                        }
+enum WriterEvent {
+    Control(Option<Bytes>),
+    Stream(Option<QueuedStreamFrame>),
+    Written(io::Result<usize>),
+}
+
+/// Drain the priority control channel and the byte-budgeted stream channel.
+/// This separate task owns the socket writes so TCP backpressure does not
+/// stall the session's command handler.
+async fn session_writer(
+    session_id: u64,
+    mut writer: impl AsyncWrite + Unpin,
+    mut ts_rx: mpsc::Receiver<QueuedStreamFrame>,
+    mut ctrl_rx: mpsc::Receiver<Bytes>,
+) {
+    let mut frames = VecDeque::with_capacity(STREAM_BATCH_FRAMES);
+    let mut front_offset = 0;
+    let mut control_open = true;
+
+    loop {
+        let event = if !control_open && frames.is_empty() {
+            // The session is shutting down. Drain only the frames already
+            // queued; do not wait for its producer.
+            WriterEvent::Stream(ts_rx.try_recv().ok())
+        } else {
+            tokio::select! {
+                biased;
+
+                // A partial stream frame must finish before control bytes
+                // can be sent. At a boundary write_vectored is cancel safe.
+                msg = ctrl_rx.recv(), if control_open && front_offset == 0 => WriterEvent::Control(msg),
+                frame = ts_rx.recv(), if frames.is_empty() => WriterEvent::Stream(frame),
+                result = write_stream_batch(&mut writer, &frames, front_offset),
+                    if !frames.is_empty() => WriterEvent::Written(result),
+            }
+        };
+
+        match event {
+            WriterEvent::Control(Some(data)) => {
+                if let Err(e) = writer.write_all(&data).await {
+                    warn!("[Session {} writer] Control write error: {}", session_id, e);
+                    return;
+                }
+                if let Err(e) = writer.flush().await {
+                    warn!(
+                        "[Session {} writer] Flush error after ctrl: {}",
+                        session_id, e
+                    );
+                    return;
+                }
+            }
+            WriterEvent::Control(None) => control_open = false,
+            WriterEvent::Stream(Some(first)) => {
+                frames.push_back(first);
+                while frames.len() < STREAM_BATCH_FRAMES {
+                    match ts_rx.try_recv() {
+                        Ok(frame) => frames.push_back(frame),
+                        Err(_) => break,
                     }
-                    None => {
-                        // ctrl channel closed – session is shutting down.
-                        // Drain remaining TS frames before exiting.
-                        while let Ok(data) = ts_rx.try_recv() {
-                            if write_ts!(data).is_err() { return; }
-                        }
-                        let _ = writer.flush().await;
+                }
+            }
+            WriterEvent::Stream(None) => {
+                let _ = writer.flush().await;
+                return;
+            }
+            WriterEvent::Written(Ok(mut written)) => {
+                while let Some(front) = frames.front() {
+                    let remaining = front.frame.wire_len() - front_offset;
+                    if written < remaining {
+                        front_offset += written;
+                        break;
+                    }
+                    written -= remaining;
+                    front_offset = 0;
+                    // Dropping the completed frame returns its full byte
+                    // reservation. Partially written frames stay charged.
+                    frames.pop_front();
+                }
+                if frames.is_empty() {
+                    if let Err(e) = writer.flush().await {
+                        warn!(
+                            "[Session {} writer] Flush error after TS: {}",
+                            session_id, e
+                        );
                         return;
                     }
                 }
             }
-
-            // --- Bulk: TS data (batch-drain for throughput) ---
-            msg = ts_rx.recv() => {
-                match msg {
-                    Some(data) => {
-                        if let Err(e) = write_ts!(data) {
-                            warn!("[Session {} writer] TS write error: {}", session_id, e);
-                            return;
-                        }
-                        // Drain all immediately-available TS frames in one
-                        // batch before flushing – this reduces the number of
-                        // syscalls under high throughput.
-                        loop {
-                            // Always check ctrl first inside the drain loop
-                            // so that interleaved control messages are not
-                            // delayed until the TS batch ends.
-                            match ctrl_rx.try_recv() {
-                                Ok(ctrl_data) => {
-                                    if let Err(e) = writer.write_all(&ctrl_data).await {
-                                        warn!("[Session {} writer] Control write error: {}", session_id, e);
-                                        return;
-                                    }
-                                }
-                                Err(_) => {}
-                            }
-                            match ts_rx.try_recv() {
-                                Ok(ts_data) => {
-                                    if let Err(e) = write_ts!(ts_data) {
-                                        warn!("[Session {} writer] TS write error: {}", session_id, e);
-                                        return;
-                                    }
-                                }
-                                Err(_) => break,
-                            }
-                        }
-                        if let Err(e) = writer.flush().await {
-                            warn!("[Session {} writer] Flush error after TS: {}", session_id, e);
-                            return;
-                        }
-                    }
-                    None => {
-                        // TS channel closed.
-                        let _ = writer.flush().await;
-                        return;
-                    }
-                }
+            WriterEvent::Written(Err(e)) => {
+                warn!("[Session {} writer] TS write error: {}", session_id, e);
+                return;
             }
         }
     }
@@ -435,8 +457,137 @@ pub async fn bind_with_retry(addr: std::net::SocketAddr) -> std::io::Result<TcpL
 mod tests {
     use super::*;
     use crate::database::Database;
+    use crate::server::ts_queue::{StreamFrame, TsQueueShared};
     use crate::tuner::TunerPoolConfig;
+    use recisdb_protocol::{encode_server_message, MessageType, ServerMessage};
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
     use tokio::io::AsyncReadExt;
+
+    struct ShortWriter {
+        wire: Vec<u8>,
+        limits: VecDeque<usize>,
+        observations: Vec<(usize, usize)>,
+        queue: Arc<TsQueueShared>,
+        enqueue_control: Option<mpsc::Sender<Bytes>>,
+    }
+
+    impl AsyncWrite for ShortWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.wire.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_write_vectored(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bufs: &[IoSlice<'_>],
+        ) -> Poll<io::Result<usize>> {
+            let queued = self.queue.queued();
+            self.observations.push((bufs.len(), queued));
+            let mut remaining = self.limits.pop_front().unwrap_or(usize::MAX);
+            let mut written = 0;
+            for buf in bufs {
+                let len = buf.len().min(remaining);
+                self.wire.extend_from_slice(&buf[..len]);
+                remaining -= len;
+                written += len;
+                if remaining == 0 {
+                    break;
+                }
+            }
+            if let Some(sender) = self.enqueue_control.take() {
+                sender.try_send(Bytes::from_static(b"control")).unwrap();
+            }
+            Poll::Ready(Ok(written))
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            true
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn enqueue_stream_frame(queue: &TsWriteQueue, ty: MessageType, payload: &'static [u8]) {
+        let frame = StreamFrame::new(ty, Bytes::from_static(payload));
+        assert!(queue.try_reserve(frame.wire_len()));
+        queue.send_reserved(frame).unwrap();
+    }
+
+    #[tokio::test]
+    async fn vectored_writer_preserves_partial_frames_and_prioritizes_control() {
+        let (queue, rx) = TsWriteQueue::new(128);
+        let (ctrl_tx, ctrl_rx) = mpsc::channel(2);
+        ctrl_tx.try_send(Bytes::from_static(b"first")).unwrap();
+        enqueue_stream_frame(&queue, MessageType::TsData, b"abc");
+        enqueue_stream_frame(&queue, MessageType::TlvData, b"defghi");
+        enqueue_stream_frame(&queue, MessageType::TsData, b"");
+
+        let mut writer = ShortWriter {
+            wire: Vec::new(),
+            // End the first write inside the TLV header, and the second
+            // inside its payload. Control arrives during the first write.
+            limits: VecDeque::from([17, 8]),
+            observations: Vec::new(),
+            queue: Arc::clone(queue.shared()),
+            enqueue_control: Some(ctrl_tx),
+        };
+        session_writer(1, &mut writer, rx, ctrl_rx).await;
+
+        let mut expected = b"first".to_vec();
+        expected.extend_from_slice(
+            &encode_server_message(&ServerMessage::TsData {
+                data: b"abc".to_vec(),
+            })
+            .unwrap(),
+        );
+        expected.extend_from_slice(
+            &encode_server_message(&ServerMessage::TlvData {
+                data: b"defghi".to_vec(),
+            })
+            .unwrap(),
+        );
+        expected.extend_from_slice(b"control");
+        expected.extend_from_slice(
+            &encode_server_message(&ServerMessage::TsData { data: Vec::new() }).unwrap(),
+        );
+        assert_eq!(writer.wire, expected);
+        // All three frames were offered together. The TLV reservation
+        // stays charged while either its header or payload is incomplete.
+        assert_eq!(writer.observations, [(5, 39), (2, 26), (1, 26), (1, 10)]);
+        assert_eq!(queue.shared().queued(), 0);
+    }
+
+    #[tokio::test]
+    async fn failed_vectored_write_returns_batch_and_channel_reservations() {
+        let (queue, rx) = TsWriteQueue::new(1024);
+        let (ctrl_tx, ctrl_rx) = mpsc::channel(1);
+        drop(ctrl_tx);
+        for _ in 0..=STREAM_BATCH_FRAMES {
+            enqueue_stream_frame(&queue, MessageType::TsData, b"abc");
+        }
+        let mut writer = ShortWriter {
+            wire: Vec::new(),
+            limits: VecDeque::from([0]),
+            observations: Vec::new(),
+            queue: Arc::clone(queue.shared()),
+            enqueue_control: None,
+        };
+        session_writer(1, &mut writer, rx, ctrl_rx).await;
+        assert_eq!(writer.observations, [(STREAM_BATCH_FRAMES * 2, 117)]);
+        assert_eq!(queue.shared().queued(), 0);
+    }
 
     #[tokio::test]
     async fn connection_limit_rejects_excess_and_reopens_slot_after_disconnect() {

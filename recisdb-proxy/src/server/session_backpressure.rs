@@ -10,10 +10,9 @@
 
 use std::time::Instant;
 
-use bytes::Bytes;
 use recisdb_protocol::StreamClass;
 
-use crate::server::ts_queue::{TsSendError, TsWriteQueue};
+use crate::server::ts_queue::{StreamFrame, TsSendError, TsWriteQueue};
 
 /// Effective channel priority at or above this value promotes a session to
 /// the loss-intolerant RECORD class.
@@ -44,11 +43,11 @@ pub(super) enum TsFrameSendOutcome {
 ///   one is not.
 pub(super) async fn send_ts_frame(
     queue: &TsWriteQueue,
-    frame: Bytes,
+    frame: StreamFrame,
     stream_class: StreamClass,
     record_overflow_timeout: std::time::Duration,
 ) -> TsFrameSendOutcome {
-    let len = frame.len();
+    let len = frame.wire_len();
 
     match stream_class {
         StreamClass::View | StreamClass::Preview => {

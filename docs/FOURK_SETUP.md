@@ -12,6 +12,8 @@ BonDriver が MMT/TLV を受けたら、リーダーはまず同梱の `mmt_si`
 
 - **番組情報 (サービス一覧・番組表)** は `mmt_si` が MMT-SI を読み、TS の
   PSI/SI として組み立てて、TS 用の既存の収集・スキャン経路へ渡す。
+- 映像・音声の TS 詰め込みは、SI コレクター以外に TS 購読者がいる間だけ行う。
+  購読者がいない間も MMT-SI の収集は続き、TS 購読が始まると PAT/PMT を出し直す。
 - **TLV クライアントには、復号済みの MMT/TLV をそのまま配る。**
   Mirakurun 互換 API の `?format=tlv` と、BonDriver プロトコルの `RawTlv=1`。
 - **TS クライアントとブラウザプレビューには、サーバーが HEVC と AAC を

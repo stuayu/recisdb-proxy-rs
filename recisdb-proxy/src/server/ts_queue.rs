@@ -23,7 +23,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{BufMut, Bytes};
+use recisdb_protocol::{MessageType, HEADER_SIZE, MAGIC};
 use tokio::sync::{mpsc, Notify};
 
 /// Transport-level slot cap for the TS channel.
@@ -35,6 +36,40 @@ pub const TS_WRITE_SLOTS: usize = 8192;
 
 /// Bytes to fall back on before a bitrate is known (≈18 Mbps × 8 s).
 pub const DEFAULT_BUDGET_BYTES: usize = 18_000_000 / 8 * 8;
+
+/// BNDP stream frame with its wire header inline and broadcast payload shared.
+#[derive(Debug, PartialEq, Eq)]
+pub struct StreamFrame {
+    pub(super) header: [u8; HEADER_SIZE],
+    pub(super) payload: Bytes,
+}
+
+impl StreamFrame {
+    pub(super) fn new(message_type: MessageType, payload: Bytes) -> Self {
+        let mut header = [0; HEADER_SIZE];
+        let mut cursor = header.as_mut_slice();
+        cursor.put_slice(&MAGIC);
+        cursor.put_u32_le(payload.len() as u32);
+        cursor.put_u16_le(message_type.into());
+        Self { header, payload }
+    }
+
+    pub(super) fn wire_len(&self) -> usize {
+        HEADER_SIZE + self.payload.len()
+    }
+}
+
+/// A frame keeps its byte reservation until it is written or discarded.
+pub struct QueuedStreamFrame {
+    pub(super) frame: StreamFrame,
+    shared: Arc<TsQueueShared>,
+}
+
+impl Drop for QueuedStreamFrame {
+    fn drop(&mut self) {
+        self.shared.release(self.frame.wire_len());
+    }
+}
 
 /// Convert a bitrate and a duration into a byte budget.
 ///
@@ -150,24 +185,20 @@ impl TsQueueShared {
 /// Producer handle: an mpsc sender plus the byte accounting.
 #[derive(Clone)]
 pub struct TsWriteQueue {
-    tx: mpsc::Sender<Bytes>,
+    tx: mpsc::Sender<QueuedStreamFrame>,
     shared: Arc<TsQueueShared>,
 }
 
 impl TsWriteQueue {
-    /// Create the queue, returning the producer handle, the receiver for the
-    /// writer task, and the shared accounting the writer needs to release
-    /// bytes as it drains.
-    pub fn new(initial_budget_bytes: usize) -> (Self, mpsc::Receiver<Bytes>, Arc<TsQueueShared>) {
-        let (tx, rx) = mpsc::channel::<Bytes>(TS_WRITE_SLOTS);
-        let shared = Arc::new(TsQueueShared::new(initial_budget_bytes));
+    /// Create the queue and return its producer and writer handles.
+    pub fn new(initial_budget_bytes: usize) -> (Self, mpsc::Receiver<QueuedStreamFrame>) {
+        let (tx, rx) = mpsc::channel(TS_WRITE_SLOTS);
         (
             Self {
                 tx,
-                shared: Arc::clone(&shared),
+                shared: Arc::new(TsQueueShared::new(initial_budget_bytes)),
             },
             rx,
-            shared,
         )
     }
 
@@ -181,32 +212,29 @@ impl TsWriteQueue {
 
     /// Hand a reserved frame to the writer. Releases the reservation if the
     /// hand-off fails.
-    pub fn send_reserved(&self, frame: Bytes) -> Result<(), TsSendError> {
-        let len = frame.len();
-        match self.tx.try_send(frame) {
+    pub fn send_reserved(&self, frame: StreamFrame) -> Result<(), TsSendError> {
+        match self.tx.try_send(self.with_reservation(frame)) {
             Ok(()) => Ok(()),
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                self.shared.release(len);
-                Err(TsSendError::Full)
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                self.shared.release(len);
-                Err(TsSendError::Closed)
-            }
+            Err(mpsc::error::TrySendError::Full(_)) => Err(TsSendError::Full),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(TsSendError::Closed),
         }
     }
 
     /// Same as [`Self::send_reserved`] but waits for a transport slot. Only the
     /// RECORD path uses this; the byte budget has already been satisfied, so
     /// this only ever waits on the slot backstop.
-    pub async fn send_reserved_blocking(&self, frame: Bytes) -> Result<(), TsSendError> {
-        let len = frame.len();
-        match self.tx.send(frame).await {
-            Ok(()) => Ok(()),
-            Err(_) => {
-                self.shared.release(len);
-                Err(TsSendError::Closed)
-            }
+    pub fn send_reserved_blocking(
+        &self,
+        frame: StreamFrame,
+    ) -> impl std::future::Future<Output = Result<(), TsSendError>> + '_ {
+        let frame = self.with_reservation(frame);
+        async move { self.tx.send(frame).await.map_err(|_| TsSendError::Closed) }
+    }
+
+    fn with_reservation(&self, frame: StreamFrame) -> QueuedStreamFrame {
+        QueuedStreamFrame {
+            frame,
+            shared: Arc::clone(&self.shared),
         }
     }
 
@@ -228,6 +256,33 @@ pub enum TsSendError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_header_uses_the_shared_payload_allocation() {
+        let payload = Bytes::from(vec![0x47; 188]);
+        let frame = StreamFrame::new(MessageType::TsData, payload.clone());
+        assert_eq!(frame.payload.as_ptr(), payload.as_ptr());
+        assert_eq!(frame.wire_len(), HEADER_SIZE + 188);
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_blocked_handoff_returns_its_reservation() {
+        let (tx, _rx) = mpsc::channel(1);
+        let queue = TsWriteQueue {
+            tx,
+            shared: Arc::new(TsQueueShared::new(128)),
+        };
+        let frame = || StreamFrame::new(MessageType::TsData, Bytes::from_static(b"abc"));
+        let len = frame().wire_len();
+        assert!(queue.try_reserve(len));
+        queue.send_reserved(frame()).unwrap();
+        assert!(queue.try_reserve(len));
+
+        let timeout =
+            tokio::time::timeout(Duration::ZERO, queue.send_reserved_blocking(frame())).await;
+        assert!(timeout.is_err());
+        assert_eq!(queue.shared().queued(), len);
+    }
 
     #[test]
     fn a_tiny_measurement_cannot_starve_the_queue() {

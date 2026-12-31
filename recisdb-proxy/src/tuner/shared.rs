@@ -188,13 +188,92 @@ impl StopReason {
 }
 
 /// Capacity of the broadcast channel for TS data.
-/// Increased to 4096 (256MB of 64KB chunks) to support multiple simultaneous subscribers
-/// without buffer overflow when subscriber read speeds vary significantly.
-/// Each slot holds a 64KB chunk, so 4096 slots = ~256MB of buffering capacity.
+/// Kept at 4096 so this batching change does not make RECORD subscriptions
+/// hit the existing lag-disconnect condition sooner. Slot payload size varies:
+/// small native reads are batched to about 64 KiB, while larger reads pass through.
 ///
 /// `pub(crate)` so [`crate::tuner::encoder_pool::SharedEncoder`] can size its own
 /// output broadcast channel identically (STREAMING_DESIGN.md §5 P4).
 pub(crate) const BROADCAST_CAPACITY: usize = 4096;
+
+/// Combine small driver reads before they enter the per-subscriber ring. A
+/// 20 ms deadline keeps startup and control latency bounded while reducing
+/// wakeups for drivers that return short TS chunks.
+const TS_BROADCAST_BATCH_BYTES: usize = 64 * 1024;
+const TS_BROADCAST_BATCH_DELAY: Duration = Duration::from_millis(20);
+
+#[derive(Default)]
+struct TsBroadcastBatch {
+    bytes: Vec<u8>,
+    started_at: Option<std::time::Instant>,
+}
+
+impl TsBroadcastBatch {
+    fn wait_ms(&self) -> u64 {
+        let Some(started) = self.started_at else {
+            return timing::WAIT_TS_STREAM_POLL_MS;
+        };
+        let remaining = TS_BROADCAST_BATCH_DELAY.saturating_sub(started.elapsed());
+        (remaining.as_millis() as u64).clamp(1, timing::WAIT_TS_STREAM_POLL_MS.min(20))
+    }
+
+    fn push(&mut self, data: Bytes, now: std::time::Instant) -> Vec<Bytes> {
+        let mut ready = Vec::with_capacity(2);
+        if data.len() >= TS_BROADCAST_BATCH_BYTES {
+            if let Some(previous) = self.take() {
+                ready.push(previous);
+            }
+            ready.push(data);
+            return ready;
+        }
+
+        if self.bytes.is_empty() {
+            self.started_at = Some(now);
+        }
+        self.bytes.extend_from_slice(&data);
+        if self.bytes.len() >= TS_BROADCAST_BATCH_BYTES {
+            if let Some(batch) = self.take() {
+                ready.push(batch);
+            }
+        }
+        ready
+    }
+
+    fn take_if_due(&mut self, now: std::time::Instant) -> Option<Bytes> {
+        self.started_at
+            .is_some_and(|started| now.duration_since(started) >= TS_BROADCAST_BATCH_DELAY)
+            .then(|| self.take())
+            .flatten()
+    }
+
+    fn take(&mut self) -> Option<Bytes> {
+        if self.bytes.is_empty() {
+            self.started_at = None;
+            return None;
+        }
+        self.started_at = None;
+        Some(Bytes::from(std::mem::take(&mut self.bytes)))
+    }
+}
+
+fn publish_ts_batches(
+    shared: &SharedTuner,
+    batches: impl IntoIterator<Item = Bytes>,
+    broadcast_send_errors: &mut u64,
+) {
+    for data in batches {
+        shared.mark_data_sent();
+        if shared.tx.send(data).is_err() {
+            *broadcast_send_errors += 1;
+            if *broadcast_send_errors == 1 || *broadcast_send_errors % 100 == 0 {
+                debug!(
+                    "[SharedTuner] Broadcast send failed ({} times total) for {:?} - no active receivers",
+                    *broadcast_send_errors, shared.key
+                );
+            }
+        }
+    }
+}
 
 /// Size of each TS data chunk to read from the tuner.
 /// Increased to 256KB to handle BonDrivers (like FukuDLL) that may return
@@ -561,6 +640,8 @@ pub struct SharedTuner {
     /// see that type's doc comment for why manual subscribe/unsubscribe was
     /// removed.
     subscriber_count: AtomicU32,
+    /// Active internal SI receivers, excluded from the MMT media mux demand.
+    si_subscriber_count: Arc<AtomicU32>,
     claims: std::sync::Mutex<HashMap<u64, Claim>>,
     next_claim_id: AtomicU64,
     running_since: std::sync::Mutex<Option<std::time::Instant>>,
@@ -654,6 +735,7 @@ impl SharedTuner {
             },
             channel_change_tx,
             subscriber_count: AtomicU32::new(0),
+            si_subscriber_count: Arc::new(AtomicU32::new(0)),
             claims: std::sync::Mutex::new(HashMap::new()),
             next_claim_id: AtomicU64::new(1),
             running_since: std::sync::Mutex::new(None),
@@ -1081,6 +1163,10 @@ impl SharedTuner {
     /// Check if any subscribers are connected.
     pub fn has_subscribers(&self) -> bool {
         self.subscriber_count.load(Ordering::SeqCst) > 0
+    }
+
+    fn has_ts_receivers(&self) -> bool {
+        self.tx.receiver_count() > self.si_subscriber_count.load(Ordering::Acquire) as usize
     }
 
     pub fn incumbent_claim(&self) -> Option<Claim> {
@@ -1930,6 +2016,7 @@ impl SharedTuner {
         let mut reader_first_read = true;
         let reader_start_time = std::time::Instant::now();
         let mut broadcast_send_errors: u64 = 0;
+        let mut ts_batch = TsBroadcastBatch::default();
 
         loop {
             // Check if we should stop due to explicit stop signal
@@ -1939,6 +2026,10 @@ impl SharedTuner {
                     shared.key
                 );
                 break;
+            }
+
+            if let Some(batch) = ts_batch.take_if_due(std::time::Instant::now()) {
+                publish_ts_batches(&shared, [batch], &mut broadcast_send_errors);
             }
 
             // Log operational status once per minute.
@@ -1967,7 +2058,10 @@ impl SharedTuner {
             // (timing::STOP_READER_TIMEOUT_MS) comfortably longer than one
             // iteration.
             if remaining_hint == 0 {
-                let wait_result = tuner.wait_ts_stream(timing::WAIT_TS_STREAM_POLL_MS as u32);
+                // A pending short batch must not sit behind the usual 100 ms
+                // driver poll. Wake at its 20 ms flush deadline instead.
+                let wait_ms = ts_batch.wait_ms();
+                let wait_result = tuner.wait_ts_stream(wait_ms as u32);
                 if !wait_result {
                     consecutive_empty = consecutive_empty.saturating_add(1);
                     if should_log_empty_streak(consecutive_empty) {
@@ -2105,21 +2199,22 @@ impl SharedTuner {
                         // The descrambler is still filling (first ECM).
                         continue;
                     }
-                    let converted;
                     if let Some(parser) = mmt.as_ref() {
                         if let Some(sdr) = parser.sdr_video() {
                             let video = if sdr { MMT_VIDEO_SDR } else { MMT_VIDEO_HLG };
                             shared.mmt_video.store(video, Ordering::Relaxed);
                         }
                     }
-                    let raw: &[u8] = match mmt.as_mut() {
+                    if let Some(parser) = mmt.as_mut() {
+                        parser.set_media_enabled(shared.has_ts_receivers());
+                    }
+                    let converted = match mmt.as_mut() {
                         Some(parser) => match parser.push(tlv) {
                             Ok(ts) => {
                                 if ts.is_empty() {
                                     continue;
                                 }
-                                converted = ts;
-                                &converted
+                                Some(ts)
                             }
                             Err(e) => {
                                 error!(
@@ -2129,8 +2224,9 @@ impl SharedTuner {
                                 break;
                             }
                         },
-                        None => tlv,
+                        None => None,
                     };
+                    let raw = converted.as_deref().unwrap_or(tlv);
 
                     // 起動時失敗や後発のカード準備完了から復帰できるよう、
                     // Mutex確認とデコーダ生成を30秒間隔に制限する。
@@ -2219,16 +2315,8 @@ impl SharedTuner {
 
                                     let data = Bytes::from(decoded);
 
-                                    shared.mark_data_sent();
-                                    if let Err(_e) = shared.tx.send(data) {
-                                        broadcast_send_errors += 1;
-                                        if broadcast_send_errors == 1
-                                            || broadcast_send_errors % 100 == 0
-                                        {
-                                            debug!("[SharedTuner] Broadcast send failed ({} times total) for {:?} - no active receivers",
-                                                      broadcast_send_errors, shared.key);
-                                        }
-                                    }
+                                    let ready = ts_batch.push(data, std::time::Instant::now());
+                                    publish_ts_batches(&shared, ready, &mut broadcast_send_errors);
                                 }
                                 Ok(Err(_)) => {
                                     consecutive_b25_errors += 1;
@@ -2249,10 +2337,8 @@ impl SharedTuner {
                                         shared.increment_packet_count(packet_count);
                                     }
                                     let data = Bytes::copy_from_slice(raw);
-                                    shared.mark_data_sent();
-                                    if shared.tx.send(data).is_err() {
-                                        broadcast_send_errors += 1;
-                                    }
+                                    let ready = ts_batch.push(data, std::time::Instant::now());
+                                    publish_ts_batches(&shared, ready, &mut broadcast_send_errors);
                                 }
                                 Err(_panic_err) => {
                                     error!("[SharedTuner] PANIC in B25 decoder push - disabling decoder and falling back to raw TS");
@@ -2265,10 +2351,8 @@ impl SharedTuner {
                                         shared.increment_packet_count(packet_count);
                                     }
                                     let data = Bytes::copy_from_slice(raw);
-                                    shared.mark_data_sent();
-                                    if shared.tx.send(data).is_err() {
-                                        broadcast_send_errors += 1;
-                                    }
+                                    let ready = ts_batch.push(data, std::time::Instant::now());
+                                    publish_ts_batches(&shared, ready, &mut broadcast_send_errors);
                                 }
                             }
                         } else {
@@ -2278,10 +2362,8 @@ impl SharedTuner {
                                 shared.increment_packet_count(packet_count);
                             }
                             let data = Bytes::copy_from_slice(raw);
-                            shared.mark_data_sent();
-                            if shared.tx.send(data).is_err() {
-                                broadcast_send_errors += 1;
-                            }
+                            let ready = ts_batch.push(data, std::time::Instant::now());
+                            publish_ts_batches(&shared, ready, &mut broadcast_send_errors);
                         }
                     } else {
                         // No B25 decoder, use raw TS
@@ -2289,11 +2371,12 @@ impl SharedTuner {
                         if packet_count > 0 {
                             shared.increment_packet_count(packet_count);
                         }
-                        let data = Bytes::copy_from_slice(raw);
-                        shared.mark_data_sent();
-                        if shared.tx.send(data).is_err() {
-                            broadcast_send_errors += 1;
-                        }
+                        let data = match converted {
+                            Some(ts) => Bytes::from(ts),
+                            None => Bytes::copy_from_slice(tlv),
+                        };
+                        let ready = ts_batch.push(data, std::time::Instant::now());
+                        publish_ts_batches(&shared, ready, &mut broadcast_send_errors);
                     }
 
                     if b25_needs_reset {
@@ -2391,6 +2474,11 @@ impl SharedTuner {
                     break;
                 }
             }
+        }
+
+        // Preserve the final bytes on a stop or fatal read error.
+        if let Some(batch) = ts_batch.take() {
+            publish_ts_batches(&shared, [batch], &mut broadcast_send_errors);
         }
 
         // Not yet `Stopped`: the slot stays taken until the driver is closed.
@@ -2815,11 +2903,14 @@ impl SharedTuner {
         self.epg_progress.reset();
         let weak = Arc::downgrade(self);
         let epg_progress = self.epg_progress.clone();
+        self.si_subscriber_count.fetch_add(1, Ordering::AcqRel);
+        let si_guard = SiSubscriberGuard(Arc::clone(&self.si_subscriber_count));
         let mut rx = self.subscribe_untracked();
         let mut state_rx = self.subscribe_state();
         let key = self.key.clone();
 
         tokio::spawn(async move {
+            let _si_guard = si_guard;
             let mut logo_collector = ChannelLogoCollector::new();
             let mut epg_collector = EpgCollector::with_progress(epg_progress);
             let mut nit_collector = NitCollector::new();
@@ -2857,6 +2948,8 @@ impl SharedTuner {
             }
 
             debug!("[SI collector] {:?}: stopped", key);
+            drop(rx);
+            drop(_si_guard);
         });
     }
 
@@ -3075,6 +3168,14 @@ pub(crate) struct UntrackedSubscription {
     ended_runs: u64,
 }
 
+struct SiSubscriberGuard(Arc<AtomicU32>);
+
+impl Drop for SiSubscriberGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 impl UntrackedSubscription {
     pub(crate) async fn recv(&mut self) -> Result<Bytes, broadcast::error::RecvError> {
         self.rx.recv().await
@@ -3173,6 +3274,57 @@ fn test_startup_config() -> ReaderStartupConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ts_broadcast_batch_flushes_on_size_and_preserves_order() {
+        let now = std::time::Instant::now();
+        let mut batch = TsBroadcastBatch::default();
+        assert!(batch.push(Bytes::from(vec![1; 40_000]), now).is_empty());
+        let ready = batch.push(Bytes::from(vec![2; 30_000]), now);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].len(), 70_000);
+        assert!(ready[0][..40_000].iter().all(|byte| *byte == 1));
+        assert!(ready[0][40_000..].iter().all(|byte| *byte == 2));
+    }
+
+    #[test]
+    fn ts_broadcast_batch_flushes_on_deadline_and_before_large_chunk() {
+        let now = std::time::Instant::now();
+        let mut batch = TsBroadcastBatch::default();
+        assert!(batch.push(Bytes::from_static(b"short"), now).is_empty());
+        assert!(batch
+            .take_if_due(now + TS_BROADCAST_BATCH_DELAY - Duration::from_millis(1))
+            .is_none());
+        assert_eq!(
+            batch.take_if_due(now + TS_BROADCAST_BATCH_DELAY),
+            Some(Bytes::from_static(b"short"))
+        );
+
+        assert!(batch.push(Bytes::from_static(b"pending"), now).is_empty());
+        let large = Bytes::from(vec![3; TS_BROADCAST_BATCH_BYTES]);
+        let ready = batch.push(large.clone(), now);
+        assert_eq!(ready, vec![Bytes::from_static(b"pending"), large]);
+    }
+
+    #[test]
+    fn media_demand_ignores_only_si_receivers() {
+        let tuner = SharedTuner::new(ChannelKey::simple("mmt-demand", 1), 2);
+        let _si = tuner.tx.subscribe();
+        tuner.si_subscriber_count.store(1, Ordering::Release);
+        assert!(!tuner.has_ts_receivers());
+
+        let _encoder_or_stream = tuner.tx.subscribe();
+        assert!(tuner.has_ts_receivers());
+        drop(_encoder_or_stream);
+        assert!(!tuner.has_ts_receivers());
+    }
+
+    #[test]
+    fn shared_tuner_starts_without_unused_broadcast_receivers() {
+        let tuner = SharedTuner::new(ChannelKey::simple("no-unused-rx", 1), 2);
+        assert_eq!(tuner.tx.receiver_count(), 0);
+        assert_eq!(tuner.tlv_tx.receiver_count(), 0);
+    }
 
     #[test]
     fn operational_info_logs_are_due_once_per_minute() {

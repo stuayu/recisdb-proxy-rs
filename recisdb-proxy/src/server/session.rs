@@ -183,7 +183,7 @@ use crate::server::session_backpressure::{
     send_ts_frame, should_auto_promote_to_record, TsFrameSendOutcome, RECORD_OVERFLOW_TIMEOUT,
     RECORD_PRIORITY_THRESHOLD,
 };
-use crate::server::ts_queue::{session_budget_bytes, TsWriteQueue};
+use crate::server::ts_queue::{session_budget_bytes, StreamFrame, TsWriteQueue};
 
 /// A client session.
 pub struct Session {
@@ -3590,26 +3590,14 @@ impl Session {
         data: Bytes,
         message_type: MessageType,
     ) -> std::io::Result<bool> {
-        use bytes::BufMut;
-        use recisdb_protocol::MAGIC;
-
-        let payload_len = data.len() as u32;
-        let mut frame = BytesMut::with_capacity(10 + data.len());
-        frame.put_slice(&MAGIC);
-        frame.put_u32_le(payload_len);
-        frame.put_u16_le(message_type.into());
-        frame.put_slice(&data);
-
-        let frame = frame.freeze();
-
-        let frames = match self.prefill_buffer.push(frame) {
-            Some(frames) => frames,
+        let frame = StreamFrame::new(message_type, data);
+        let Some(frames) = self.prefill_buffer.push(frame) else {
             // Still filling: queued, nothing to send yet.
-            None => return Ok(false),
+            return Ok(false);
         };
 
         for frame in frames {
-            let data_len = frame.len();
+            let data_len = frame.wire_len();
 
             match send_ts_frame(
                 &self.ts_write_queue,
@@ -4248,11 +4236,16 @@ mod tests {
     /// keep the timeout test fast while still exercising the real code path.
     const TEST_RECORD_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(20);
 
-    /// Build a queue whose byte budget admits exactly one 5-byte frame, so the
-    /// "full" branch is reached by *bytes* rather than by slot count.
-    fn tiny_queue() -> (TsWriteQueue, mpsc::Receiver<Bytes>) {
-        let (queue, rx, _shared) = TsWriteQueue::new(5);
-        (queue, rx)
+    fn stream_frame(payload: &'static [u8]) -> StreamFrame {
+        StreamFrame::new(MessageType::TsData, Bytes::from_static(payload))
+    }
+
+    /// The budget admits one 5-byte payload plus its wire header.
+    fn tiny_queue() -> (
+        TsWriteQueue,
+        mpsc::Receiver<crate::server::ts_queue::QueuedStreamFrame>,
+    ) {
+        TsWriteQueue::new(HEADER_SIZE + 5)
     }
 
     #[tokio::test]
@@ -4261,7 +4254,7 @@ mod tests {
         assert_eq!(
             send_ts_frame(
                 &queue,
-                Bytes::from_static(b"first"),
+                stream_frame(b"first"),
                 StreamClass::View,
                 TEST_RECORD_TIMEOUT
             )
@@ -4271,7 +4264,7 @@ mod tests {
 
         let outcome = send_ts_frame(
             &queue,
-            Bytes::from_static(b"second"),
+            stream_frame(b"second"),
             StreamClass::View,
             TEST_RECORD_TIMEOUT,
         )
@@ -4279,7 +4272,7 @@ mod tests {
         assert_eq!(outcome, TsFrameSendOutcome::DroppedFull);
 
         // Only the original frame is queued; the second was dropped, not enqueued.
-        assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"first"));
+        assert_eq!(rx.try_recv().unwrap().frame.payload, b"first"[..]);
         assert!(rx.try_recv().is_err());
     }
 
@@ -4288,7 +4281,7 @@ mod tests {
         let (queue, mut rx) = tiny_queue();
         send_ts_frame(
             &queue,
-            Bytes::from_static(b"first"),
+            stream_frame(b"first"),
             StreamClass::Preview,
             TEST_RECORD_TIMEOUT,
         )
@@ -4296,13 +4289,13 @@ mod tests {
 
         let outcome = send_ts_frame(
             &queue,
-            Bytes::from_static(b"second"),
+            stream_frame(b"second"),
             StreamClass::Preview,
             TEST_RECORD_TIMEOUT,
         )
         .await;
         assert_eq!(outcome, TsFrameSendOutcome::DroppedFull);
-        assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"first"));
+        assert_eq!(rx.try_recv().unwrap().frame.payload, b"first"[..]);
         assert!(rx.try_recv().is_err());
     }
 
@@ -4311,7 +4304,7 @@ mod tests {
         let (queue, _rx) = tiny_queue();
         send_ts_frame(
             &queue,
-            Bytes::from_static(b"first"),
+            stream_frame(b"first"),
             StreamClass::Record,
             TEST_RECORD_TIMEOUT,
         )
@@ -4322,7 +4315,7 @@ mod tests {
         // (STREAMING_DESIGN.md §12-1).
         let outcome = send_ts_frame(
             &queue,
-            Bytes::from_static(b"second"),
+            stream_frame(b"second"),
             StreamClass::Record,
             TEST_RECORD_TIMEOUT,
         )
@@ -4335,7 +4328,7 @@ mod tests {
         let (queue, mut rx) = tiny_queue();
         send_ts_frame(
             &queue,
-            Bytes::from_static(b"first"),
+            stream_frame(b"first"),
             StreamClass::Record,
             TEST_RECORD_TIMEOUT,
         )
@@ -4343,32 +4336,34 @@ mod tests {
 
         // Simulate the writer task draining the first frame while the sender
         // waits: the RECORD send must resume and deliver, not time out.
-        let shared = Arc::clone(queue.shared());
-        tokio::spawn(async move {
+        let writer = async {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            shared.release(5);
-        });
+            let first = rx.try_recv().unwrap();
+            assert_eq!(first.frame.payload, b"first"[..]);
+            drop(first);
+        };
 
-        let outcome = send_ts_frame(
-            &queue,
-            Bytes::from_static(b"secnd"),
-            StreamClass::Record,
-            std::time::Duration::from_secs(5),
-        )
-        .await;
+        let (outcome, ()) = tokio::join!(
+            send_ts_frame(
+                &queue,
+                stream_frame(b"secnd"),
+                StreamClass::Record,
+                std::time::Duration::from_secs(5),
+            ),
+            writer,
+        );
         assert_eq!(outcome, TsFrameSendOutcome::Sent);
-        assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"first"));
-        assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"secnd"));
+        assert_eq!(rx.try_recv().unwrap().frame.payload, b"secnd"[..]);
     }
 
     #[tokio::test]
     async fn writer_closed_is_detected_for_view_and_record() {
-        let (queue, rx, _shared) = TsWriteQueue::new(1024);
+        let (queue, rx) = TsWriteQueue::new(1024);
         drop(rx);
         assert_eq!(
             send_ts_frame(
                 &queue,
-                Bytes::from_static(b"x"),
+                stream_frame(b"x"),
                 StreamClass::View,
                 TEST_RECORD_TIMEOUT
             )
@@ -4378,7 +4373,7 @@ mod tests {
         assert_eq!(
             send_ts_frame(
                 &queue,
-                Bytes::from_static(b"y"),
+                stream_frame(b"y"),
                 StreamClass::Record,
                 TEST_RECORD_TIMEOUT
             )
@@ -4391,12 +4386,12 @@ mod tests {
     /// a leak here throttles the session down to a standstill over time.
     #[tokio::test]
     async fn a_failed_handoff_returns_its_bytes_to_the_budget() {
-        let (queue, rx, shared) = TsWriteQueue::new(1024);
+        let (queue, rx) = TsWriteQueue::new(1024);
         drop(rx);
         assert_eq!(
             send_ts_frame(
                 &queue,
-                Bytes::from_static(b"x"),
+                stream_frame(b"x"),
                 StreamClass::View,
                 TEST_RECORD_TIMEOUT
             )
@@ -4404,7 +4399,7 @@ mod tests {
             TsFrameSendOutcome::WriterClosed
         );
         assert_eq!(
-            shared.queued(),
+            queue.shared().queued(),
             0,
             "reservation must be released on failure"
         );
