@@ -215,7 +215,7 @@ recisdb-rs
 
 - **CMake統合**: libaribb25をexternalsからビルド
 - **プラットフォーム検出**: Windows (MSVC/MinGW) / Linux
-- **SIMD設定**: x86系では実行時に命令セットを選ぶ。MSVCはSSE2・SSSE3・AVX2、GCC・ClangはSSSE3を使用できる。共有マスクと命令レベルの上限はSIMDの初回利用時に初期化し、復号関数と鍵形式はMULTI2インスタンスごとに選ぶ。4ラウンド以外はスカラ実装を使う。
+- **SIMD設定**: x86 では MULTI2 の SIMD 版を組み込んでいない。有効化を試した版は i3-12100 の Windows で復号の CPU 時間がスカラ版の約6倍になった (出力は一致。2027-01-01 測定)。再び有効にする場合は実機で時間を測ること。
 - **静的リンク**: libaribb25を静的リンク
 
 ### recisdb-rs/build.rs

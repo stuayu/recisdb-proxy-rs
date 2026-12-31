@@ -78,8 +78,6 @@ jobs:
         run: cargo check --workspace -F dvb
       - name: Run tests
         run: cargo test --workspace -F dvb
-      - name: Verify MULTI2 SSSE3 dispatch
-        run: cargo test -p b25-sys multi2_simd_tests::simd_matches_scalar_for_all_short_lengths_keys_and_scramble_types -- --nocapture
 
   test-macos:
     runs-on: macos-15
@@ -208,9 +206,6 @@ jobs:
         run: |
           $env:RUSTFLAGS="-C target-feature=+crt-static"
           cargo test --workspace
-      - name: Verify MULTI2 AVX2 dispatch (MSVC)
-        if: endsWith(matrix.toolchain, 'msvc')
-        run: cargo test -p b25-sys multi2_simd_tests::simd_matches_scalar_for_all_short_lengths_keys_and_scramble_types -- --nocapture
 
       - name: Check(MinGW)
         shell: msys2 {0}
