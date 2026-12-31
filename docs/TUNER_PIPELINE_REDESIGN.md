@@ -373,6 +373,9 @@ P2b に残した (下記)。
   も `bool` を返すよう変更 (`true`=確認できた停止、`false`=タイムアウト)。timeout時は
   JoinHandleをdetachせず保持し、`Stopping` とpermitを維持する。eviction、session cleanup、
   idle closeも `false` のときpool entryを削除せず、同DLL移譲もエラーで中止する。
+  ただし購読側にはtimeout時点でlifecycleの `stopped` を通知し、TS/BNDPの待機を
+  終了させる。遅れてreader taskが戻った場合も、既に記録した終了を重複計上せず、
+  新しいreader runのlifecycleを閉じない。
   reader task entryでは `Starting` を再設定しない。callerがspawn前に状態を設定するため、
   entry側で上書きするとspawn待ちの間に届いた `Stopping` を消してreaderが復活する。
 - **時定数の集約 (`tuner/timing.rs`)**:

@@ -1141,7 +1141,7 @@ impl SharedTuner {
         }
     }
 
-    fn watch_lifecycle(&self) -> (watch::Receiver<ReaderLifecycle>, u64) {
+    pub(crate) fn watch_lifecycle(&self) -> (watch::Receiver<ReaderLifecycle>, u64) {
         let lifecycle = self.lifecycle_tx.subscribe();
         let ended_runs = lifecycle.borrow().ended_runs;
         (lifecycle, ended_runs)
@@ -1269,12 +1269,39 @@ impl SharedTuner {
 
     /// Transition the reader lifecycle state and publish it to watchers.
     pub(crate) fn set_state(&self, state: ReaderState) {
+        self.lifecycle_tx
+            .send_modify(|lifecycle| self.update_reader_state(state, lifecycle));
+    }
+
+    // Called with the lifecycle watch's write lock so the state transition,
+    // run counter and timeout notification stay in order.
+    fn update_reader_state(&self, state: ReaderState, lifecycle: &mut ReaderLifecycle) {
         let previous = self.reader_state.swap(state as u8, Ordering::AcqRel);
-        self.notify_route_change();
         if state == ReaderState::Running {
             *self.running_since.lock().unwrap() = Some(std::time::Instant::now());
             self.last_data_at
                 .store(monotonic_millis(), Ordering::Release);
+        }
+        match state {
+            ReaderState::Starting => {
+                lifecycle.run_id += 1;
+                lifecycle.stopped = false;
+            }
+            // The reader can still publish a final batch while stopping.
+            // Preserve an end already published by a stop timeout.
+            ReaderState::Stopping => {}
+            ReaderState::Stopped => {
+                if !lifecycle.stopped
+                    && matches!(
+                        ReaderState::try_from(previous),
+                        Ok(ReaderState::Running | ReaderState::Stopping)
+                    )
+                {
+                    lifecycle.ended_runs += 1;
+                }
+                lifecycle.stopped = true;
+            }
+            _ => lifecycle.stopped = false,
         }
         // `send_replace`, not `send`: with no receivers attached, `send`
         // returns an error *and leaves the stored value untouched*, so a
@@ -1284,30 +1311,40 @@ impl SharedTuner {
         // only subscribes once it has selected this tuner), so that is the
         // normal case, not an edge case.
         self.state_tx.send_replace(state);
-        let finished_run = state == ReaderState::Stopped
-            && matches!(
-                ReaderState::try_from(previous),
-                Ok(ReaderState::Running | ReaderState::Stopping)
-            );
-        self.lifecycle_tx.send_modify(|lifecycle| {
-            // The current state, not `state`: a concurrent `set_state` may
-            // have stored a newer one since.
-            // Stopping is only a request. The reader publishes its final TS
-            // batch after entering that state, so subscriptions must remain
-            // open until the task has drained and reached Stopped.
-            lifecycle.stopped = self.state() == ReaderState::Stopped;
-            if finished_run {
-                lifecycle.ended_runs += 1;
+        self.notify_route_change();
+    }
+
+    fn request_reader_stop(&self) -> u64 {
+        let mut run_id = 0;
+        self.lifecycle_tx.send_if_modified(|lifecycle| {
+            run_id = lifecycle.run_id;
+            if matches!(self.state(), ReaderState::Stopping | ReaderState::Stopped) {
+                return false;
             }
+            self.update_reader_state(ReaderState::Stopping, lifecycle);
+            true
+        });
+        run_id
+    }
+
+    fn notify_stop_timeout(&self, run_id: u64) {
+        self.lifecycle_tx.send_if_modified(|lifecycle| {
+            if lifecycle.run_id != run_id
+                || lifecycle.stopped
+                || self.state() != ReaderState::Stopping
+            {
+                return false;
+            }
+            lifecycle.stopped = true;
+            lifecycle.ended_runs += 1;
+            true
         });
     }
 
     /// Watch this reader's lifecycle state.
     ///
-    /// A session holds one of these for its current tuner so an eviction or
-    /// a driver failure wakes it immediately; before P4 the only signal was
-    /// a 2-second poll, so a displaced viewer sat on a dead stream for up to
-    /// two seconds before being disconnected without explanation.
+    /// This describes the native task and its slot. Data subscribers use
+    /// [`Self::watch_lifecycle`] so they can end even if a DLL is still blocked.
     pub fn subscribe_state(&self) -> watch::Receiver<ReaderState> {
         self.state_tx.subscribe()
     }
@@ -1341,8 +1378,25 @@ impl SharedTuner {
     /// `Stopped` transition) is harmless: only the first caller actually
     /// holds anything to release.
     pub(crate) fn stop_and_release_slot(&self) {
-        self.set_state(ReaderState::Stopped);
-        let _ = self.take_slot_permit();
+        self.stop_run_and_release_slot(None);
+    }
+
+    fn stop_run_and_release_slot(&self, run_id: Option<u64>) -> bool {
+        let mut same_run = true;
+        self.lifecycle_tx.send_if_modified(|lifecycle| {
+            same_run = run_id.is_none_or(|id| id == lifecycle.run_id);
+            if !same_run || self.state() == ReaderState::Stopped {
+                return false;
+            }
+            // A new start stores its slot before updating the state. Hold
+            // the slot lock across the transition so it cannot replace this
+            // run's permit before we take it.
+            let mut slot = self.slot.lock().unwrap();
+            self.update_reader_state(ReaderState::Stopped, lifecycle);
+            let _ = slot.take();
+            true
+        });
+        same_run
     }
 
     /// Transition `Starting -> Running`, but only if the state is still
@@ -1457,10 +1511,11 @@ impl SharedTuner {
     /// Returns `true` if the reader task was confirmed to have actually
     /// exited (or there was nothing to wait for), `false` if either the
     /// `reader_handle` lock or the task join timed out
-    /// (`timing::STOP_READER_TIMEOUT_MS`). On `true`, `self` is left in
-    /// `ReaderState::Stopped` with its slot permit released. On `false`, it
-    /// remains in `ReaderState::Stopping` and retains its permit until the
-    /// reader task exits and performs cleanup. The return value lets callers
+    /// (`timing::STOP_READER_TIMEOUT_MS`), or a new run took over while
+    /// waiting. On `true`, the reader is stopped and its slot permit is
+    /// released. On timeout, data subscriptions end while the task keeps
+    /// `ReaderState::Stopping` and its permit until it exits and performs
+    /// cleanup. The return value lets callers
     /// that are about to *reuse this exact
     /// DLL slot* for a new reader (see
     /// [`Self::stop_existing_reader_before_restart`]) can tell a confirmed
@@ -1475,7 +1530,7 @@ impl SharedTuner {
         // so `occupies_slot()` still reports true for the brief window before
         // the background task actually exits — this entry is not eligible
         // for reclaim/reuse until the DLL is actually released.
-        self.set_state(ReaderState::Stopping);
+        let run_id = self.request_reader_stop();
 
         // Wait for the reader task to finish (with timeout).
         // wait_ts_stream() is now timing::WAIT_TS_STREAM_POLL_MS (100 ms), so
@@ -1488,6 +1543,10 @@ impl SharedTuner {
         )
         .await
         {
+            if self.lifecycle_tx.borrow().run_id != run_id {
+                // Leave the new run's handle and pool entry alone.
+                return false;
+            }
             if let Some(mut handle) = guard.take() {
                 match tokio::time::timeout(
                     std::time::Duration::from_millis(timing::STOP_READER_TIMEOUT_MS),
@@ -1525,14 +1584,16 @@ impl SharedTuner {
             false
         };
 
-        // The reader task itself releases its slot when it exits. Only force
-        // the final transition for the never-started/no-handle case; on a
-        // timeout keep `Stopping` and its permit until the blocking DLL call
-        // returns and the reader's own cleanup runs.
+        // Close subscriptions on timeout; the native task keeps its slot
+        // until it exits. Either result can race with a restart, so apply it
+        // only to the run this call requested to stop.
         if joined {
-            self.stop_and_release_slot();
+            if !self.stop_run_and_release_slot(Some(run_id)) {
+                return false;
+            }
             info!("[SharedTuner] Reader stopped for {:?}", self.key);
         } else {
+            self.notify_stop_timeout(run_id);
             warn!(
                 "[SharedTuner] Reader for {:?} is still stopping; slot remains reserved",
                 self.key
@@ -3045,13 +3106,16 @@ pub struct TunerSubscription {
 
 /// The part of the reader lifecycle a data subscriber acts on.
 #[derive(Debug, Clone, Copy, Default)]
-struct ReaderLifecycle {
-    /// The reader is `Stopping` or `Stopped`.
-    stopped: bool,
-    /// Times a `Running` reader has ended. A change means the data stream a
+pub(crate) struct ReaderLifecycle {
+    /// A reader finished or exceeded the stop timeout.
+    pub(crate) stopped: bool,
+    /// Times a reader stream has ended. A change means the data stream a
     /// subscriber was following is over, even if this same entry has already
     /// been restarted by the time the subscriber looks.
-    ended_runs: u64,
+    pub(crate) ended_runs: u64,
+    /// Incremented when a start begins. A stop may finish waiting after a
+    /// restart and must then leave the new run alone.
+    run_id: u64,
 }
 
 /// `rx.recv()` that also reports `Closed` once the reader it was following is
@@ -3506,6 +3570,33 @@ mod tests {
         assert_eq!(
             next_chunk(&mut fresh).await.unwrap(),
             Bytes::from_static(b"b")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_delayed_stop_result_leaves_the_restarted_reader_alone() {
+        let tuner = running_tuner();
+        let old_run = tuner.request_reader_stop();
+        tuner.notify_stop_timeout(old_run);
+        tuner.stop_and_release_slot();
+
+        tuner.set_state(ReaderState::Starting);
+        tuner.set_state(ReaderState::Running);
+        let mut sub = tuner.subscribe();
+        let (lifecycle, ended_runs) = tuner.watch_lifecycle();
+
+        // The new run can already be stopping when an old stop waiter
+        // resumes. Checking the state alone would close the wrong stream.
+        tuner.request_reader_stop();
+        tuner.notify_stop_timeout(old_run);
+        assert!(!tuner.stop_run_and_release_slot(Some(old_run)));
+        assert_eq!(tuner.state(), ReaderState::Stopping);
+        assert!(!lifecycle.borrow().stopped);
+        assert_eq!(lifecycle.borrow().ended_runs, ended_runs);
+        tuner.test_broadcast(Bytes::from_static(b"new run's final chunk"));
+        assert_eq!(
+            next_chunk(&mut sub).await.unwrap(),
+            Bytes::from_static(b"new run's final chunk")
         );
     }
 
@@ -4415,18 +4506,17 @@ mod tests {
             .await
             .expect("reader never reached the blocking get_ts_stream call");
 
+        let mut sub = shared.subscribe();
+        let (lifecycle, ended_runs) = shared.watch_lifecycle();
         let result = shared.stop_existing_reader_before_restart().await;
-        assert!(
-            result.is_err(),
-            "a reader stuck past stop_reader's timeout must surface as an error, not be silently ignored"
-        );
-        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
-
         // Capture behavior before releasing the simulated DLL, then let the
         // blocking task finish before asserting so a regression cannot hang
         // Tokio runtime shutdown.
         let state_during_timeout = shared.state();
         let slot_was_still_owned = pool.acquire_slot("/dev/stuck-test", 1).await.is_none();
+        let timed_out_lifecycle = *lifecycle.borrow();
+        let receive_result =
+            tokio::time::timeout(Duration::from_millis(500), sub.recv_until_stopped()).await;
 
         // Release the stuck blocking thread so it can actually finish (it
         // will then observe `state() != Running` and exit) before the test
@@ -4441,11 +4531,19 @@ mod tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+        assert!(shared.stop_reader().await);
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
         assert_eq!(state_during_timeout, ReaderState::Stopping);
         assert!(slot_was_still_owned);
+        assert!(timed_out_lifecycle.stopped);
+        assert_eq!(timed_out_lifecycle.ended_runs, ended_runs + 1);
+        assert!(matches!(
+            receive_result,
+            Ok(Err(broadcast::error::RecvError::Closed))
+        ));
+        assert_eq!(lifecycle.borrow().ended_runs, ended_runs + 1);
         assert!(!shared.occupies_slot());
         assert!(pool.acquire_slot("/dev/stuck-test", 1).await.is_some());
-        assert!(shared.stop_reader().await);
     }
 }
 
