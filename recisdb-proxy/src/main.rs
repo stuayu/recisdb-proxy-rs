@@ -853,6 +853,46 @@ async fn run_server(
             swept_pool.sweep_orphans(&mut suspects).await;
         }
     });
+    // Session-history retention is opt-in (0 days means no deletion). Work
+    // in small transactions and release the shared DB mutex between batches
+    // so live streaming/session writes can proceed during a large cleanup.
+    let history_db = db.clone();
+    tokio::spawn(async move {
+        const BATCH_SIZE: u32 = 2_000;
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60 * 60));
+        loop {
+            ticker.tick().await;
+            let cutoff = {
+                let db = history_db.lock().await;
+                match db.session_history_retention_cutoff(chrono::Utc::now().timestamp()) {
+                    Ok(cutoff) => cutoff,
+                    Err(error) => {
+                        warn!("Could not read session history retention: {error}");
+                        continue;
+                    }
+                }
+            };
+            if cutoff.is_none() {
+                continue;
+            }
+            loop {
+                let deleted = {
+                    let db = history_db.lock().await;
+                    match db.prune_session_history_batch(cutoff, BATCH_SIZE) {
+                        Ok(deleted) => deleted,
+                        Err(error) => {
+                            warn!("Could not prune session history: {error}");
+                            break;
+                        }
+                    }
+                };
+                if deleted == 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
+    });
     // Same shared encoder pool every BNDP session uses (STREAMING_DESIGN.md
     // §5/§6 P4/P5), so an HTTP `?profile=preview` request and a TVTest
     // session watching the same channel join one running encoder chain.

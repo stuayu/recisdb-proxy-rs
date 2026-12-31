@@ -530,6 +530,12 @@ created_at は最古、updated_at は最新をマージ)。地上波の広域局
 クライアントの `Tuner=` に指定できる候補一覧 (グループ優先) と、配布用 INI 生成に使う
 プロキシ待受ポートを返す。
 
+### GET /api/session-history-config / POST /api/session-history-config
+
+セッション履歴の保持日数を取得・更新する。JSONの `retention_days` は `0` が既定値で、
+自動削除を無効にする。1以上では保持期限を過ぎた終了済み履歴を定期的に削除する。
+実行中のセッション行は削除対象にしない。
+
 ### GET /api/client-view?tuner=&lt;名前&gt;
 
 指定した Tuner 名で接続したクライアントが列挙する仮想チューニング空間・チャンネルの一覧

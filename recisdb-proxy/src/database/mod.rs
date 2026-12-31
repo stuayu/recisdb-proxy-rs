@@ -82,12 +82,14 @@ type MigrationFn = fn(&Database) -> Result<()>;
 /// Main database connection wrapper.
 pub struct Database {
     conn: Connection,
+    path: Option<std::path::PathBuf>,
     session_count_cache: std::cell::Cell<Option<u64>>,
 }
 
 impl Database {
     /// Open or create a database at the specified path.
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let path = path.as_ref();
         let conn = Connection::open(path)?;
 
         // Enable foreign keys, and configure WAL journaling for concurrent
@@ -105,6 +107,7 @@ impl Database {
 
         let db = Self {
             conn,
+            path: (path != Path::new(":memory:")).then(|| path.to_path_buf()),
             session_count_cache: std::cell::Cell::new(None),
         };
         db.initialize_schema()?;
@@ -119,11 +122,34 @@ impl Database {
 
         let db = Self {
             conn,
+            path: None,
             session_count_cache: std::cell::Cell::new(None),
         };
         db.initialize_schema()?;
 
         Ok(db)
+    }
+
+    /// Return the configured file path, or `None` for an in-memory database.
+    pub fn file_path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// Open a lightweight read-only connection to this database file.
+    ///
+    /// The caller should use this from `spawn_blocking` for large reads so
+    /// neither the async runtime nor the shared writer connection is occupied.
+    pub fn open_read_only<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let conn = Connection::open_with_flags(
+            path.as_ref(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.execute_batch("PRAGMA busy_timeout = 3000; PRAGMA foreign_keys = ON;")?;
+        Ok(Self {
+            conn,
+            path: Some(path.as_ref().to_path_buf()),
+            session_count_cache: std::cell::Cell::new(None),
+        })
     }
 
     /// Initialize the database schema.
@@ -337,6 +363,10 @@ impl Database {
             "043_programs_content_genres",
             Database::migration_043_programs_content_genres,
         ),
+        (
+            "044_session_history_retention",
+            Database::migration_044_session_history_retention,
+        ),
     ];
 
     /// EPG automatic collection is runtime state. Keep it in SQLite so a
@@ -354,6 +384,17 @@ impl Database {
         self.conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_programs_nid_tsid_start_at
              ON programs(nid, tsid, start_at)",
+        )?;
+        Ok(())
+    }
+
+    fn migration_044_session_history_retention(&self) -> Result<()> {
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS session_history_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                retention_days INTEGER NOT NULL DEFAULT 0 CHECK (retention_days >= 0)
+            );
+            INSERT OR IGNORE INTO session_history_config (id, retention_days) VALUES (1, 0);",
         )?;
         Ok(())
     }
@@ -2104,6 +2145,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn file_database_exposes_path_and_supports_read_only_query_connection() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "recisdb-readonly-{}-{nonce}.sqlite",
+            std::process::id()
+        ));
+        {
+            let db = Database::open(&path).unwrap();
+            assert_eq!(db.file_path(), Some(path.as_path()));
+            let reader = Database::open_read_only(&path).unwrap();
+            assert!(reader
+                .get_programs(i64::MIN, i64::MAX, None, None)
+                .unwrap()
+                .is_empty());
+            assert!(reader
+                .connection()
+                .execute("DELETE FROM programs", [])
+                .is_err());
+        }
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn in_memory_database_has_no_file_path() {
+        let db = Database::open_in_memory().unwrap();
+        assert!(db.file_path().is_none());
+    }
+
+    #[test]
     fn test_open_in_memory() {
         let db = Database::open_in_memory().unwrap();
         assert!(db.connection().is_autocommit());
@@ -2625,6 +2700,22 @@ mod tests {
     }
 
     #[test]
+    fn session_history_retention_migration_is_idempotent_and_disabled_by_default() {
+        let db = Database::open_in_memory().unwrap();
+        db.migration_044_session_history_retention().unwrap();
+        db.migration_044_session_history_retention().unwrap();
+        let (count, days): (i64, i64) = db
+            .connection()
+            .query_row(
+                "SELECT COUNT(*), MIN(retention_days) FROM session_history_config",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((count, days), (1, 0));
+    }
+
+    #[test]
     fn migration_replay_preserves_all_program_metadata_columns() {
         let db = Database::open_in_memory().unwrap();
         db.connection()
@@ -2698,6 +2789,7 @@ mod tests {
         .unwrap();
         let db = Database {
             conn,
+            path: None,
             session_count_cache: std::cell::Cell::new(None),
         };
         db.migration_042_programs_audio_video_components().unwrap();

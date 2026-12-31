@@ -1153,7 +1153,26 @@ pub async fn get_programs(
     State(web_state): State<Arc<WebState>>,
     Query(query): Query<MirakurunProgramsQuery>,
 ) -> Response {
-    let programs = {
+    let path = {
+        let db = web_state.database.lock().await;
+        db.file_path().map(std::path::Path::to_path_buf)
+    };
+    let programs = if let Some(path) = path {
+        let nid = query.network_id;
+        let sid = query.service_id;
+        match tokio::task::spawn_blocking(move || {
+            let db = crate::database::Database::open_read_only(path)?;
+            db.get_programs(i64::MIN, i64::MAX, nid, sid)
+        })
+        .await
+        {
+            Ok(Ok(p)) => p,
+            Ok(Err(e)) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        }
+    } else {
+        // In-memory databases have no independent file connection. Keep the
+        // existing shared-connection behavior for this test-only storage.
         let db = web_state.database.lock().await;
         match db.get_programs(i64::MIN, i64::MAX, query.network_id, query.service_id) {
             Ok(p) => p,

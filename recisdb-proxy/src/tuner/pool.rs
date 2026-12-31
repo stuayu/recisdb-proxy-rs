@@ -220,14 +220,21 @@ pub struct ScanReservation {
     _permit: SlotPermit,
     dll_path: String,
     scanning: Arc<std::sync::Mutex<HashMap<String, i64>>>,
+    dashboard_scan_version: tokio::sync::watch::Sender<u64>,
 }
 
 impl Drop for ScanReservation {
     fn drop(&mut self) {
         if let Ok(mut m) = self.scanning.lock() {
-            m.remove(&self.dll_path);
+            if m.remove(&self.dll_path).is_some() {
+                notify_scan_dashboard(&self.dashboard_scan_version);
+            }
         }
     }
+}
+
+fn notify_scan_dashboard(version: &tokio::sync::watch::Sender<u64>) {
+    version.send_modify(|current| *current = current.wrapping_add(1));
 }
 
 /// One DLL path's capacity tracking: the `Semaphore` callers acquire permits
@@ -363,6 +370,7 @@ pub struct TunerPool {
     /// because [`ScanReservation`]'s `Drop` has to clear it, and `Drop`
     /// cannot await.
     scanning: Arc<std::sync::Mutex<HashMap<String, i64>>>,
+    dashboard_scan_version: tokio::sync::watch::Sender<u64>,
     /// Per-DLL consecutive-open-failure cooldown/log-throttle (see
     /// [`crate::tuner::open_backoff`] for the production incident this
     /// exists to prevent).
@@ -397,6 +405,7 @@ impl TunerPool {
             driver_slots: DriverSlots::new(),
             channel_locks: Mutex::new(HashMap::new()),
             scanning: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            dashboard_scan_version: tokio::sync::watch::channel(0).0,
             open_backoff: Arc::new(OpenFailureBackoff::new()),
             reject_gate: Arc::new(RejectGate::new()),
             lock_warn_gate: Arc::new(RejectGate::new()),
@@ -406,6 +415,11 @@ impl TunerPool {
 
     pub fn route_change_notifier(&self) -> Arc<tokio::sync::Notify> {
         Arc::clone(&self.route_change_notify)
+    }
+
+    /// Subscribe to channel scan lifecycle changes for dashboard statistics.
+    pub fn subscribe_scan_dashboard_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.dashboard_scan_version.subscribe()
     }
 
     /// Per-DLL open-failure cooldown/log-throttle tracker (see
@@ -571,10 +585,12 @@ impl TunerPool {
             .lock()
             .ok()?
             .insert(dll_path.to_string(), chrono::Utc::now().timestamp());
+        notify_scan_dashboard(&self.dashboard_scan_version);
         Some(ScanReservation {
             _permit: permit,
             dll_path: dll_path.to_string(),
             scanning: Arc::clone(&self.scanning),
+            dashboard_scan_version: self.dashboard_scan_version.clone(),
         })
     }
 
@@ -1616,6 +1632,7 @@ mod tests {
     async fn a_scan_reserves_a_slot_and_is_reported_while_it_holds_it() {
         let pool = TunerPool::new(10);
         let path = "/dev/px4video0";
+        let mut dashboard_changes = pool.subscribe_scan_dashboard_changes();
 
         assert!(!pool.is_scanning(path));
 
@@ -1623,6 +1640,7 @@ mod tests {
             .begin_scan(path, 1)
             .await
             .expect("a free driver can be scanned");
+        dashboard_changes.changed().await.unwrap();
         assert!(pool.is_scanning(path), "a running scan must be visible");
         assert_eq!(pool.scanning_drivers().len(), 1);
         assert!(
@@ -1631,6 +1649,7 @@ mod tests {
         );
 
         drop(reservation);
+        dashboard_changes.changed().await.unwrap();
         assert!(
             !pool.is_scanning(path),
             "the marker must clear when the scan ends"
