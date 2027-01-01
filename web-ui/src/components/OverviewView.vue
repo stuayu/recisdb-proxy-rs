@@ -1,6 +1,15 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { api, type JsonRecord } from '../api'
+import {
+  type ClientSort,
+  type ClientSortValue,
+  clientChannel,
+  clientOptions,
+  filterClients,
+  parseClientSort,
+  sortClients,
+} from '../composables/clientList'
 import { useDashboardStore } from '../stores/dashboard'
 import MetricsChart from './MetricsChart.vue'
 import MetricSparkline from './MetricSparkline.vue'
@@ -102,13 +111,13 @@ function closePreview() {
 type ClientColumn = { key: string; label: string }
 const clientColumns: ClientColumn[] = [
   { key: 'session_id', label: 'セッションID' },
+  { key: 'channel', label: 'チャンネル' },
   { key: 'protocol', label: '接続方式' },
   { key: 'address', label: 'クライアント' },
   { key: 'host', label: 'ホスト名' },
   { key: 'status', label: '状態' },
   { key: 'startup', label: '開始待ち' },
   { key: 'tuner_path', label: '選択チューナー' },
-  { key: 'channel', label: 'チャンネル' },
   { key: 'signal', label: '信号' },
   { key: 'packets_sent', label: '送信' },
   { key: 'packets_dropped', label: 'Drop' },
@@ -203,6 +212,122 @@ function cellText(row: JsonRecord, key: string): string {
       return value == null || value === '' ? '—' : String(value)
     }
   }
+}
+
+// 並び替え・絞り込み。絞り込み条件は保存せず、並び順だけ localStorage に残す。
+const clientSortStorageKey = 'clientSort'
+const defaultClientSort: ClientSort = { key: 'session_id', descending: false }
+const clientSort = ref<ClientSort>(
+  parseClientSort(
+    localStorage.getItem(clientSortStorageKey),
+    clientColumns.map((column) => column.key),
+  ) ?? defaultClientSort,
+)
+const clientQuery = ref('')
+const clientProtocol = ref('')
+const clientChannelFilter = ref('')
+const clientStreamClass = ref('')
+const clientProblemsOnly = ref(false)
+function setClientSort(next: ClientSort) {
+  clientSort.value = next
+  localStorage.setItem(clientSortStorageKey, JSON.stringify(next))
+}
+function sortByColumn(key: string) {
+  const current = clientSort.value
+  setClientSort(
+    current.key === key ? { key, descending: !current.descending } : { key, descending: false },
+  )
+}
+function setSortKey(key: string) {
+  setClientSort({ key, descending: clientSort.value.descending })
+}
+function toggleSortDirection() {
+  setClientSort({ key: clientSort.value.key, descending: !clientSort.value.descending })
+}
+function sortMarker(key: string) {
+  if (clientSort.value.key !== key) return '↕'
+  return clientSort.value.descending ? '↓' : '↑'
+}
+function sortAria(key: string) {
+  if (clientSort.value.key !== key) return 'none'
+  return clientSort.value.descending ? 'descending' : 'ascending'
+}
+function numberOrNull(value: unknown): number | null {
+  if (value == null || value === '') return null
+  const number = Number(value)
+  return Number.isFinite(number) ? number : null
+}
+// 数値列は数値で、それ以外は表示文字列で比べる。'—' は値なし扱い。
+function clientSortValue(row: JsonRecord, key: string): ClientSortValue {
+  switch (key) {
+    case 'session_id':
+      return numberOrNull(row.session_id)
+    case 'startup':
+      return row.startup_state === 'starting'
+        ? numberOrNull(row.startup_elapsed_seconds ?? 0)
+        : null
+    case 'signal':
+      return numberOrNull(row.signal_level)
+    case 'packets_sent':
+    case 'packets_dropped':
+    case 'packets_scrambled':
+    case 'packets_error':
+      return numberOrNull(row[key] ?? 0)
+    case 'bitrate':
+      return numberOrNull(row.current_bitrate_mbps)
+    default: {
+      const text = cellText(row, key)
+      return text === '—' ? null : text
+    }
+  }
+}
+// 検索対象は表示中でない列も含め、クライアント一覧の全列 + チャンネル情報 + チューナーパス。
+function clientSearchText(row: JsonRecord): string {
+  return [
+    ...clientColumns.map((column) => cellText(row, column.key)),
+    String(row.channel_info ?? ''),
+    String(row.tuner_path ?? ''),
+  ].join(' ')
+}
+const protocolOptions = computed(() =>
+  clientOptions(
+    store.clients.map((row) => String(row.protocol ?? '')),
+    clientProtocol.value,
+  ).map((value) => ({ value, label: cellText({ protocol: value }, 'protocol') })),
+)
+const channelOptions = computed(() =>
+  clientOptions(store.clients.map(clientChannel), clientChannelFilter.value),
+)
+const streamClassOptions = computed(() =>
+  clientOptions(
+    store.clients.map((row) => String(row.stream_class ?? '')),
+    clientStreamClass.value,
+  ),
+)
+const visibleClients = computed(() =>
+  sortClients(
+    filterClients(
+      store.clients,
+      {
+        query: clientQuery.value,
+        protocol: clientProtocol.value,
+        channel: clientChannelFilter.value,
+        streamClass: clientStreamClass.value,
+        problemsOnly: clientProblemsOnly.value,
+      },
+      clientSearchText,
+    ),
+    clientSort.value.key,
+    clientSort.value.descending,
+    clientSortValue,
+  ),
+)
+function resetClientFilters() {
+  clientQuery.value = ''
+  clientProtocol.value = ''
+  clientChannelFilter.value = ''
+  clientStreamClass.value = ''
+  clientProblemsOnly.value = false
 }
 
 const tunerSummary = computed(() => {
@@ -377,6 +502,65 @@ onUnmounted(() => {
       </div>
     </section>
     <h3>接続中のクライアント</h3>
+    <form class="toolbar clients-toolbar" @submit.prevent>
+      <label class="field clients-search">
+        <span>検索</span>
+        <input v-model="clientQuery" type="search" placeholder="例: NHK総合 mirakurun" />
+      </label>
+      <label class="field">
+        <span>接続方式</span>
+        <select v-model="clientProtocol">
+          <option value="">すべて</option>
+          <option
+            v-for="option in protocolOptions"
+            :key="option.value"
+            :value="option.value"
+            v-text="option.label"
+          />
+        </select>
+      </label>
+      <label class="field">
+        <span>チャンネル</span>
+        <select v-model="clientChannelFilter">
+          <option value="">すべて</option>
+          <option v-for="name in channelOptions" :key="name" :value="name" v-text="name" />
+        </select>
+      </label>
+      <label class="field">
+        <span>クラス</span>
+        <select v-model="clientStreamClass">
+          <option value="">すべて</option>
+          <option v-for="name in streamClassOptions" :key="name" :value="name" v-text="name" />
+        </select>
+      </label>
+      <label class="check">
+        <input v-model="clientProblemsOnly" type="checkbox" />
+        <span>Drop/Errorありのみ</span>
+      </label>
+      <label class="field">
+        <span>並び替え</span>
+        <select
+          :value="clientSort.key"
+          @change="setSortKey(($event.target as HTMLSelectElement).value)"
+        >
+          <option v-for="column in clientColumns" :key="column.key" :value="column.key">
+            {{ column.label }}
+          </option>
+        </select>
+      </label>
+      <button
+        class="button secondary"
+        type="button"
+        title="並び順を切り替え"
+        @click="toggleSortDirection"
+        v-text="clientSort.descending ? '降順' : '昇順'"
+      />
+      <button class="button secondary" type="button" @click="resetClientFilters">条件を解除</button>
+      <p
+        class="clients-count muted"
+        v-text="`${visibleClients.length} / ${store.clients.length} 件`"
+      />
+    </form>
     <details class="column-picker">
       <summary><span v-text="`表示列を調整（${visibleClientColumns.length}列）`" /></summary>
       <div class="column-options">
@@ -392,10 +576,21 @@ onUnmounted(() => {
       <button class="button small secondary" @click="resetClientColumns">既定に戻す</button>
     </details>
     <div class="table-region">
-      <table v-if="store.clients.length" class="data-table">
+      <table v-if="visibleClients.length" class="data-table clients-table">
         <thead>
           <tr>
-            <th v-for="column in visibleClientColumns" :key="column.key" v-text="column.label" />
+            <th
+              v-for="column in visibleClientColumns"
+              :key="column.key"
+              :aria-sort="sortAria(column.key)"
+            >
+              <button class="sort-button" @click="sortByColumn(column.key)">
+                <span v-text="column.label" /><span
+                  aria-hidden="true"
+                  v-text="sortMarker(column.key)"
+                />
+              </button>
+            </th>
             <th>優先度</th>
             <th>排他</th>
             <th>ロック</th>
@@ -403,7 +598,7 @@ onUnmounted(() => {
           </tr>
         </thead>
         <tbody>
-          <tr v-for="row in store.clients" :key="String(row.session_id)">
+          <tr v-for="row in visibleClients" :key="String(row.session_id)">
             <td v-for="column in visibleClientColumns" :key="column.key" :data-label="column.label">
               <span v-text="cellText(row, column.key)" />
               <!-- 形式の列を隠していても、生 TLV のセッションはチャンネル欄で分かるようにする。 -->
@@ -430,7 +625,7 @@ onUnmounted(() => {
                 <option value="false">無効</option>
               </select>
             </td>
-            <td data-label="ロック">
+            <td data-label="ロック" class="lock-cell">
               <span v-if="row.locked" class="badge badge-locked">🔒 ロック中</span>
               <span v-else-if="row.lock_override" class="badge badge-unlocked"
                 >解除済み(override)</span
@@ -469,6 +664,7 @@ onUnmounted(() => {
           </tr>
         </tbody>
       </table>
+      <p v-else-if="store.clients.length" class="empty-state">条件に合うクライアントはありません</p>
       <p v-else class="empty-state">接続中のクライアントはありません</p>
     </div>
     <MetricsChart v-if="selectedSession" :session-id="selectedSession" />

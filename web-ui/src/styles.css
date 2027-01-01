@@ -2709,3 +2709,51 @@ fieldset:has(> .epg-preset-table-region) {
   .system-metrics-panel .metric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 .metric-grid article { min-width: 0; }
+
+/* 接続中のクライアント: 検索・絞り込みの並びと、行を1段に収める。 */
+.clients-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px 12px;
+  margin: 12px 0;
+}
+
+.clients-toolbar .field {
+  flex: 1 1 150px;
+  min-width: 0;
+  margin: 0;
+}
+
+.clients-toolbar .clients-search {
+  flex: 2 1 240px;
+}
+
+.clients-toolbar .field select,
+.clients-toolbar .field input {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.clients-count {
+  align-self: center;
+  margin: 0;
+  white-space: nowrap;
+}
+
+@media (min-width: 701px) {
+  .clients-table .actions {
+    flex-wrap: nowrap;
+  }
+
+  .clients-table .lock-cell > span {
+    vertical-align: middle;
+  }
+
+  .clients-table .lock-cell .lock-actions {
+    display: inline-flex;
+    margin: 0 0 0 6px;
+    vertical-align: middle;
+  }
+}
