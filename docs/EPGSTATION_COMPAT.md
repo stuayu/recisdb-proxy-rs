@@ -170,7 +170,8 @@ mirakurunAPIPath: '/api'
 
 - **`GET /docs`** — 上記のとおり全 API の前提
 - **`GET /services`** (`getServices`) — 放送局一覧。`EPGUpdateManageModel.ts:190` が定期取得し `ChannelDB.insert()` へ渡す
-- **`GET /programs`** (`getPrograms`) — 番組表。`EPGUpdateManageModel.ts:111`
+- **`GET /programs`** (`getPrograms`) — 番組表。`EPGUpdateManageModel.ts:111`。
+  同じ `(networkId, serviceId)` を `/services` が載せる行と異なる tsid の番組は返さない。番組IDは tsid を含まないため、NID 0xFFFE を別の CATV 事業者が再利用していると ID が重複し、別の事業者の番組が同じ局に混ざる。`/programs/{id}/stream` も `/services` と同じ tsid の番組だけを引く (該当が無ければ 404)。`/services` に無いサービスの番組はそのまま返す
 - **`GET /programs/{id}/stream`** (`getProgramStream`) — **programId 予約の録画で使う**。`RecordingStreamCreator.ts:248` が `{ id, decode, signal }` で呼ぶ。EPG 予約の録画はすべてこの経路
 - **`GET /services/{id}/stream`** (`getServiceStream`) — 時刻指定予約 (`RecordingStreamCreator.ts:279`)、ライブ視聴 (`LiveStreamBaseModel.ts:290`)、データ放送 (`DataBroadcastingManageModel.ts:147`)
 
@@ -369,6 +370,7 @@ EPGStation は録画の開始・終了をストリームの挙動そのもので
   ストリームを終わらせず、ログを出して継続するのが正しい (取りこぼしは EPGStation 側の定期全取得で埋まる)
 - イベントの形は `api.d.ts:257` の `Event` = `{ resource, type, data, time }` (`time` はミリ秒)。
   `resource === "program"` の `data` は `GET /programs` の要素と同じ `Program`
+- `GET /programs` と同じく、`/services` の tsid と異なる番組の更新は送らない (番組IDが重複し、差分更新で別の事業者の内容に書き換わるため)。判定に使う局一覧は最長60秒キャッシュする
 - クライアントは `data.name` が `undefined` のイベントを捨てる (`EPGUpdateManageModel.ts:554`) ので、
   名前の無い行は送らない
 - 本家は `?resource=` / `?type=` のクエリフィルタを持つ (一致しないイベントを書かないだけ)。

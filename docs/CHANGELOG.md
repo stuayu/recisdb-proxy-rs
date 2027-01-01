@@ -2,6 +2,12 @@
 
 リリースごとの利用者向けの変更点。設計の詳細は各ドキュメントを参照。
 
+## 未リリース
+
+### 修正
+
+- Mirakurun 互換 API の番組表で番組 ID が重複し、EPGStation の番組表の全件更新が失敗し続けることがあった。CATV の NID 0xFFFE を別の事業者が再利用していると、同じ局 (NID・SID) に 2 つの TSID の番組が混ざっていた。`/programs`・`/events/stream`・`/programs/{id}/stream` は、`/services` に載る TSID の番組だけを扱う。もう一方の TSID の番組は Mirakurun 互換 API から見えなくなる (ダッシュボードとノード間同期には残る)。
+
 ## v0.0.1-alpha.25 (2026-12-30)
 
 ### 修正

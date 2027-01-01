@@ -116,6 +116,11 @@
 //!   each service exactly once, and emitting duplicates let stale rows (with
 //!   a placeholder name, or a `bon_channel` belonging to another driver's
 //!   channel table) overwrite the good one in EPGStation's channel table.
+//! - **Programs follow the `/services` tsid**: a program id carries no tsid,
+//!   so `/programs`, `/programs/:id/stream` and `/events/stream` drop rows
+//!   whose tsid differs from the `/services` row of the same `(nid, sid)`
+//!   (CATV operators reuse NID 0xFFFE, and their ids would collide)
+//!   ([`representative_tsids`]).
 //!
 //! # Not runtime-verified
 //! No BonDriver hardware and no real Mirakurun client (EPGStation/mirakc/
@@ -945,6 +950,38 @@ fn unique_services(channels: Vec<ChannelRecord>) -> Vec<ChannelRecord> {
     services
 }
 
+/// `(nid, sid) -> tsid` of the row `/services` publishes for that service.
+/// Programs from any other tsid with the same (nid, sid) belong to a different
+/// broadcaster reusing the network id (CATV NID 0xFFFE); their Mirakurun ids
+/// (no tsid) would collide with the published service's programs.
+pub(crate) fn representative_tsids(
+    db: &Database,
+) -> Result<HashMap<(u16, u16), u16>, crate::database::DatabaseError> {
+    Ok(unique_services(usable_channels(db)?)
+        .into_iter()
+        .map(|c| ((c.nid, c.sid), c.tsid))
+        .collect())
+}
+
+/// Whether a program from `tsid` must be withheld from Mirakurun clients,
+/// because `/services` describes `(nid, sid)` with a different tsid. A service
+/// without a representative is not shadowed.
+pub(crate) fn is_shadowed(reps: &HashMap<(u16, u16), u16>, nid: u16, sid: u16, tsid: u16) -> bool {
+    matches!(reps.get(&(nid, sid)), Some(&t) if t != tsid)
+}
+
+/// The row `/programs/:id/stream` refers to: the first row with `event_id`
+/// from the representative tsid `rep`, or the first with `event_id` when the
+/// service has no representative.
+fn select_program_row(
+    rows: Vec<ProgramRecord>,
+    event_id: u16,
+    rep: Option<u16>,
+) -> Option<ProgramRecord> {
+    rows.into_iter()
+        .find(|p| p.event_id == event_id && rep.is_none_or(|tsid| p.tsid == tsid))
+}
+
 /// The Mirakurun `(type, channel)` pair assigned to each multiplex, keyed by
 /// `(nid, tsid)`.
 ///
@@ -1149,6 +1186,9 @@ pub struct MirakurunProgramsQuery {
 /// With neither present the legacy full-table response is preserved. This
 /// lets EPGStation's service-scoped incremental update avoid transferring
 /// and decoding the entire guide for each changed service.
+///
+/// Rows whose tsid differs from the `/services` row of the same `(nid, sid)`
+/// are omitted, because program ids carry no tsid ([`representative_tsids`]).
 pub async fn get_programs(
     State(web_state): State<Arc<WebState>>,
     Query(query): Query<MirakurunProgramsQuery>,
@@ -1165,9 +1205,11 @@ pub async fn get_programs(
         let sid = query.service_id;
         match tokio::task::spawn_blocking(move || {
             let db = crate::database::Database::open_read_only(path)?;
+            let reps = representative_tsids(&db)?;
             Ok::<_, crate::database::DatabaseError>(
                 db.get_programs(i64::MIN, i64::MAX, nid, sid)?
                     .into_iter()
+                    .filter(|r| !is_shadowed(&reps, r.nid, r.sid, r.tsid))
                     .map(program_record_to_mirakurun)
                     .collect::<Vec<_>>(),
             )
@@ -1182,9 +1224,14 @@ pub async fn get_programs(
         // In-memory databases have no independent file connection. Keep the
         // existing shared-connection behavior for this test-only storage.
         let db = web_state.database.lock().await;
+        let reps = match representative_tsids(&db) {
+            Ok(r) => r,
+            Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        };
         match db.get_programs(i64::MIN, i64::MAX, query.network_id, query.service_id) {
             Ok(p) => p
                 .into_iter()
+                .filter(|r| !is_shadowed(&reps, r.nid, r.sid, r.tsid))
                 .map(program_record_to_mirakurun)
                 .collect::<Vec<_>>(),
             Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -1753,7 +1800,11 @@ pub async fn stream_program_by_mirakurun_id(
             Ok(p) => p,
             Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         };
-        programs.into_iter().find(|p| p.event_id == event_id)
+        let reps = match representative_tsids(&db) {
+            Ok(r) => r,
+            Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        };
+        select_program_row(programs, event_id, reps.get(&(nid, sid)).copied())
     };
     let Some(program) = program else {
         return error_response(StatusCode::NOT_FOUND, format!("program {} not found", id));
@@ -2250,6 +2301,70 @@ mod tests {
                 assert_ne!(ty, "CS4K");
             }
         }
+    }
+
+    // ------------------------------------------------------------------
+    // representative tsid (programs of a reused NID)
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn is_shadowed_only_for_a_tsid_other_than_the_representative() {
+        let reps = HashMap::from([((65534, 261), 65033)]);
+        assert!(!is_shadowed(&HashMap::new(), 65534, 261, 37));
+        assert!(!is_shadowed(&reps, 65534, 262, 37));
+        assert!(!is_shadowed(&reps, 65534, 261, 65033));
+        assert!(is_shadowed(&reps, 65534, 261, 37));
+    }
+
+    #[test]
+    fn representative_tsids_follows_the_row_services_publishes() {
+        let db = Database::open_in_memory().unwrap();
+        let driver = db.get_or_create_bon_driver("test.dll").unwrap();
+        let mut real = recisdb_protocol::ChannelInfo::new(65534, 261, 65033);
+        real.channel_name = Some("M-ON!".to_string());
+        real.service_type = Some(1);
+        real.physical_ch = Some(35);
+        real.bon_space = Some(0);
+        real.bon_channel = Some(1);
+        let mut placeholder = recisdb_protocol::ChannelInfo::new(65534, 261, 37);
+        placeholder.channel_name = Some("BS09/TS1".to_string());
+        placeholder.bon_space = Some(0);
+        placeholder.bon_channel = Some(2);
+        db.insert_channel(driver, &real).unwrap();
+        db.insert_channel(driver, &placeholder).unwrap();
+
+        let reps = representative_tsids(&db).unwrap();
+        assert_eq!(reps.get(&(65534, 261)), Some(&65033));
+        let published = unique_services(usable_channels(&db).unwrap());
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].tsid, 65033);
+    }
+
+    #[test]
+    fn program_stream_row_selection_prefers_the_representative_tsid() {
+        let db_row = |tsid: u16, event_id: u16| ProgramRecord {
+            id: 0,
+            nid: 65534,
+            sid: 261,
+            tsid,
+            event_id,
+            start_at: 1_000,
+            duration_secs: 1_800,
+            name: None,
+            description: None,
+            extended: None,
+            genre: None,
+            genres: None,
+            audios: None,
+            video: None,
+            free_ca_mode: false,
+            updated_at: 1,
+        };
+        let rows = || vec![db_row(37, 10), db_row(65033, 10)];
+        let picked = |rep| select_program_row(rows(), 10, rep).map(|p| p.tsid);
+        assert_eq!(picked(Some(65033)), Some(65033));
+        assert_eq!(picked(Some(1)), None);
+        assert_eq!(picked(None), Some(37));
     }
 
     // ------------------------------------------------------------------

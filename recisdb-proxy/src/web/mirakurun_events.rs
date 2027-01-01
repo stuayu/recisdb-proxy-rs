@@ -77,8 +77,14 @@
 //! EPGStation discards `program` events with an `undefined` name
 //! (`EPGUpdateManageModel.ts:554`) so forwarding them at all would be pure
 //! waste; see `epg_writer.rs` for that filter.
+//!
+//! Records whose tsid differs from the `/services` row of the same
+//! `(nid, sid)` are dropped here ([`ShadowFilter`]), not in `EpgWriter` or on
+//! the broadcast channel: other subscribers need every tsid.
 
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::{
     body::Body,
@@ -94,7 +100,7 @@ use serde_json::json;
 use tokio::sync::broadcast;
 
 use crate::database::ProgramUpsert;
-use crate::web::mirakurun::program_upsert_to_mirakurun;
+use crate::web::mirakurun::{is_shadowed, program_upsert_to_mirakurun, representative_tsids};
 use crate::web::state::WebState;
 
 /// The standalone first chunk the client recognizes and discards outright
@@ -108,6 +114,59 @@ const PREAMBLE: &[u8] = b"[\n";
 /// [`EventsQuery::matches`] and [`encode_event`] cannot drift apart.
 const EVENT_RESOURCE: &str = "program";
 const EVENT_TYPE: &str = "update";
+
+/// How long a loaded representative-tsid map is used before reloading.
+const SHADOW_RELOAD_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Per-connection view of [`representative_tsids`], cached so that a burst of
+/// upserts does not query the channel table once per record.
+struct ShadowFilter {
+    /// `None` keeps `reps` fixed (tests).
+    web_state: Option<Arc<WebState>>,
+    reps: HashMap<(u16, u16), u16>,
+    loaded_at: Option<Instant>,
+}
+
+impl ShadowFilter {
+    fn live(web_state: Arc<WebState>) -> Self {
+        Self {
+            web_state: Some(web_state),
+            reps: HashMap::new(),
+            loaded_at: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn fixed(reps: HashMap<(u16, u16), u16>) -> Self {
+        Self {
+            web_state: None,
+            reps,
+            loaded_at: None,
+        }
+    }
+
+    async fn passes(&mut self, record: &ProgramUpsert) -> bool {
+        if let Some(web_state) = &self.web_state {
+            if self
+                .loaded_at
+                .is_none_or(|at| at.elapsed() >= SHADOW_RELOAD_INTERVAL)
+            {
+                let loaded = {
+                    let db = web_state.database.lock().await;
+                    representative_tsids(&db)
+                };
+                // On failure the previous map stays (empty, i.e. everything
+                // passes, if none was ever loaded).
+                match loaded {
+                    Ok(reps) => self.reps = reps,
+                    Err(e) => warn!("[mirakurun events] failed to load service tsids: {}", e),
+                }
+                self.loaded_at = Some(Instant::now());
+            }
+        }
+        !is_shadowed(&self.reps, record.nid, record.sid, record.tsid)
+    }
+}
 
 /// `?resource=&type=` — the two filters real Mirakurun's own
 /// `/events/stream` accepts (upstream `src/Mirakurun/api/events/stream.ts`
@@ -182,7 +241,7 @@ pub async fn stream_events(
     Query(filter): Query<EventsQuery>,
 ) -> Response {
     let rx = web_state.epg_events_tx.subscribe();
-    let body_stream = event_body_stream(rx, filter);
+    let body_stream = event_body_stream(rx, filter, ShadowFilter::live(web_state.clone()));
 
     Response::builder()
         .status(StatusCode::OK)
@@ -199,13 +258,14 @@ pub async fn stream_events(
 fn event_body_stream(
     rx: broadcast::Receiver<ProgramUpsert>,
     filter: EventsQuery,
+    shadow: ShadowFilter,
 ) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static {
-    // The filter rides along in the `unfold` state rather than being
+    // The filters ride along in the `unfold` state rather than being
     // captured by the closure: the closure is called once per chunk, so an
     // `async move` body cannot own it.
     stream::unfold(
-        (StreamState::Preamble(rx), filter),
-        |(state, filter)| async move {
+        (StreamState::Preamble(rx), filter, shadow),
+        |(state, filter, mut shadow)| async move {
             match state {
                 StreamState::Preamble(rx) => {
                     // Sent as its own chunk (module doc comment, point 3) — the
@@ -213,16 +273,19 @@ fn event_body_stream(
                     // branch runs exactly once per connection.
                     Some((
                         Ok(Bytes::from_static(PREAMBLE)),
-                        (StreamState::Streaming(rx), filter),
+                        (StreamState::Streaming(rx), filter, shadow),
                     ))
                 }
                 StreamState::Streaming(mut rx) => loop {
                     match rx.recv().await {
                         Ok(record) => {
+                            if !shadow.passes(&record).await {
+                                continue;
+                            }
                             let Some(chunk) = encode_event(&record, &filter) else {
                                 continue;
                             };
-                            return Some((Ok(chunk), (StreamState::Streaming(rx), filter)));
+                            return Some((Ok(chunk), (StreamState::Streaming(rx), filter, shadow)));
                         }
                         Err(broadcast::error::RecvError::Lagged(n)) => {
                             // CLAUDE.md: `RecvError::Lagged` must be handled
@@ -437,7 +500,11 @@ mod tests {
         use futures::StreamExt;
 
         let (tx, rx) = broadcast::channel(16);
-        let mut body = Box::pin(event_body_stream(rx, EventsQuery::default()));
+        let mut body = Box::pin(event_body_stream(
+            rx,
+            EventsQuery::default(),
+            ShadowFilter::fixed(HashMap::new()),
+        ));
 
         // First chunk is always the standalone preamble.
         let first = body.next().await.unwrap().unwrap();
@@ -456,12 +523,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stream_drops_upserts_from_a_shadowed_tsid() {
+        use futures::StreamExt;
+
+        let (tx, rx) = broadcast::channel(16);
+        let mut body = Box::pin(event_body_stream(
+            rx,
+            EventsQuery::default(),
+            ShadowFilter::fixed(HashMap::from([((65534, 261), 65033)])),
+        ));
+        let preamble = body.next().await.unwrap().unwrap();
+        assert_eq!(&preamble[..], PREAMBLE);
+
+        for (tsid, name) in [(37, "Shadow"), (65033, "Published")] {
+            let mut record = sample_upsert(Some(name));
+            record.nid = 65534;
+            record.sid = 261;
+            record.tsid = tsid;
+            tx.send(record).unwrap();
+        }
+        drop(tx);
+
+        let chunk = body.next().await.unwrap().unwrap();
+        let text = std::str::from_utf8(&chunk).unwrap();
+        let wrapped = format!("[{}]", &text[..text.len() - 3]);
+        let parsed: serde_json::Value = serde_json::from_str(&wrapped).unwrap();
+        assert_eq!(parsed[0]["data"]["name"], "Published");
+        assert!(body.next().await.is_none());
+    }
+
+    #[tokio::test]
     async fn stream_does_not_end_on_lag_and_keeps_delivering_subsequent_events() {
         use futures::StreamExt;
 
         // Small capacity so a burst of sends before any recv() forces a lag.
         let (tx, rx) = broadcast::channel(2);
-        let mut body = Box::pin(event_body_stream(rx, EventsQuery::default()));
+        let mut body = Box::pin(event_body_stream(
+            rx,
+            EventsQuery::default(),
+            ShadowFilter::fixed(HashMap::new()),
+        ));
 
         let preamble = body.next().await.unwrap().unwrap();
         assert_eq!(&preamble[..], PREAMBLE);
@@ -490,7 +591,11 @@ mod tests {
         use futures::StreamExt;
 
         let (tx, rx) = broadcast::channel::<ProgramUpsert>(4);
-        let mut body = Box::pin(event_body_stream(rx, EventsQuery::default()));
+        let mut body = Box::pin(event_body_stream(
+            rx,
+            EventsQuery::default(),
+            ShadowFilter::fixed(HashMap::new()),
+        ));
 
         let preamble = body.next().await.unwrap().unwrap();
         assert_eq!(&preamble[..], PREAMBLE);

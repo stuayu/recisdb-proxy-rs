@@ -718,6 +718,85 @@ mod tests {
         }
     }
 
+    /// A CATV operator reusing NID 0xFFFE must not contribute programs to the
+    /// service `/services` publishes: program ids carry no tsid.
+    #[tokio::test]
+    async fn mirakurun_programs_omit_a_tsid_that_services_does_not_publish() {
+        let state = test_web_state(AuthConfig {
+            enabled: false,
+            token: String::new(),
+        });
+        {
+            let mut db = state.database.lock().await;
+            let driver = db
+                .insert_bon_driver(&crate::database::NewBonDriver::new("BonDriver_A.dll"))
+                .unwrap();
+            let mut channel = recisdb_protocol::ChannelInfo::new(65534, 261, 65033);
+            channel.channel_name = Some("M-ON!".to_string());
+            channel.bon_space = Some(0);
+            channel.bon_channel = Some(35);
+            db.insert_channel(driver, &channel).unwrap();
+
+            let on_tsid = |nid, sid, tsid, event_id| crate::database::ProgramUpsert {
+                tsid,
+                ..sample_program(nid, sid, event_id)
+            };
+            db.upsert_programs(&[
+                on_tsid(65534, 261, 65033, 10),
+                on_tsid(65534, 261, 37, 10),
+                on_tsid(65534, 261, 37, 11),
+                on_tsid(1, 100, 1, 1),
+            ])
+            .unwrap();
+        }
+        let app = build_app(state, true);
+        let get = |uri: &'static str| {
+            let app = app.clone();
+            async move {
+                let response = app
+                    .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK, "uri={uri}");
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<Vec<serde_json::Value>>(&body).unwrap()
+            }
+        };
+        let keys = |programs: Vec<serde_json::Value>| {
+            let mut keys: Vec<(u64, u64, u64)> = programs
+                .iter()
+                .map(|p| {
+                    (
+                        p["serviceId"].as_u64().unwrap(),
+                        p["transportStreamId"].as_u64().unwrap(),
+                        p["eventId"].as_u64().unwrap(),
+                    )
+                })
+                .collect();
+            keys.sort_unstable();
+            keys
+        };
+
+        assert_eq!(
+            keys(get("/mirakurun/api/programs").await),
+            vec![(100, 1, 1), (261, 65033, 10)]
+        );
+        assert_eq!(
+            keys(get("/mirakurun/api/programs?networkId=65534&serviceId=261").await),
+            vec![(261, 65033, 10)]
+        );
+        let services = get("/mirakurun/api/services").await;
+        assert_eq!(
+            services
+                .iter()
+                .filter(|s| s["id"].as_u64() == Some(6_553_400_261))
+                .count(),
+            1
+        );
+    }
+
     /// REVIEW S1 for `/api/preview-config`: the two executable paths are
     /// TOML-only. Sending them in the POST body must be silently ignored
     /// (serde drops unknown fields), while the legitimate fields
